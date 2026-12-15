@@ -101,11 +101,10 @@ def test_https_connection_uses_validated_address_and_original_tls_name(monkeypat
 
     sock = Socket()
 
-    class TLSContext:
-        def wrap_socket(self, raw_socket, *, server_hostname):
-            assert raw_socket is sock
-            calls.append(server_hostname)
-            return sock
+    def wrap_socket(context, raw_socket, *, server_hostname):
+        assert raw_socket is sock
+        calls.append(server_hostname)
+        return sock
 
     def connect(address, timeout):
         calls.append(address)
@@ -118,7 +117,7 @@ def test_https_connection_uses_validated_address_and_original_tls_name(monkeypat
         (0, 0, 0, "", ("8.8.8.8", 443)),
     ])
     monkeypatch.setattr(socket, "create_connection", connect)
-    monkeypatch.setattr(external.ssl, "create_default_context", TLSContext)
+    monkeypatch.setattr(external.ssl.SSLContext, "wrap_socket", wrap_socket)
     conn = external._PinnedHTTPSConnection(external.source_url(SOURCE), 1)
     conn.connect()
     assert calls == [("2001:4860:4860::8888", 443), ("8.8.8.8", 443), "provider.example"]
