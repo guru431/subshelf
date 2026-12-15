@@ -26,6 +26,30 @@ def test_export_removes_groups_that_are_gone(tmp_path):
     assert sorted(p.name for p in out.iterdir()) == ["family.png", "family.txt", INDEX, "notes.txt"]
 
 
+def test_interrupted_export_recovers_known_versions_only(tmp_path):
+    import json
+    from hashlib import sha256
+
+    from subs.export import qr_png
+    from subs.file_batch import EXPORT_PREFIX, MANIFEST
+
+    export_groups(tmp_path, [("family", "Family", "A"*32)], URL)
+    png = tmp_path / "family.png"
+    old, new = png.read_bytes(), qr_png(f"{URL}/{'B'*32}")
+    stage = tmp_path / (EXPORT_PREFIX + "interrupted")
+    (stage / "previous").mkdir(parents=True)
+    (stage / "incoming").mkdir()
+    (stage / "previous" / png.name).write_bytes(old)
+    (stage / MANIFEST).write_text(json.dumps({png.name: [sha256(data).hexdigest() for data in (old, new)]}))
+    png.write_bytes(b"manual")
+    with pytest.raises(ValueError, match="Конфликт"):
+        export_groups(tmp_path, [], URL)
+    assert png.read_bytes() == b"manual" and stage.exists()
+    png.write_bytes(new)
+    export_groups(tmp_path, [("family", "Family", "A"*32)], URL)
+    assert png.read_bytes() == old and not stage.exists()
+
+
 def test_legacy_index_is_replaced_with_personal_file(tmp_path):
     out = tmp_path / "export"
     out.mkdir()

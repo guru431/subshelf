@@ -61,6 +61,13 @@ def test_parse_egress_both_services():
     assert parse_egress(IPSB) == ("198.51.100.207", "AS64497", "JSC ER-Telecom Holding")
 
 
+def test_partial_egress_needs_asn_for_same_address():
+    first = ("ipinfo", (0, '{"ip":"198.51.100.207"}', "", 0.1))
+    assert check_egress(Curl([first, ("ip.sb", (0, IPSB, "", 0.1))]), "direct", "", "asn:AS64497").ok
+    mismatch = Curl([first, ("ip.sb", (0, IPINFO, "", 0.1))])
+    assert "нет данных об ASN" in check_egress(mismatch, "direct", "", "asn:AS64496").detail
+
+
 def test_egress_falls_back_and_checks_expectation():
     curl = Curl([("ip.sb", (0, IPSB, "", 0.2))])
     e = check_egress(curl, "socks", "192.0.2.22:43132", "ip:198.51.100.207")

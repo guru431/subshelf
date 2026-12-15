@@ -526,3 +526,150 @@ def test_on_published_error_does_not_break_sync(env):
     rep = run_sync(conn, lambda s: panels[s.name], pub, NOW, on_published=boom)
     assert any(p.startswith("проверки:") for p in rep.problems)
     assert rep.groups["family"].startswith("published")
+
+
+def test_foreign_registry_cannot_clean_publication(env):
+    conn, _, pub, sync = env
+    g = group(conn)
+    sync()
+    before = (pub / g.token).read_bytes()
+    with closing(db.connect(":memory:")) as other, pytest.raises(ValueError, match="реестр"):
+        run_sync(other, None, pub, NOW)
+    assert (pub / g.token).read_bytes() == before
+    db.delete_group(conn, g.slug)
+    sync()
+    assert not (pub / g.token).exists()
+
+
+def test_detach_then_revoke_pins_original_panel(env):
+    conn, panels, _, sync = env
+    g = group(conn, servers=["pl01"])
+    sync()
+    db.detach_server(conn, "pl01")
+    db.delete_group(conn, g.slug)
+    srv = db.get_server(conn, "pl01")
+    srv.panel_url = "https://other.example.org/p"
+    db.upsert_server(conn, srv)
+    panels["pl01"] = FakePanel()
+    assert sync().problems
+    assert len(db.pending_deletes(conn)) == len(TRANSPORTS)
+    assert db.pending_revocations(conn)[0]["server"] == "pl01"
+    db.confirm_panel_move(conn, "pl01")
+    sync()
+    assert not db.pending_revocations(conn) and not db.pending_deletes(conn)
+
+
+def test_failed_restart_retries_and_uppercase_uuid_is_stable(env, monkeypatch):
+    conn, panels, pub, sync = env
+    g = group(conn, servers=["pl01"])
+    db.set_setting(conn, "restart_after_add", "1")
+    panel = panels["pl01"]
+    original = panel.restart_xray
+    monkeypatch.setattr(panel, "restart_xray", lambda: (_ for _ in ()).throw(PanelError("restart")))
+    assert sync().problems
+    for ib in panel.inbounds:
+        for cl in ib["settings"].get("clients", []):
+            cl["id"] = cl["id"].upper()
+    monkeypatch.setattr(panel, "restart_xray", original)
+    panel.calls.clear()
+    assert sync().groups[g.slug] == "published 2/2"
+    assert panel.calls == [("restart",)]
+    sync()
+    assert panel.calls == [("restart",)]
+    assert not db.panel_work(conn)
+
+
+def test_refresh_failure_invalidates_saved_snapshot_and_recovers(env, monkeypatch):
+    conn, panels, pub, sync = env
+    g = group(conn, servers=["pl01"], transports=["ws"])
+    sync()
+    db.detach_server(conn, "pl01")
+    db.update_group(conn, g.slug, g.title, ["pl01"], ["ws"], "")
+    db.set_group_enabled(conn, g.slug, True)
+    panel = panels["pl01"]
+    first = panel.list_inbounds()
+    with monkeypatch.context() as patch:
+        reads = iter([first, None])
+        patch.setattr(panel, "list_inbounds", lambda: next(reads))
+        report = sync()
+    assert "перечитать" in report.servers["pl01"]
+    assert db.get_server(conn, "pl01").snapshot is None
+    assert not (pub / g.token).exists()
+    assert sync().groups[g.slug] == "published 1/1"
+
+
+def test_invalid_path_does_not_break_other_group_or_offline_retry(env):
+    conn, panels, pub, sync = env
+    bad = group(conn, servers=["pl01"], transports=["ws"])
+    good = group(conn, slug="good", servers=["de02"], transports=["ws"])
+    for inbound in panels["pl01"].inbounds:
+        if inbound["id"] == 8:
+            inbound["streamSettings"]["wsSettings"]["path"] = 123
+    report = sync()
+    assert any("pl01 ws" in p for p in report.problems)
+    assert not (pub / bad.token).exists() and (pub / good.token).exists()
+    panels["pl01"].offline = True
+    data = json.loads(db.get_server(conn, "de02").snapshot)
+    data["ws"]["path"] = 123
+    db.save_snapshot(conn, "pl01", json.dumps(data), T0)
+    assert sync().groups["good"] == "published 1/1"
+
+
+def test_serving_rotation_and_composition_diffs(env):
+    conn, panels, pub, _ = env
+    first = group(conn, slug="aa", servers=["pl01"], transports=["ws"])
+    second = group(conn, slug="bb", servers=["pl01"], transports=["ws"])
+    seen = []
+
+    def run():
+        return run_sync(conn, lambda s: panels[s.name], pub, NOW, check_served=seen.append)
+
+    run()
+    db.update_group(conn, first.slug, first.title, ["pl01"], ["tcp-tls"], "")
+    report = run()
+    assert report.changes["aa"]["removed"] == [("pl01", "ws")]
+    assert report.changes["aa"]["added"] == [("pl01", "tcp-tls")]
+    assert report.changes["aa"]["excluded"] == [("pl01", "ws")]
+    assert conn.execute("SELECT COUNT(*) FROM serving_checks").fetchone()[0] == 4
+    run()
+    assert seen == [first.token, second.token, first.token]
+
+
+def test_cli_checks_owner_before_creating_database_and_reports_confirmation_failure(
+        env, tmp_path, monkeypatch, capsys):
+    import os
+    from dataclasses import replace
+
+    from subs import cli
+    from subs.config import from_env
+
+    conn, panels, pub, _ = env
+    cfg = replace(from_env({"SUBS_HOME": str(tmp_path)}), db=tmp_path / "t.sqlite")
+    cfg.lock.parent.mkdir()
+    monkeypatch.setattr(cli, "from_env", lambda: cfg)
+    monkeypatch.setattr(cli, "_lock", lambda p: os.open(p, os.O_CREAT | os.O_RDWR, 0o600))
+    monkeypatch.setattr(cli, "now_iso", NOW)
+    monkeypatch.setattr(cli, "PanelClient", lambda *args: panels["pl01"])
+    monkeypatch.setattr(cli, "served_problems", lambda *args: [])
+    g = group(conn, servers=["pl01"], transports=["ws"])
+    assert cli.main(["sync"]) == cli.main(["doctor", "--publication"]) == 0
+    backup = cfg
+    for pub_path in [pub, tmp_path / "other"]:
+        cfg = replace(backup, db=tmp_path / "missing.sqlite", pub_dir=pub_path)
+        assert cli.main(["sync"]) == 2 and not cfg.db.exists()
+        assert "SUBS_DB" in capsys.readouterr().err
+        assert (pub / g.token).is_file() and (cfg.export_dir / "fam.png").is_file()
+    cfg = backup
+    (pub / g.token).write_bytes(b"broken")
+    (cfg.export_dir / "fam.txt").unlink()
+    assert cli.main(["doctor", "--publication"]) == 1
+    report = capsys.readouterr().out
+    assert "fam" in report and "txt" in report and g.token not in report
+    db.rotate_group(conn, g.slug)
+    panel = panels["pl01"]
+    original = panel.list_inbounds
+    reads = iter([True, True, True, False])
+    monkeypatch.setattr(panel, "list_inbounds", lambda: original() if next(reads) else None)
+    assert cli.main(["sync"]) == 1
+    run = db.sync_runs(conn)[0]
+    assert run["status"] == "частично" and "отзыв №" in str(run["detail"]["problems"])

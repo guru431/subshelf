@@ -153,6 +153,61 @@ def test_token_failure_stores_disabled_server(tmp_path, conn):
     assert any("Invalid username" in m for m in msgs)
 
 
+def test_import_plan_and_invalid_inputs_preserve_registry(tmp_path, conn, monkeypatch, capsys):
+    import json
+
+    from subs import cli
+
+    inventory = tmp_path / "servers.json"
+    inventory.write_text(json.dumps(SERVERS))
+    cdir = creds(tmp_path, "pl01")
+    cfg = from_env({"SUBS_HOME": str(tmp_path / "clean")})
+    monkeypatch.setattr(cli, "from_env", lambda: cfg)
+    assert main(["import-servers", "--inventory", str(inventory), "--creds-dir", str(cdir),
+                 "--only", "pl01", "--dry-run"]) == 0
+    output = capsys.readouterr().out
+    assert "запрос токена" in output and "de02" not in output and not cfg.db.exists()
+    import_servers(conn, cdir, SERVERS[:1], make_token=lambda *a: "TOK", now=lambda: T0)
+    original = db.get_server(conn, "pl01")
+    creds_path = cdir / "pl01" / "proxy" / "_3x-ui.txt"
+    creds_path.write_text("server: https://127.0.0.1:99999/sec\nuser: u\npass: p\n")
+    messages = import_servers(conn, cdir, SERVERS[:1])
+    assert "позиция 1" in messages[0] and db.get_server(conn, "pl01") == original
+    with pytest.raises(ValueError, match="DNS"):
+        import_servers(conn, cdir, [dict(SERVERS[0], domain="https://node.example.org")])
+    assert db.get_server(conn, "pl01") == original
+
+
+def test_diagnostics_detect_old_schema_empty_cores_and_missing_publications(tmp_path, conn):
+    import sqlite3
+    from subs.checks import db as checks_db
+    from subs.checks import settings
+    from subs.doctor import readiness
+
+    cfg = from_env({"SUBS_HOME": str(tmp_path)})
+    cfg.cores_dir.mkdir(parents=True)
+    for name, version in settings.core_versions(conn).items():
+        (cfg.cores_dir / f"{name}-{version}").touch()
+    db.upsert_server(conn, db.Server("pl01", "https://panel.example.org", "t", "node.example.org", "PL"))
+    db.create_group(conn, "my", "My", ["pl01"], ["ws"], "", T0)
+    with closing(sqlite3.connect(cfg.checks_db)) as c:
+        c.executescript(checks_db.SCHEMA.replace("    alerts_off INTEGER NOT NULL DEFAULT 0,\n", ""))
+    before = cfg.checks_db.read_bytes()
+    failures = {name for name, good, detail in readiness(cfg, conn, T0) if not good}
+    assert {"Реестр проверок", "xray", "sing-box", "Публикация Happ", "Публикация NekoBox"} <= failures
+    assert before == cfg.checks_db.read_bytes()
+    with closing(checks_db.connect(cfg.checks_db)) as c:
+        checks_db.upsert_channel(c, checks_db.Channel("home", "Home", "direct", "", "ip:192.0.2.1", "wired"))
+        with c:
+            c.execute("INSERT INTO schedules VALUES (1, ?, 'mobile', 0, 0, 'empty')", (T0,))
+        assert ("Планировщик wired", False) in [(k, ok) for k, ok, _ in readiness(cfg, conn, T0)]
+        with c:
+            c.execute("INSERT INTO schedules VALUES (2, ?, 'wired', 0, 0, 'empty')", (T0,))
+        settings.put(conn, "check_schedule_wired_hours", "1")
+        assert ("Планировщик wired", True) in [(k, ok) for k, ok, _ in readiness(cfg, conn, T0)]
+        assert ("Планировщик wired", False) in [(k, ok) for k, ok, _ in readiness(cfg, conn, "2026-10-10")]
+
+
 def test_config_from_env_defaults_and_overrides():
     c = from_env({})
     assert c.db == DEFAULT_HOME / "data" / "subs.sqlite"

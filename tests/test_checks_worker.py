@@ -269,8 +269,95 @@ def test_subscription_unreachable_everywhere(env):
     c = env.checks()
     st = cdb.get_state(c, ("mts", "happ", "pl01", "tcp-tls"))
     res = cdb.get_result(c, st["last_result"])
-    assert (st["status"], res["stage"]) == ("fail", "link") and "HTTP 503" in res["detail"]
+    assert (st["status"], res["stage"]) == ("fail", "download") and "HTTP 503" in res["detail"]
     assert runner.calls == []
+
+
+def test_record_is_atomic_and_idempotent(env, monkeypatch):
+    enqueue(env, channels=["home"], clients=["happ"], servers=["pl01"], transports=["ws"])
+    worker = make(env, Ex(), Runner())
+    c = env.checks()
+    item, = cdb.take_cells(c, "home")
+    failure = CellResult("fail", "reply")
+    with monkeypatch.context() as patch:
+        def crash(*args, **kwargs):
+            raise RuntimeError("interrupted")
+
+        patch.setattr(cdb, "finish_cell", crash)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            worker._record(c, item, failure, [])
+    assert not cdb.history(c, item.cell) and not cdb.transitions(c, item.cell)
+    assert not cdb.get_state(c, item.cell)
+    cdb.requeue_running(c)
+    retry, = cdb.take_cells(c, "home")
+    worker._record(c, retry, failure, [])
+    worker._record(c, retry, failure, [])
+    assert len(cdb.history(c, retry.cell)) == 1
+    assert cdb.get_state(c, retry.cell)["fail_streak"] == 1
+
+
+def test_changed_group_does_not_consume_previous_work_or_state(env):
+    scope = dict(channels=["home"], clients=["happ"], servers=["pl01"], transports=["ws"])
+    enqueue(env, **scope)
+    c, s = env.checks(), env.subs()
+    worker = make(env, Ex(sub=body(["pl01"])), Runner())
+    worker.run_channel("home")
+    cell = ("home", "happ", "pl01", "ws")
+    assert cdb.states(c, jobs.versions(s))[cell]["status"] == "ok"
+    enqueue(env, **scope)
+    sdb.create_group(s, "other", "Other", ["pl01"], ["ws"], "", T0)
+    sdb.set_setting(s, "check_group", "other")
+    assert not cdb.states(c, jobs.versions(s))
+    assert enqueue(env, **scope)[1] == 1
+    cdb.set_channel(c, "home", alerts_on=1)
+    make(env, Ex(), Runner()).run_channel("home")
+    assert len(cdb.history(c, cell)) == 2 and not cdb.pending_notes(c)
+    assert cdb.get_state(c, cell)["fail_streak"] == 1
+    assert cdb.transitions(c, cell)[0]["old"] == "new"
+
+
+def test_worker_rejects_stale_served_link_and_skips_superseded_job(env):
+    s, c = env.subs(), env.checks()
+    scope = dict(channels=["home"], clients=["happ"], servers=["pl01"], transports=["ws"])
+    enqueue(env, **scope)
+    with s:
+        s.execute("INSERT INTO publication_links VALUES ('my','pl01','ws','changed','changed')")
+    assert enqueue(env, **scope)[1] == 1
+    runner = Runner()
+    make(env, Ex(sub=body(["pl01"])), runner).run_channel("home")
+    results = cdb.history(c, ("home", "happ", "pl01", "ws"))
+    assert len(results) == 1 and results[0]["stage"] == "version"
+    assert not runner.calls
+
+
+def test_late_result_from_previous_route_is_history_only(env):
+    enqueue(env, channels=["mts"], clients=["happ"], servers=["pl01"], transports=["ws"])
+    c = env.checks()
+    item, = cdb.take_cells(c, "mts")
+    ch = cdb.get_channel(c, "mts")
+    old = ch.generation
+    ch.address = "192.0.2.100:1080"
+    cdb.upsert_channel(c, ch)
+    assert cdb.get_channel(c, "mts").generation != old
+    cdb.save_channel_run(c, "mts", True, "", "", "", "", {}, T0, generation=old)
+    make(env, Ex(), Runner())._record(c, item, CellResult("ok"), [])
+    assert not cdb.states(c) and not cdb.last_channel_runs(c)
+    assert len(cdb.history(c, item.cell)) == 1
+
+
+def test_startup_digest_does_not_infer_mass_failure_from_bad_subset(env):
+    c = env.checks()
+    cdb.set_channel(c, "home", alerts_on=1)
+    cdb.save_channel_run(c, "home", True, "", "", "", "", {}, T0)
+    for server in ("aa", "bb", "cc", "dd"):
+        for transport in TRS:
+            cell = ("home", "happ", server, transport)
+            status = "fail" if transport == "ws" else "ok"
+            rid = cdb.save_result(c, None, "manual", cell, CellResult(status, "reply"), T0)
+            cdb.put_state(c, cell, status=status, since=T0, last_at=T0, last_result=rid, fail_streak=2)
+    make(env, Ex(), Runner())._initial_digest(c, T0)
+    assert not cdb.get_channel(c, "home").mass
+    assert [n.kind for n in cdb.pending_notes(c)] == ["cell"] * 4
 
 
 def test_net_failure_skips_core_for_whole_server(env):

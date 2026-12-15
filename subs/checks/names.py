@@ -76,7 +76,7 @@ def scope_servers(servers, scope: str) -> list[str]:
 
 def direct_channel(channels) -> str | None:
     """Часть target идёт на первом прямом канале («Дом»): нужен туннель до сервера, а не путь до него."""
-    return next((ch.name for ch in channels if ch.kind == "direct"), None)
+    return next((ch.name for ch in channels if ch.kind == "direct" and ch.klass == "wired" and ch.enabled), None)
 
 
 def plan_cells(names: list[str], servers: list[str], channels) -> list[tuple[str, str, str, str]]:
@@ -419,7 +419,7 @@ def verdict(cells, titles: dict[str, str]) -> dict[str, dict]:
         elif missing:
             out[name] = {"kind": "partial", "reasons": [f"не выполнено ячеек: {missing} — подробности в матрице"]}
         elif not any(c["part"] == "target" for c in cs):     # §2.1: без прямого канала цель не проверить
-            out[name] = {"kind": "partial", "reasons": ["цель не проверялась: нет включённого прямого канала"]}
+            out[name] = {"kind": "partial", "reasons": ["цель не проверялась: нет включённого прямого канала проводного класса"]}
         else:
             out[name] = {"kind": "ok", "reasons": []}
     return out

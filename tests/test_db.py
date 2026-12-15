@@ -132,6 +132,18 @@ def test_pending_deletes_queue(conn):
     assert db.pending_deletes(conn) == []
 
 
+def test_sync_lock_owner_reaps_interrupted_run_and_preserves_waiters(conn):
+    orphan = db.begin_sync_run(conn, "CLI", NOW)
+    db.claim_sync_run(conn, orphan, NOW)
+    waiter = db.begin_sync_run(conn, "CLI", NOW)
+    for _ in range(55):
+        run = db.begin_sync_run(conn, "CLI", NOW)
+        db.claim_sync_run(conn, run, NOW)
+        db.finish_sync_run(conn, run, NOW, "готово", {})
+    assert not conn.execute("SELECT 1 FROM sync_runs WHERE id=?", (orphan,)).fetchone()
+    assert conn.execute("SELECT status FROM sync_runs WHERE id=?", (waiter,)).fetchone()[0] == "waiting"
+
+
 def test_revocations_are_added_to_legacy_db_without_discarding_the_queue(tmp_path):
     path = tmp_path / "legacy.sqlite"
     with closing(sqlite3.connect(path)) as conn:

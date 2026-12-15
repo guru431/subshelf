@@ -49,7 +49,8 @@ def after_sync(cfg, sconn, published: dict[str, tuple[list[str], str]], now: str
     links, status = published[slug]
     if status != "published":        # неполный сбор — не повод считать ссылки новыми
         return None
-    old = json.loads(sdb.get_setting(sconn, "check_prev_links", "null"))
+    key = f"check_prev_links:{slug}"
+    old = json.loads(sdb.get_setting(sconn, key, "null"))
     group = sdb.get_group(sconn, slug)
     if group is None:
         return None
@@ -67,7 +68,9 @@ def after_sync(cfg, sconn, published: dict[str, tuple[list[str], str]], now: str
             job, n = jobs.enqueue(cconn, sconn, "change", desc, now, pairs={(srv, tr) for srv, tr, _ in changed})
         finally:
             cconn.close()
+        if not n:
+            return f"{desc} → нет доступных каналов, проверка отложена"
         out = f"{desc} → задание {job}, ячеек {n}"
     # запомнить — только после постановки: упавшая постановка повторится на следующем sync
-    sdb.set_setting(sconn, "check_prev_links", json.dumps(links, ensure_ascii=False))
+    sdb.set_setting(sconn, key, json.dumps(links, ensure_ascii=False))
     return out

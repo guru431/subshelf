@@ -22,7 +22,24 @@
 <form method="post" action="{{ P }}/settings/checks">
 <label>Контрольная группа <select name="group" required>
 {% for g in groups %}<option value="{{ g.slug }}"{% if g.slug == monitoring.check_group[0] %} selected{% endif %}>{{ g.title }}</option>{% endfor %}
-</select></label> <button>Сохранить группу проверок</button></form>
+</select></label>
+{% if unavailable %}<p role="alert" class="err">{{ unavailable }}</p>{% else %}
+{% for slug, plan in coverage.items() %}<div data-coverage="{{ slug }}">
+<p>{{ plan.cells }} ячеек · мобильные данные {{ plan.mb if plan.mb is not none else "не рассчитаны" }} МБ</p>
+{% for title, pairs in [('Совпадают',plan.common),('Добавятся',plan.added),('Исключаются',plan.removed)] %}
+<details{% if pairs and title != 'Совпадают' %} open{% endif %}><summary>{{ title }} ({{ pairs|length }})</summary>
+{% for server, transport in pairs %}{{ server }} {{ transport }}{% if not loop.last %}, {% endif %}{% endfor %}</details>{% endfor %}
+{% if plan.pending %}<p>Нужны измерения · {{ plan.pending|join(", ") }}</p>{% endif %}</div>{% endfor %}
+{% endif %}
+<button>Сохранить группу проверок</button></form>
+<script>
+const choice = document.querySelector('#checks-settings select');
+function showCoverage() {
+  for (const plan of document.querySelectorAll('[data-coverage]')) plan.hidden = choice.value !== plan.dataset.coverage;
+}
+choice.addEventListener('change', showCoverage);
+showCoverage();
+</script>
 <ul>{% for key, (value, source) in monitoring.items() %}<li><code>{{ key }}</code> · {{ value }} · {{ source }}{% if key.startswith("check_core_") %} · нужен перезапуск исполнителя{% endif %}</li>{% endfor %}</ul>
 </div>
 <div class="form-panel" id="mail"><h2>Уведомления</h2>

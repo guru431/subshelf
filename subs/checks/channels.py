@@ -106,8 +106,9 @@ def parse_egress(body: str) -> tuple[str, str, str]:
     return ip, asn, org
 
 
-def _ask(curl: Curl, route: list[str], urls, errors: list[str]) -> tuple[str, str, str] | None:
+def _ask(curl: Curl, route: list[str], urls, errors: list[str], *, need_asn=False, same_ip="") -> tuple[str, str, str] | None:
     """Первый сервис, ответивший адресом: (ip, asn, org)."""
+    partial = None
     for url in urls:
         rc, out, err, _ = curl(["-sS", "--fail", "--max-time", "10", *route, url], 15)
         if rc != 0:
@@ -115,14 +116,22 @@ def _ask(curl: Curl, route: list[str], urls, errors: list[str]) -> tuple[str, st
             continue
         try:
             ip, asn, org = parse_egress(out)
+            if ip:
+                ip = str(ipaddress.ip_address(ip))
         except (ValueError, KeyError, AttributeError) as e:
             errors.append(f"{url}: {e}")
             continue
         if not ip:                                  # ответ без адреса (лимит, ошибка сервиса) — к запасному
             errors.append(f"{url}: в ответе нет адреса: {out.strip()[:120]}")
             continue
+        if same_ip and same_ip != ip:
+            continue
+        if need_asn and not asn:
+            same_ip = ip
+            partial = (ip, "", org)
+            continue
         return ip, asn, org
-    return None
+    return partial
 
 
 def _zone_ip(curl: Curl, route: list[str], errors: list[str]) -> str:
@@ -148,13 +157,20 @@ def check_egress(curl: Curl, kind: str, address: str, expect: str) -> Egress:
             return Egress(False, detail=str(error))
     errors: list[str] = []
     route = curl_route(kind, address)
-    found = _ask(curl, route, EGRESS_URLS, errors)
+    need_asn = expect.startswith("asn:")
+    found = _ask(curl, route, EGRESS_URLS, errors, need_asn=need_asn)
     if found is None:
         ip = _zone_ip(curl, route, errors)
         if not ip:
             return Egress(False, detail="; ".join(errors))
-        _, asn, org = _ask(curl, [], [u.format(ip=ip) for u in ASN_BY_IP_URLS], errors) or ("", "", "")
-        found = ip, asn, org
+        found = ip, "", ""
+    if not found[1] and (need_asn or errors):
+        ip = str(ipaddress.ip_address(found[0]))
+        found = _ask(curl, [], [u.format(ip=ip) for u in ASN_BY_IP_URLS], errors,
+                     need_asn=True, same_ip=ip) or found
+    if need_asn and not found[1]:
+        return Egress(False, *found, detail=f"выход {found[0]}: нет данных об ASN, ожидался {expect}. "
+                      + "; ".join(errors))
     ip, asn, org = found
     if expect_matches(expect, ip, asn):
         return Egress(True, ip, asn, org)

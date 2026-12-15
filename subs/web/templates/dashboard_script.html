@@ -1,11 +1,18 @@
 const menus = Array.from(document.querySelectorAll('.action-menu'));
 const interval = document.querySelector('[data-history-interval]');
 if (interval) interval.addEventListener('change', () => {
-  const cutoff = Date.parse(interval.dataset.now) - Number(interval.value) * 3600000;
-  for (const sample of document.querySelectorAll('[data-measured]')) {
-    sample.hidden = interval.value !== '0' && Date.parse(sample.dataset.measured) < cutoff;
-  }
+  const url = new URL(location.href);
+  url.searchParams.set('period', interval.value);
+  url.searchParams.delete('offset');
+  location.assign(url);
 });
+for (const select of document.querySelectorAll('select[name=kind]')) {
+  const date = select.form.elements.until;
+  if (!date) continue;
+  const toggle = () => { date.disabled = select.value === 'block'; };
+  select.addEventListener('change', toggle);
+  toggle();
+}
 for (const point of document.querySelectorAll('.history-axis a')) point.addEventListener('click', () => {
   const measurement = document.querySelector(point.hash);
   measurement.open = true;
@@ -72,7 +79,26 @@ if (progress) {
         const update = doc.querySelector('[data-poll-status]');
         if (update) {
           progress.textContent = update.textContent;
-          if (update.dataset.active !== '1') return;
+          if (update.dataset.active !== '1') {
+            progress.dataset.active = '0';
+            const results = document.querySelector('#name-results');
+            if (results) {
+              const focus = document.activeElement;
+              const open = Array.from(results.querySelectorAll('details'), el => el.open);
+              const active = Array.from(results.querySelectorAll('summary,button')).indexOf(focus);
+              const modal = results.querySelector('dialog[open]')?.id;
+              const next = doc.querySelector('#name-results');
+              next.querySelectorAll('details').forEach((el, i) => { el.open = open[i]; });
+              results.replaceWith(next);
+              document.querySelector('.page-description').textContent = doc.querySelector('.page-description').textContent;
+              if (modal) document.getElementById(modal)?.showModal();
+              if (active >= 0) next.querySelectorAll('summary,button')[active]?.focus({preventScroll:true});
+            } else {
+              const matrix = document.getElementById('matrix');
+              if (matrix && !matrix.contains(document.activeElement)) matrix.replaceWith(doc.getElementById('matrix'));
+            }
+            return;
+          }
         }
       }
     } catch (error) {

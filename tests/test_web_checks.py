@@ -129,7 +129,68 @@ def test_startup_report_lists_failures_and_marks_selected_at_once(web):
     assert {(m.kind, m.channel, m.server) for m in cdb.list_marks(c)} == {("block", "mts", "uk01"),
                                                                           ("block", "site2", "pl01")}
     assert "uk01" not in client.get("/checks").text.split("Стартовая разметка")[1].split("</form>")[0]
-    assert post(client, "/checks/marks/bulk", comment="x") == "ничего не выбрано"
+    response = client.post("/checks/marks/bulk", data={"comment": "x"})
+    assert response.status_code == 400 and "ничего не выбрано" in response.text
+
+
+def test_invalid_mark_keeps_form_and_uses_error_style(web):
+    client, _, c = web
+    response = client.post("/checks/marks", data=dict(kind="block", area="server", channel="mts",
+                           client="happ", server="pl01", transport="ws", until="2026-10-04", comment="причина"))
+    assert response.status_code == 400 and 'role="alert" class="err"' in response.text
+    assert 'value="причина"' in response.text and 'value="server" selected' in response.text
+    assert not cdb.list_marks(c)
+
+
+def test_visible_confirmation_expires_when_route_changes(web):
+    import re
+
+    client, _, c = web
+    cdb.set_channel(c, "mts", enabled=False)
+    html = client.get("/checks").text
+    selection = re.search('name="selection" value="([a-f0-9]+)"', html)[1]
+    cdb.set_channel(c, "mts", enabled=True)
+    assert "изменился" in post(client, "/checks/run", visible="1", selection=selection)
+    assert not cdb.active_jobs(c)
+
+
+def test_history_includes_success_before_latest_page(web):
+    client, _, c = web
+    cell = ("home", "happ", "pl01", "ws")
+    state(c, cell, "ok")
+    for _ in range(100):
+        state(c, cell, "fail")
+    url = "/checks/cell?channel=home&client=happ&server=pl01&transport=ws&period=168"
+    text = client.get(url).text
+    assert f"Последний успех · {T0}" in text and "Предыдущий успех" in text
+    assert "Предыдущие измерения" in text and 'id="measurement-1"' in client.get(url + "&offset=100").text
+
+
+def test_missing_pair_and_control_coverage_use_the_same_scope(web, tmp_path):
+    from subs.publish import render_body
+
+    client, s, c = web
+    group = db.get_group(s, "my")
+    db.update_group(s, "my", group.title, ["pl01"], ["tcp-tls", "ws"], "")
+    db.create_group(s, "other", "Other", ["uk01"], ["ws"], "", T0)
+    with s:
+        db.set_group_status(s, "my", "kept-previous 0/2", T0)
+        db.save_publication_scope(s, "my", [("pl01", "tcp-tls")])
+    pub = tmp_path / "pub"
+    pub.mkdir()
+    for suffix in ("", ".nb"):
+        (pub / (group.token + suffix)).write_text(render_body(
+            [f"vless://{group.uuid}@vtt.pl01.nodes.example.org:443?security=tls"]))
+    for ch in cdb.list_channels(c, True):
+        for transport in ("tcp-tls", "ws"):
+            for key in ("happ", "nekobox"):
+                state(c, (ch.name, key, "pl01", transport), "ok")
+    html = client.get("/").text
+    assert "все каналы: всё работает" not in html and "#pair-pl01-ws" in html
+    matrix = client.get("/checks").text
+    assert 'id="pair-pl01-ws"' in matrix and "ссылки нет в текущей публикации" in matrix
+    coverage = client.get("/settings").text.split('data-coverage="other"')[1].split("</div>")[0]
+    assert "uk01 ws" in coverage and "pl01 ws" in coverage and "Нужны измерения" in coverage
 
 
 def test_mark_area_from_cell_card(web):

@@ -15,6 +15,8 @@ STATUS_RU = {"ok": "работает", "degraded": "деградация", "fail
              "unsupported": "клиент не поддерживает", "skipped": "не проверялось", "new": "новая"}
 STAGE_RU = {"net": "сеть до сервера", "core": "ядро не запустилось", "reply": "нет ответа",
             "volume": "обрыв на объёме", "parallel": "обрыв при параллельных соединениях",
+            "download": "подписка не получена", "parse": "не удалось разобрать подписку",
+            "version": "другая версия ссылки",
             "link": "ссылки нет в подписке", "channel": "канал неисправен"}
 GRACE_DAYS = 7       # без «разметка закончена» алерты по каналу включаются сами через неделю
 MASS_MIN_CELLS = 4   # одна упавшая ячейка из одной проверенной — не «массовый отказ»
@@ -32,13 +34,18 @@ class Done:
     observed_at: str = ""
 
 
-def update_state(conn, cell, res, result_id, reason: str, description: str, now: str) -> str | None:
+def update_state(conn, cell, res, result_id, reason: str, description: str, now: str, *, version="") -> str | None:
     """Обновить состояние ячейки и вернуть прежний статус. None — ячейку не проверяли (канал неисправен)."""
     if res.status == "skipped":
         return None
     st = cdb.get_state(conn, cell)
-    old = st["status"] if st else "new"
+    same_group = st and st["version"].partition(":")[0] == version.partition(":")[0]
+    old = st["status"] if same_group else "new"
+    if st and version != st["version"]:
+        conn.execute("DELETE FROM cell_state WHERE channel=? AND client=? AND server=? AND transport=?", cell)
+        st = None
     fields = {
+        "version": version,
         "status": res.status,
         "since": st["since"] if st and old == res.status else now,
         "last_at": now,
@@ -81,9 +88,10 @@ def _what(cell) -> str:
 
 
 def evaluate_run(conn, ch, egress_ok: bool, egress_detail: str, done: list[Done], now: str,
-                 *, configured: bool = True) -> None:
+                 *, configured: bool = True, initial=False) -> None:
+    generation = ch.generation
     ch = cdb.get_channel(conn, ch.name)
-    if ch is None or not alerts_active(conn, ch, now) or not configured:
+    if ch is None or ch.generation != generation or not alerts_active(conn, ch, now) or not configured:
         return
     if not egress_ok:
         if not ch.broken:
@@ -97,7 +105,7 @@ def evaluate_run(conn, ch, egress_ok: bool, egress_detail: str, done: list[Done]
                and not cdb.active_mark(marks, d.cell, "block", now)
                and not cdb.active_mark(marks, d.cell, "mute", now)]
     bad = [d for d in counted if d.res.bad]
-    if len(counted) < MASS_MIN_CELLS or len({d.cell[2] for d in counted}) < MASS_MIN_SERVERS:
+    if initial or len(counted) < MASS_MIN_CELLS or len({d.cell[2] for d in counted}) < MASS_MIN_SERVERS:
         if ch.mass:                  # массовый отказ продолжается; малый пакет его не отменяет
             return
     elif len(bad) * 2 > len(counted) and len({d.cell[2] for d in bad}) >= MASS_MIN_SERVERS:

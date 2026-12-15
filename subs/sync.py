@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -12,8 +13,9 @@ from . import db, external
 from .checks.changes import link_index
 from .file_batch import file_batch, recover_publication
 from .links import ServerView, group_links
-from .model import Endpoint, parse_panel_snapshot, snapshot_from_json, snapshot_to_json, vless_client_ids
-from .publish import GroupOutput, predict_outcome, publish
+from .model import Endpoint, client_id, parse_panel_snapshot, snapshot_from_json, snapshot_to_json, vless_client_ids
+from .ownership import ensure_owner
+from .publish import GroupOutput, predict_outcome, publish, without_fp
 from .transports import GROUP_PREFIX, TRANSPORTS, VISION, client_email
 
 MAX_PARALLEL = 5  # как New-MonitoringRunspacePool: не больше 5 одновременных обращений
@@ -32,6 +34,7 @@ class SyncReport:
     servers: dict[str, str] = field(default_factory=dict)
     groups: dict[str, str] = field(default_factory=dict)
     problems: list[str] = field(default_factory=list)
+    changes: dict[str, dict] = field(default_factory=dict)
     serving: str = "нет опубликованных файлов"
 
 
@@ -41,28 +44,38 @@ Snapshot = dict[str, Endpoint]
 def run_sync(conn, panel_for: Callable[[db.Server], Panel], pub_dir: Path,
              now: Callable[[], str], on_published: Callable[[dict], None] | None = None,
              check_served: Callable[[str], list[str]] | None = None) -> SyncReport:
+    owner = ensure_owner(conn, pub_dir)
     report = SyncReport()
     servers = {s.name: s for s in db.list_servers(conn) if s.enabled}
     groups = db.list_groups(conn, enabled_only=True)
     pending = db.pending_deletes(conn)
     revocations = db.pending_revocations(conn)
     targets = {n for g in groups for n in g.servers} | {s for _, s, _ in pending}
-    names = sorted((targets | {r["server"] for r in revocations}) & servers.keys())
+    work = db.panel_work(conn)
+    blocked = {name for name, row in work.items() if name in servers and servers[name].panel_url != row["panel_url"]}
+    for name in blocked:
+        report.servers[name] = "адрес панели изменился"
+        report.problems.append(f"{name}: ожидаются действия на прежней панели. Верните её адрес или "
+                               f"подтвердите перенос командой subshelf confirm-panel-move {name}")
+    names = sorted(((targets | work.keys()) & servers.keys()) - blocked)
     panels: dict[str, Panel] = {}
     try:
         for n in names:  # создаются в основном потоке; кривая строка сервера не валит прогон
             try:
+                db.validate_domain(servers[n].domain)
                 panels[n] = panel_for(servers[n])
             except Exception as e:
                 db.save_error(conn, n, str(e)[:500], now(), revision=servers[n].revision)
                 report.servers[n] = f"ошибка: {e}"
+                report.problems.append(f"{n}: {e}")
         emails: dict[str, set[str]] = {}
         fresh = _fetch_all(conn, panels, servers, emails, now, report)
         _process_deletes(conn, db.pending_deletes(conn), fresh, emails, panels, servers, now, report)
         restart = db.get_setting(conn, "restart_after_add", "0") == "1"
         groups = db.list_groups(conn, enabled_only=True)
         _ensure_clients(conn, groups, fresh, emails, panels, servers, now, report, restart)
-        _confirm_revocations(conn, revocations, servers, fresh, panels, now)
+        _confirm_revocations(conn, revocations, servers, fresh, panels, now, report)
+        db.finish_panel_work(conn)
         _report_unknown(conn, fresh, emails, report)
         upstream = _fetch_external(db.list_groups(conn, enabled_only=True))
         # Сериализуем чтение групп и запись файлов с отзывом в дашборде.
@@ -72,19 +85,36 @@ def run_sync(conn, panel_for: Callable[[db.Server], Panel], pub_dir: Path,
             groups = db.list_groups(conn, enabled_only=True)
 
             def replace(directory, changes, mode):
+                for g in groups:
+                    for suffix in ("", ".nb"):
+                        body = changes.get(g.token + suffix)
+                        if body:
+                            conn.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
+                                         (f"body:{g.slug}:{suffix}", sha256(body).hexdigest()))
+                changes[".subs-owner"] = owner.encode()
                 revision = batches.enter_context(file_batch(directory, changes, mode, publication=True))
                 db.set_publication_revision(conn, revision)
 
             published = _publish(conn, groups, pub_dir, now, report, upstream, replace)
-        served = [g.token for g in groups if published[g.slug][1] != "not-published"]
-        if check_served is not None and served:   # .htaccess общий: хватает одной группы
+        served = [g for g in groups if published[g.slug][1] != "not-published"]
+        if check_served is not None and served:
+            previous = db.get_setting(conn, "last_served_slug", "")
+            selected = sorted(served, key=lambda g: (g.slug <= previous, g.slug))[0]
             try:
-                issues = check_served(served[0])
+                issues = check_served(selected.token) or []
                 report.serving = "ошибка выдачи" if issues else "выдача проверена выборочно"
-                report.problems += issues
-            except Exception as e:                # проблемы прогона видны в дашборде и sync.log — без токена
+            except Exception as e:
                 report.serving = "ошибка проверки выдачи"
-                report.problems.append(f"раздача подписки: {type(e).__name__}: {str(e).replace(served[0], '<токен>')}")
+                issues = [f"раздача подписки: {type(e).__name__}: {str(e).replace(selected.token, '<токен>')}"]
+            report.problems += issues
+            with db.write_transaction(conn):
+                if (current := db.get_group(conn, selected.slug)) and current.token == selected.token:
+                    for client in ("happ", "nekobox"):
+                        errors = [p for p in issues if f"({client})" in p or
+                                  not any(c in p for c in ("(happ)", "(nekobox)"))]
+                        conn.execute("INSERT OR REPLACE INTO serving_checks VALUES (?,?,?,?)",
+                                     (selected.slug, client, now(), "; ".join(errors) or "ok"))
+            db.set_setting(conn, "last_served_slug", selected.slug)
         elif served:
             report.serving = "выдача не проверялась"
         if on_published is not None:
@@ -113,6 +143,16 @@ def _fetch_external(groups: list[db.Group]) -> dict[tuple[str, str], list[str] |
     return results
 
 
+def _snapshot(inbounds, name, report):
+    invalid = []
+    result = parse_panel_snapshot(inbounds, invalid)
+    for key in invalid:
+        detail = f"{name} {key}: недопустимый тип параметра входа"
+        if detail not in report.problems:
+            report.problems.append(detail)
+    return result
+
+
 def _fetch_all(conn, panels: dict[str, Panel], servers, emails, now, report) -> dict[str, Snapshot]:
     fresh: dict[str, Snapshot] = {}
     with ThreadPoolExecutor(max_workers=MAX_PARALLEL) as ex:
@@ -121,7 +161,7 @@ def _fetch_all(conn, panels: dict[str, Panel], servers, emails, now, report) -> 
             name = futures[fut]
             revision = servers[name].revision
             try:
-                snap, found = parse_panel_snapshot(fut.result())
+                snap, found = _snapshot(fut.result(), name, report)
             except Exception as e:  # сеть, панель, разбор — сервер живёт на прошлом снимке
                 db.save_error(conn, name, str(e)[:500], now(), revision=revision)
                 report.servers[name] = f"ошибка: {e}"
@@ -139,11 +179,17 @@ def _fetch_all(conn, panels: dict[str, Panel], servers, emails, now, report) -> 
 
 def _refresh(conn, name: str, panels, servers, fresh, emails, now, report) -> None:
     try:
-        snap, found = parse_panel_snapshot(panels[name].list_inbounds())
+        snap, found = _snapshot(panels[name].list_inbounds(), name, report)
         if not db.save_snapshot(conn, name, snapshot_to_json(snap), now(), revision=servers[name].revision):
             raise ValueError("настройки панели изменились во время запроса")
     except Exception as e:
-        report.problems.append(f"{name}: не удалось перечитать входы: {e}")
+        error = f"не удалось перечитать входы: {e}"
+        report.problems.append(f"{name}: {error}")
+        report.servers[name] = error
+        with conn:
+            conn.execute("UPDATE servers SET snapshot=NULL, snapshot_at=NULL, last_error=?, last_try_at=? "
+                         "WHERE name=? AND COALESCE((SELECT revision FROM server_connection_revisions "
+                         "WHERE name=?),0)=?", (error, now(), name, name, servers[name].revision))
         fresh.pop(name, None)  # клиентов по устаревшим данным не трогаем
         emails.pop(name, None)
         return
@@ -180,7 +226,7 @@ def _process_deletes(conn, pending, fresh, emails, panels, servers, now, report)
                 db.done_delete(conn, item_id)
 
 
-def _confirm_revocations(conn, revocations, servers, fresh, panels, now) -> None:
+def _confirm_revocations(conn, revocations, servers, fresh, panels, now, report) -> None:
     if not revocations:
         return
     queued = {(server, email) for _, server, email in db.pending_deletes(conn)}
@@ -220,6 +266,11 @@ def _confirm_revocations(conn, revocations, servers, fresh, panels, now) -> None
                 else:
                     updates.append((at, "", row["id"], server))
     db.update_revocation_servers(conn, updates)
+    for at, detail, operation, server in updates:
+        if not at:
+            report.problems.append(f"{server}: отзыв №{operation} — {detail}")
+            if report.servers.get(server) == "ok":
+                report.servers[server] = detail
 
 
 def _report_unknown(conn, fresh, emails, report) -> None:
@@ -244,22 +295,39 @@ def _ensure_clients(conn, groups, fresh, emails, panels, servers, now, report, r
             for key, ep in snap.items():  # все 8 входов: смена протоколов не трогает серверы
                 email = client_email(g.slug, key)
                 current = ep.clients.get(email)
-                if current == g.uuid or email in ep.disabled_clients:
+                if current == client_id(g.uuid) or email in ep.disabled_clients:
                     continue
                 try:
                     if current is not None:
-                        panels[name].del_client(email)  # свой клиент с чужим UUID: перевыпуск
+                        panels[name].del_client(email)
+                        changed.add(name)
                     panels[name].add_client(email, g.uuid, ep.inbound_id,
                                             "xtls-rprx-vision" if key in VISION else "")
                     changed.add(name)
                 except Exception as e:
                     report.problems.append(f"{name}: клиент {email}: {e}")
+    if restart:
+        with conn:
+            conn.executemany("INSERT INTO panel_work(server, panel_url, restart) VALUES (?,?,1) "
+                             "ON CONFLICT(server) DO UPDATE SET restart=1",
+                             [(name, servers[name].panel_url) for name in changed])
+    for name, work in db.panel_work(conn).items():
+        if not work["restart"]:
+            continue
+        if name not in fresh or work["panel_url"] != servers[name].panel_url:
+            report.problems.append(f"{name}: ожидается перезапуск Xray")
+            continue
+        try:
+            panels[name].restart_xray()
+            with conn:
+                conn.execute("UPDATE panel_work SET restart=0 WHERE server=? AND panel_url=?",
+                             (name, work["panel_url"]))
+            if name not in changed:
+                report.servers[name] = "повторный перезапуск Xray выполнен"
+        except Exception as e:
+            report.servers[name] = "ожидается перезапуск Xray"
+            report.problems.append(f"{name}: перезапуск Xray: {e}")
     for name in sorted(changed):
-        if restart:
-            try:
-                panels[name].restart_xray()
-            except Exception as e:
-                report.problems.append(f"{name}: перезапуск Xray: {e}")
         _refresh(conn, name, panels, servers, fresh, emails, now, report)
 
 
@@ -271,8 +339,17 @@ def managed_output(group, servers):
         if s is None:
             problems.append(f"сервер {name} выключен или удалён из реестра")
             continue
-        views.append(ServerView(s.name, s.domain, s.country, snapshot_from_json(s.snapshot) if s.snapshot else None))
+        try:
+            db.validate_domain(s.domain)
+            snap = snapshot_from_json(s.snapshot) if s.snapshot else None
+        except (ValueError, TypeError, AttributeError) as error:
+            problems.append(f"{name}: недопустимый домен или снимок ({type(error).__name__})")
+            snap = None
+        views.append(ServerView(s.name, s.domain, s.country, snap))
     links, issues, expected = group_links(group.slug, group.uuid, views, group.transports)
+    if len(link_index(links, {v.domain: v.name for v in views})) != len(links):
+        problems.append("Не все собранные ссылки распознаны")
+        links = []
     disabled = any(client_email(group.slug, key) in endpoint.disabled_clients
                    for view in views for key, endpoint in (view.snapshot or {}).items() if key in group.transports)
     return GroupOutput(group.token, group.title, group.announce, links, expected,
@@ -311,15 +388,17 @@ def _publish(conn, groups, pub_dir: Path, now, report, upstream, replace) -> dic
                 report.problems.append(f"{g.slug}: {result}")
             keep_previous = (g.published_at is not None
                              and (not isinstance(result, external.SourceError) or result.keep_previous))
+            if getattr(links, "rejected", 0):
+                report.problems.append(f"{g.slug}: принято {len(links)}, отклонено {links.rejected}")
             expected = max(1, len(links))
             outputs.append(GroupOutput(g.token, g.title, g.announce, links, expected,
                                        keep_previous=keep_previous, preserve_fingerprint=True))
             built[g.slug] = links
-            counts[g.slug] = (len(links), expected)
+            counts[g.slug] = (len(links), expected + getattr(links, "rejected", 0))
             continue
         for n in g.servers:
             s = servers.get(n)
-            if s and s.snapshot and report.servers.get(n) != "ok":
+            if s and s.snapshot and report.servers.get(n, "").startswith("ошибка"):
                 report.problems.append(f"{g.slug}: {n} — снимок от {s.snapshot_at or 'неизвестной даты'}")
         output, problems = managed_output(g, servers)
         report.problems += [f"{g.slug}: {p}" for p in problems]
@@ -337,9 +416,21 @@ def _publish(conn, groups, pub_dir: Path, now, report, upstream, replace) -> dic
             line += f" · {external_errors[g.slug]}"
         published_at = now() if st == "published" else None
         db.set_group_status(conn, g.slug, line, published_at)
-        if g.source_url is None and st != "kept-previous":
+        if g.source_url is None:
+            previous = {tuple(pair) for pair in g.live_scope}
+            requested = {(s, t) for s in g.servers for t in g.transports}
             domains = {servers[n].domain: n for n in g.servers if n in servers}
-            actual = link_index(built[g.slug], domains).keys() if st == "published" else ()
+            actual = link_index(built[g.slug], domains) if st == "published" else {}
+            if st != "kept-previous":
+                conn.execute("DELETE FROM publication_links WHERE slug=?", (g.slug,))
+                nb = link_index(without_fp(built[g.slug]), domains)
+                conn.executemany("INSERT INTO publication_links VALUES (?,?,?,?,?)",
+                                 [(g.slug, *pair, db.fingerprint(spec.key()), db.fingerprint(nb[pair].key()))
+                                  for pair, spec in actual.items()])
+            actual = previous if st == "kept-previous" else set(actual)
+            report.changes[g.slug] = dict(added=sorted(actual - previous), removed=sorted(previous - actual),
+                                          excluded=sorted(previous - requested), missing=sorted(requested - actual),
+                                          kept=st == "kept-previous")
             db.save_publication_scope(conn, g.slug, actual)
         if g.source_url is not None and published_at is not None:
             rows = built[g.slug]

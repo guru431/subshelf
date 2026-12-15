@@ -35,6 +35,12 @@
 {% else %}<div>{{ g.servers|join(', ') }} · {{ g.transports|length }} протоколов</div>{% endif %}
 {% if g.labels %}<div class="muted">Метки · {{ g.labels }}</div>{% endif %}
 {% if ready %}<div>{{ g.status }}{% if g.published_at %} · последняя сборка <time datetime="{{ g.published_at }}">{{ ages[g.slug] }}</time>{% endif %}</div>
+{% if missing[g.slug] %}
+<details><summary>Отсутствуют подключения ({{ missing[g.slug]|length }})</summary><ul>
+{% for server, transport in missing[g.slug]|sort %}<li>{{ server }} · {{ transport }} ·
+{% if (server, transport) in monitored %}<a href="{{ P }}/checks?server={{ server }}#pair-{{ server }}-{{ transport }}">Открыть в матрице</a>
+{% else %}<a href="{{ P }}/sync">Причина в отчёте синхронизации</a>{% endif %}</li>{% endfor %}
+</ul></details>{% endif %}
 {% if g.live_scope and g.live_scope|length != g.servers|length * g.transports|length %}
 <details><summary>Состав текущей выдачи</summary>
 <p>Запрошены {{ g.servers | join(', ') }} · {{ g.transports | join(', ') }}</p>

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+from uuid import UUID
 from dataclasses import asdict, dataclass, field
 
 from cryptography.hazmat.primitives import serialization
@@ -64,7 +65,18 @@ def _path(ss: dict) -> str:
     return ""
 
 
-def parse_inbounds(inbounds: list[dict]) -> dict[str, Endpoint]:
+def client_id(value: str) -> str:
+    try:
+        return str(UUID(value))
+    except ValueError:
+        return value
+
+
+def valid_endpoint(ep: Endpoint) -> bool:
+    return all(isinstance(v, str) for v in (ep.path, ep.sni, ep.sid, ep.pbk))
+
+
+def parse_inbounds(inbounds: list[dict], invalid=None) -> dict[str, Endpoint]:
     out: dict[str, Endpoint] = {}
     duplicates: dict[str, set[int]] = {}
     for raw in inbounds:
@@ -88,11 +100,19 @@ def parse_inbounds(inbounds: list[dict]) -> dict[str, Endpoint]:
                 pbk = x25519_public(rs.get("privateKey") or "")
             except ValueError:
                 pbk = ""
-        clients = {c["email"]: c["id"] for c in ib["settings"].get("clients") or []
+        clients = {c["email"]: client_id(c["id"]) for c in ib["settings"].get("clients") or []
                    if c.get("email") and c.get("id")}
         disabled = [c["email"] for c in ib["settings"].get("clients") or []
                     if c.get("email") and not c.get("enable", True)]
-        out[key] = Endpoint(key, int(ib["id"]), sni, sid, pbk, _path(ss), clients, disabled)
+        try:
+            path = _path(ss)
+        except AttributeError:
+            path = None
+        endpoint = Endpoint(key, int(ib["id"]), sni, sid, pbk, path, clients, disabled)
+        if valid_endpoint(endpoint):
+            out[key] = endpoint
+        elif invalid is not None:
+            invalid.append(key)
     if duplicates:
         details = [f"{key} ({', '.join(map(str, sorted(ids)))})"
                    for key, ids in sorted(duplicates.items())]
@@ -100,9 +120,9 @@ def parse_inbounds(inbounds: list[dict]) -> dict[str, Endpoint]:
     return out
 
 
-def parse_panel_snapshot(inbounds: list[dict]) -> tuple[dict[str, Endpoint], set[str]]:
+def parse_panel_snapshot(inbounds: list[dict], invalid=None) -> tuple[dict[str, Endpoint], set[str]]:
     emails = client_emails(inbounds)
-    return parse_inbounds(inbounds), emails
+    return parse_inbounds(inbounds, invalid), emails
 
 
 def _panel_clients(inbounds: list[dict]):
@@ -134,7 +154,7 @@ def client_emails(inbounds: list[dict]) -> set[str]:
 
 def vless_client_ids(inbounds: list[dict]) -> set[str]:
     """Учётные данные VLESS, включая отключённые клиенты и входы неизвестных транспортов."""
-    return {c["id"].lower() for protocol, c in _panel_clients(inbounds) if protocol == "vless"}
+    return {client_id(c["id"]) for protocol, c in _panel_clients(inbounds) if protocol == "vless"}
 
 
 def snapshot_to_json(snap: dict[str, Endpoint]) -> str:
@@ -142,4 +162,10 @@ def snapshot_to_json(snap: dict[str, Endpoint]) -> str:
 
 
 def snapshot_from_json(text: str) -> dict[str, Endpoint]:
-    return {k: Endpoint(**v) for k, v in json.loads(text).items()}
+    out = {}
+    for key, row in json.loads(text).items():
+        ep = Endpoint(**row)
+        if valid_endpoint(ep):
+            ep.clients.update({email: client_id(value) for email, value in ep.clients.items()})
+            out[key] = ep
+    return out

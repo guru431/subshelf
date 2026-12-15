@@ -25,7 +25,7 @@
 <td>{% if op.servers %}Подтверждён отзыв на {{ confirmed }}/{{ op.servers|length }} узлах
 <ul>{% for server, (at, detail) in op.servers.items() %}
 <li><a href="{{ P }}/servers#server-{{ server }}">{{ server }}</a> · {% if at %}ключ отсутствовал при проверке {{ at }}{% else %}ожидается подтверждение{% if detail %} · {{ detail }}{% endif %}{% endif %}</li>
-{% endfor %}</ul>{% else %}Доступом к узлам управляет внешний провайдер.{% endif %}</td>
+{% endfor %}</ul>{% elif op.external %}Доступом к узлам управляет внешний провайдер.{% else %}Нет узлов для подтверждения.{% endif %}</td>
 </tr>
 {% endfor %}
 </table></div>

@@ -11,7 +11,7 @@ import qrcode
 import qrcode.image.pure
 
 from .db import SLUG_RE
-from .file_batch import replace_files
+from .file_batch import file_batch, recover_export
 from .publish import TOKEN_RE
 
 INDEX = "groups-index.tsv"
@@ -59,8 +59,9 @@ def qr_png(data: str) -> bytes:
     return buf.getvalue()
 
 
-def export_groups(out: Path, groups: list[tuple[str, str, str]], public_base: str) -> None:
+def export_groups(out: Path, groups: list[tuple[str, str, str]], public_base: str, *, owner="") -> None:
     """groups — (slug, название, токен) раздаваемых групп."""
+    recover_export(out)
     files: dict[str, bytes | None] = {}
     index = []
     for slug, title, token in groups:
@@ -105,4 +106,7 @@ def export_groups(out: Path, groups: list[tuple[str, str, str]], public_base: st
     if legacy is not None and LEGACY_INDEX not in files:
         files[LEGACY_INDEX] = None
     files[INDEX] = ("\n".join(index) + "\n").encode()
-    replace_files(out, files, 0o600)
+    if owner:
+        files[".subs-owner"] = owner.encode()
+    with file_batch(out, files, 0o600, export=True):
+        pass

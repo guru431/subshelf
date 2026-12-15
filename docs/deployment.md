@@ -34,8 +34,13 @@ The HTTPS subscription origin serves only `pub/`. The generated `.htaccess` choo
 Add panel URLs, API tokens and public connection domains under **Серверы**. An optional bulk importer reads [a JSON inventory](../examples/servers.json) and one `NAME/proxy/_3x-ui.txt` file under the directory passed to `--creds-dir`. Each file contains `server: https://host:port/path`, `user:` and `pass:` lines. Use `credentials_dir` in an inventory entry if the directory name differs from the server name. File order determines server order. An existing API token is reused.
 
 ```bash
+subshelf import-servers --inventory /path/to/servers.json --creds-dir /path/to/credentials --dry-run
 subshelf import-servers --inventory /path/to/servers.json --creds-dir /path/to/credentials
 ```
+
+Use `--only NAME [NAME ...]` with either command. The preview validates the input and shows which groups use each server, which panel addresses and positions change, and where a token request is needed. It works on an in-memory copy without contacting panels. Use a DNS name in `domain` and a port from 1 through 65535 in the panel URL. Reimport keeps the existing public domain, country and disabled state. After correcting a failed first import, review the server and enable it explicitly.
+
+Resolve outstanding deletions, revocations and Xray restarts before replacing a panel. A change to its URL suspends these actions. Restore the original address to finish them on the old panel. Only if the same panel moved to a new address, verify the move and run `subshelf confirm-panel-move NAME` followed by `subshelf sync`. A failed required restart is retried on the next sync.
 
 Panel TLS certificate verification is enabled by default. Use the certificate's hostname or install your local CA. An existing installation can opt out explicitly with `SUBS_PANEL_VERIFY_TLS=false` when it connects to panels through a trusted private network.
 
@@ -50,12 +55,13 @@ Run `subshelf sync` on Linux as the service user with the service environment. R
 | Result | Files |
 | --- | --- |
 | Full build | All links and both client variants are published. |
-| At least half the expected links, including exactly 50% | The valid subset replaces the previous files. |
+| Managed group with at least half the expected links, including exactly 50% | The valid subset replaces the previous files. |
+| External source with at least one valid link | Accepted links replace the previous set. Rejected malformed links are counted and cause a partial result. A smaller valid list alone is a normal update. |
 | Below 50%, or a temporary source failure | The previous complete set can be retained when its servers, transports, token and source are still eligible. |
 | No eligible prior set | Files are removed. Turning off, rotating or deleting a group also removes the old URL. External sources returning HTTP 401, 403, 404 or 410 withdraw the publication. |
 | Serving check failed | Files are already written. The sync reports a serving failure independently of the build. |
 
-`sync` exits with 0 for a full successful run, 1 for an incomplete run with at least one usable publication, or 2 when no publication is available or startup fails. A failed serving check gives 1 when files exist. The importer returns 0 when all selected servers have API tokens, 1 for partial import, and 2 for invalid input or when none are ready.
+`sync` exits with 0 for a full successful run, 1 for an incomplete run with at least one usable publication, or 2 when no publication is available or startup fails. A failed serving check or pending revocation gives 1 when files exist. Each sync checks both client variants of the next available group in rotation. The sync page shows the latest results and changes to the published server and transport pairs. The importer returns 0 when all selected servers are enabled with API tokens, 1 for partial import, and 2 for invalid input or when none are ready.
 
 ## Run checks
 
@@ -74,12 +80,18 @@ CRON_TZ=UTC
 30 3 * * 0 /opt/subshelf/.venv/bin/subshelf check schedule mobile --with-blocked
 ```
 
-The weekly pass includes marked cells and uses additional mobile data. Review the shown estimate and the latest cell measurement. After three successful marked measurements Subshelf offers to remove the block mark.
+Use `subshelf check schedule wired --dry-run` or `subshelf check schedule mobile --with-blocked --dry-run` to see the new, queued and excluded cells and estimated payload per channel without changing the queue or purging history. The dashboard lists both the last scheduling attempt and the last created job. The weekly pass includes marked cells and uses additional mobile data. After three consecutive successes under a block mark the dashboard offers to remove it, even with mail disabled. `check channels set NAME --alerts on` lifts the mail ban. The grace period lasts seven days from the first check unless the operator finishes initial classification earlier.
+
+Declare the maximum expected gap in hours for each enabled class so `subshelf doctor` can evaluate scheduler freshness. For the above example, `subshelf check set check_schedule_wired_hours 2` and `subshelf check set check_schedule_mobile_hours 13` allow for scheduling delays. These settings only affect diagnosis. Without them the interval is reported as unverified. Doctor also checks both control-group files and the selected Linux executables. A legacy checks database may need the worker's automatic migration before diagnosis succeeds.
+
+Queue entries and current measurements refer to a particular group, link version and channel route. A stale queued check is skipped. Historical results remain in the cell view. Job totals survive removal of detailed queue items after one day. The dashboard offers retries while those details are available.
 
 The historical client defaults can be compared with a local capture using `python -m subs.checks.calibrate --help`. Compare one real measurement per supported transport and client before assuming the historical fingerprints apply to an upgraded installation.
 
 Set `SUBS_CHECK_MAIL_TO` and optionally `SUBS_CHECK_MAIL_FROM` and `SUBS_CHECK_DASHBOARD_URL` to send alerts through a local sendmail-compatible MTA. `check_mail_to` and `check_dashboard_url` values set through the CLI take precedence over the corresponding environment defaults.
 
 ## Preserve an existing installation
+
+Keep both `.subs-owner` files with the registry and their respective directories. Before the first write after a restore, run `subshelf doctor --publication` to compare local variants, headers, exports, QR codes, index and pending replacements without network access or displaying subscription URLs. A nonzero exit indicates a discrepancy. On the first upgrade, ownership of older files is checked against active and revoked tokens. If ownership differs, verify the configured paths and restore a matching backup. Sync stops before cleanup. An interrupted export can be resumed by running sync again. If a file differs from both recorded versions, preserve the edit separately and restore a known version before retrying.
 
 Stop writers before taking a consistent backup of SQLite and the authentication file. Preserve `SUBS_HOME`, `SUBS_PUBLIC_BASE`, `SUBS_ROOT_PATH`, the existing token files and any custom path overrides when upgrading. That keeps group URLs, database records, checks and dashboard credentials available. The older `subs` CLI alias and `subs.web.app:app` entry point remain available.

@@ -12,14 +12,22 @@
 {% if plan.issues %}<ul>{% for issue in plan.issues %}<li>{{ issue }}</li>{% endfor %}</ul>{% endif %}
 {% else %}<p>Включённых групп нет.</p>{% endfor %}
 </section>{% endif %}
+{% if serving_checks %}<details><summary>Последние проверки раздачи</summary>
+{% for row in serving_checks %}<p>{{ row.slug }} · {{ row.client }} · {{ row.checked_at }} · {{ row.result }}</p>{% endfor %}
+</details>{% endif %}
 <h2>История запусков</h2>
 {% for run in runs %}<details class="panel"{% if loop.first %} open{% endif %}>
-<summary>{{ run.started_at }} · {{ run.origin }} · {{ 'идёт' if run.status == 'running' else run.status }}
+<summary>{{ run.started_at }} · {{ run.origin }} · {{ 'идёт' if run.status == 'running' else 'ожидает блокировки' if run.status == 'waiting' else run.status }}
 {% if run.retry_of %} · повтор запуска {{ run.retry_of }}{% endif %}</summary>
 <p>Панели</p><ul>{% for name, state in run.detail.get('servers', {}).items() %}
 <li><a href="{{ P }}/servers#server-{{ name }}">{{ name }}</a> · {{ state }}</li>{% endfor %}</ul>
 <p>Сборка</p><ul>{% for slug, state in run.detail.get('groups', {}).items() %}
 <li><a href="{{ P }}/groups/{{ slug }}">{{ slug }}</a> · {{ state }}</li>{% endfor %}</ul>
+{% for slug, change in run.detail.get('changes', {}).items() %}
+<p>{{ slug }}{% if change.kept %} · сохранена предыдущая выдача{% endif %}</p>
+{% for field, label in [('added','Добавлены'),('removed','Исчезли'),('excluded','Исключены настройками'),('missing','Не вошли в выдачу')] %}
+{% if change[field] %}<p>{{ label }} · {% for server, transport in change[field] %}{{ server }} {{ transport }}{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+{% endfor %}{% endfor %}
 <p>Раздача · {{ run.detail.get('serving', 'ожидается') }}. Экспорт · {{ run.detail.get('export', 'ожидается') }}.</p>
 {% for problem in run.detail.get('problems', []) %}<p class="err">{{ problem }}</p>{% endfor %}
 {% if local_sync and run.finished_at %}<form method="post" action="{{ P }}/sync/retry">

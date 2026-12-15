@@ -10,6 +10,7 @@ from .. import db as sdb
 from ..config import read_inventory
 from . import db as cdb
 from . import install, jobs, reach, settings
+from .alerts import GRACE_DAYS
 from .proc import SubprocessExec
 from .worker import Worker
 
@@ -29,6 +30,7 @@ def add_parser(sub) -> None:
     rc.add_argument("--json", action="store_true", help="только сводка JSON, без таблицы")
     sc = cs.add_parser("schedule", help="плановый прогон (cron)")
     sc.add_argument("klass", choices=("wired", "mobile"))
+    sc.add_argument("--dry-run", action="store_true", help="показать состав и трафик без постановки и очистки")
     sc.add_argument("--with-blocked", action="store_true", help="вместе с отметками «блокирует провайдер»")
     ch = cs.add_parser("channels", help="каналы проверок")
     chs = ch.add_subparsers(dest="channels_cmd", required=True)
@@ -42,7 +44,7 @@ def add_parser(sub) -> None:
     onoff = st.add_mutually_exclusive_group()
     onoff.add_argument("--enable", action="store_true")
     onoff.add_argument("--disable", action="store_true")
-    st.add_argument("--alerts", choices=("on", "off"), help="off — писем по каналу нет вовсе (переносной роутер)")
+    st.add_argument("--alerts", choices=("on", "off"), help="off — запрет писем, on — снять запрет, льготная неделя с первой проверки")
     ic = cs.add_parser("install-core", help="поставить клиентское ядро с GitHub (сверка sha256)")
     ic.add_argument("core", choices=sorted(install.ASSETS))
     ic.add_argument("version")
@@ -74,7 +76,7 @@ def run(args, cfg, sconn, now) -> int:
             return 2
         print(f"{args.key} = {args.value}")
         return 0
-    cconn = cdb.connect(cfg.checks_db)
+    cconn = cdb.connect(cfg.checks_db, read_copy=getattr(args, "dry_run", False))
     try:
         if args.check_cmd == "channels":
             return _channels(cconn, args)
@@ -82,10 +84,25 @@ def run(args, cfg, sconn, now) -> int:
             return _reach(cconn, sconn, cfg, args, now)
         t = now()
         if args.check_cmd == "schedule":
-            cdb.purge(cconn, _days_ago(t, RETENTION_DAYS), _days_ago(t, 1))
-            job, n = jobs.enqueue(cconn, sconn, "schedule", f"по расписанию: {args.klass}", t,
-                                  klass=args.klass, with_blocked=args.with_blocked)
-            print(f"{t} schedule {args.klass}: задание {job}, ячеек {n}")
+            try:
+                plan = jobs.schedule_plan(cconn, sconn, t, args.klass, args.with_blocked)
+                for name, (new, queued, excluded, mb) in plan.items():
+                    print(f"{name}: новых {new}, уже в очереди {queued}, исключено {excluded}, ~{mb} МБ")
+                if args.dry_run:
+                    if not plan:
+                        print("Нет включённых каналов этого класса")
+                    return 0
+                cdb.purge(cconn, _days_ago(t, RETENTION_DAYS), _days_ago(t, 1))
+                job, n = jobs.enqueue(cconn, sconn, "schedule", f"по расписанию: {args.klass}", t,
+                                      klass=args.klass, with_blocked=args.with_blocked)
+                reason = (f"задание {job}" if job else "нет каналов" if not plan else
+                          "уже в очереди" if any(p[1] for p in plan.values()) else "нет подходящих ячеек")
+            except ValueError as error:
+                if not args.dry_run:
+                    _schedule_attempt(cconn, t, args, 0, str(error))
+                raise
+            _schedule_attempt(cconn, t, args, n, reason)
+            print(f"{t} schedule {args.klass}: {reason}, ячеек {n}")
             return 0
         probe = settings.probe(sconn)
         cells = jobs.cells_for(cconn, sconn, t, channels=args.channel, clients=args.client,
@@ -93,7 +110,7 @@ def run(args, cfg, sconn, now) -> int:
         if not cells:
             print("Нет ячеек. Проверьте включённые каналы, серверы и параметры фильтра.", file=sys.stderr)
             return 1
-        job, n = cdb.create_job(cconn, "manual", f"вручную: {_scope_text(args)}", cells, t)
+        job, n = cdb.create_job(cconn, "manual", f"вручную: {_scope_text(args)}", cells, t, versions=jobs.versions(sconn))
         print(f"задание {job}: ячеек {n}, данные ~{jobs.estimate_mb(n, probe)} МБ" if job
               else "ячейки уже в очереди")
         return 0
@@ -104,10 +121,35 @@ def run(args, cfg, sconn, now) -> int:
         cconn.close()
 
 
+def _schedule_attempt(conn, stamp, args, count, reason):
+    with conn:
+        conn.execute("INSERT INTO schedules(at, klass, with_blocked, added, reason) VALUES (?,?,?,?,?)",
+                     (stamp, args.klass, args.with_blocked, count, reason))
+
+
+def _alert_status(ch):
+    if ch.alerts_off:
+        return "выкл (запрет)"
+    if ch.alerts_on:
+        return "да (активны)"
+    if not ch.first_run_at:
+        return "нет (ожидание первой проверки)"
+    end = datetime.fromisoformat(ch.first_run_at) + timedelta(days=GRACE_DAYS)
+    return f"нет (льготный период до {end.isoformat()}, включение при следующей проверке после этой даты)"
+
+
 def _channels(cconn, args) -> int:
     if args.channels_cmd == "seed":
         try:
-            channels = [cdb.Channel(position=i, **item) for i, item in enumerate(read_inventory(args.inventory))]
+            channels = []
+            for i, item in enumerate(read_inventory(args.inventory)):
+                try:
+                    extra = item.keys() - {"name", "title", "kind", "address", "expect", "klass", "enabled", "note"}
+                    if extra:
+                        raise ValueError(f"неизвестные поля: {', '.join(sorted(extra))}")
+                    channels.append(cdb.validate_channel(cdb.Channel(position=i, **item)))
+                except (TypeError, ValueError) as error:
+                    raise ValueError(f"объект №{i + 1}: {error}") from error
             added = cdb.seed_channels(cconn, channels)
         except (OSError, TypeError, ValueError) as e:
             print(f"Инвентарь каналов: {e}", file=sys.stderr)
@@ -118,7 +160,7 @@ def _channels(cconn, args) -> int:
     if args.channels_cmd == "list":
         for ch in cdb.list_channels(cconn):
             print(f"{ch.name:8} {'вкл ' if ch.enabled else 'выкл'} {ch.kind:6} {ch.address:22} {ch.expect:22} "
-                  f"{ch.klass:6} алерты={'выкл' if ch.alerts_off else 'да' if ch.alerts_on else 'нет'}  {ch.title}")
+                  f"{ch.klass:6} алерты={_alert_status(ch)}  {ch.title}")
         return 0
     ch = cdb.get_channel(cconn, args.name)
     if ch is None:
@@ -136,7 +178,7 @@ def _channels(cconn, args) -> int:
         return 2
     if args.alerts:
         cdb.set_channel(cconn, ch.name, alerts_off=args.alerts == "off")
-    print(f"{ch.name}: сохранено")
+    print(f"{ch.name}: сохранено, алерты={_alert_status(cdb.get_channel(cconn, ch.name))}")
     return 0
 
 
@@ -154,6 +196,9 @@ def _reach(cconn, sconn, cfg, args, now) -> int:
     active = set(jobs.enabled_servers(sconn, group))
     items = reach.targets([(srv.name, reach.published_host(srv, group.transports))
                            for srv in sdb.list_servers(sconn) if srv.name in active], args.port)
+    if not any(item.role == "server" for item in items):
+        print("Нет активных серверов контрольной группы. Сводка сохранена без изменений.", file=sys.stderr)
+        return 1
     dead = 0
     for ch in chans:
         results = reach.probe_all(reach.tls_probe, ch.kind, ch.address, items)

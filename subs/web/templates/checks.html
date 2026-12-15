@@ -23,7 +23,7 @@
 <div class="toolbar group-filters">
 <form method="post" action="{{ P }}/checks/run" data-confirm="Проверить {{ shown }} ячеек? На мобильных каналах до {{ shown_mb }} МБ данных без учёта накладных расходов.">
 {{ hidden_filter() }}<input type="hidden" name="visible" value="1">
-<input type="hidden" name="shown_pairs" value="{{ shown_pairs|tojson|forceescape }}">
+<input type="hidden" name="selection" value="{{ slice_id }}">
 <button class="primary"{% if not shown or probe_error %} disabled{% endif %}>Проверить показанное ({{ shown }})</button></form>
 <span class="muted">Мобильные данные · до {{ shown_mb }} МБ{% if filt.view == 'servers' %} · все транспорты в показанных строках{% endif %}</span>
 <a class="button" href="{{ P }}/{{ matrix_back }}">Обновить</a>
@@ -43,7 +43,7 @@
 <thead><tr><th></th><th></th>{% for ch in chans %}<th colspan="{{ clients|length or 1 }}" title="{{ ch.note }}">{{ ch.title }}</th>{% endfor %}</tr>
 <tr><th>Сервер</th><th>Транспорт</th>{% for ch in chans %}{% for cl in clients %}<th>{{ cl.label }}</th>{% endfor %}{% endfor %}</tr></thead>
 <tbody>{% for r in rows %}
-<tr data-row="{{ r.server }}-{{ r.tkey }}"><td>{% if r.first %}<b>{{ r.server }}</b>{% endif %}</td><td>{{ r.label }}
+<tr id="pair-{{ r.server }}-{{ r.tkey }}" data-row="{{ r.server }}-{{ r.tkey }}"><td>{% if r.first %}<b>{{ r.server }}</b>{% endif %}</td><td>{{ r.label }}
 {% if r.tkey != "*" %}<form class="inline" method="post" action="{{ P }}/checks/run"
 {% if r.mobile_mb %} data-confirm="{{ r.server }} · {{ r.label }}. На мобильных каналах до {{ r.mobile_mb }} МБ данных без учёта накладных расходов. Запустить?"{% endif %}>
 <input type="hidden" name="server" value="{{ r.server }}"><input type="hidden" name="transport" value="{{ r.tkey }}">
@@ -61,19 +61,21 @@
 <p class="muted">✓ работает · ! деградация · × отказ · ⊘ блокируется · – клиент не поддерживает · · не проверялась. Бледный фон означает устаревшие данные, пунктир — заглушение.</p>
 <details class="panel"><summary>Задания ({{ jobs|selectattr('queued')|list|length }} ожидают)</summary>
 {% for j in jobs %}<details>
-<summary>Задание {{ j.id }} — {{ j.description }}: {{ j.done }} из {{ j.total }}</summary>
-<p>Источник {{ j.reason }} · создано {{ j.created_at }} · выполняется {{ j.running }} · ждёт {{ j.queued }} · пропущено {{ j.skipped }}</p>
+<summary>Задание {{ j.id }} — {{ j.description }} · {% if j.expired and not j.totals %}итоги не сохранились{% else %}{{ j.done }} из {{ j.total }}{% endif %}</summary>
+<p>Источник {{ j.reason }} · создано {{ j.created_at }}{% if not j.expired or j.totals %} · выполняется {{ j.running }} · ждёт {{ j.queued }} · пропущено {{ j.skipped }}{% endif %}</p>
 {% for channel, until in j.deferred %}<p>{{ channel }} · пауза до {{ until }}</p>{% endfor %}
 {% for problem in j.errors %}<p class="err">{{ problem.channel }} · {{ problem.at }} · {{ problem.detail }}</p>{% endfor %}
 {% if j.queued %}<form method="post" action="{{ P }}/checks/jobs/{{ j.id }}/cancel" data-confirm="Отменить ожидающие ячейки задания {{ j.id }}?">
 <input type="hidden" name="back_to" value="{{ matrix_back }}"><button>Отменить оставшиеся</button></form>{% endif %}
-{% if j.skipped %}<form method="post" action="{{ P }}/checks/jobs/{{ j.id }}/retry">
+{% if j.expired %}<p class="muted">Детализация удалена. Повтор по старым ячейкам недоступен.</p>
+{% elif j.skipped %}<form method="post" action="{{ P }}/checks/jobs/{{ j.id }}/retry">
 <input type="hidden" name="back_to" value="{{ matrix_back }}"><button>Повторить пропущенные</button></form>{% endif %}
 </details>{% else %}<p>Заданий пока нет.</p>{% endfor %}</details>
 <details class="panel"><summary>Каналы и расписание</summary>
 <p>Расписание задаётся вне Subshelf. Контрольная группа · {{ group.title if group else "не найдена" }}.</p>
 {% for klass, label in [('wired', 'Проводные'), ('mobile', 'Мобильные')] %}
-<p>{{ label }} · последнее плановое задание {{ last_schedule.get(klass, 'отсутствует') }}</p>{% endfor %}
+<p>{{ label }} · последнее плановое задание {{ last_schedule.get(klass, 'отсутствует') }}
+{% set attempt = attempts.get(klass) %} · последний вызов {% if attempt %}{{ attempt.at }} · {{ attempt.reason }} · новых {{ attempt.added }}{% if attempt.with_blocked %} · с блокировками{% endif %}{% else %}отсутствует{% endif %}</p>{% endfor %}
 {% for ch in chans %}<p><b>{{ ch.title }}</b> · {{ runs.get(ch.name, "ещё не проверялся") }}</p>
 <form method="post" action="{{ P }}/checks/run"{% if ch.klass == "mobile" %} data-confirm="{{ ch.title }}: около {{ est[ch.name] }} МБ данных. Запустить?"{% endif %}>
 <input type="hidden" name="channel" value="{{ ch.name }}"><input type="hidden" name="back_to" value="{{ matrix_back }}">
@@ -81,12 +83,13 @@
 <form method="post" action="{{ P }}/checks/run" data-confirm="Вся матрица: до {{ est_mobile }} МБ данных на мобильных каналах. Запустить?">
 <input type="hidden" name="back_to" value="{{ matrix_back }}"><button>Проверить всё</button></form>
 </details>
-{% if startup %}<details class="panel"><summary>Стартовая разметка ({{ startup|length }} каналов)</summary>
+{% if startup %}<details class="panel"{% if draft %} open{% endif %}><summary>Стартовая разметка ({{ startup|length }} каналов)</summary>
 <form method="post" action="{{ P }}/checks/marks/bulk">
-{% for x in report %}<p><label><input type="checkbox" name="pick" value="{{ x.channel }}|{{ x.server }}"{% if x.block %} checked{% endif %}>
+{% if draft %}<p role="alert" class="err">{{ draft.error }}</p>{% endif %}
+{% for x in report %}<p><label><input type="checkbox" name="pick" value="{{ x.channel }}|{{ x.server }}"{% if (draft and (x.channel ~ "|" ~ x.server) in draft.pick) or (not draft and x.block) %} checked{% endif %}>
 {{ x.title }} · {{ x.server }} · {{ x.n }} яч. · {{ x.verdict }}</label></p>
 {% else %}<p>Свежих отказов для разметки нет.</p>{% endfor %}
-{% if report %}<label>Комментарий<input type="text" name="comment" value="стартовый отчёт: блокирует провайдер"></label>
+{% if report or draft %}<label>Комментарий<input type="text" name="comment" value="{{ draft.comment if draft else 'стартовый отчёт: блокирует провайдер' }}"></label>
 <button>Отметить выбранные</button>{% endif %}
 </form>
 {% for ch in startup %}<form class="inline" method="post" action="{{ P }}/checks/channels/{{ ch.name }}/alerts-on"><button>{{ ch.title }} · разметка закончена</button></form> {% endfor %}

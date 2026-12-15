@@ -10,8 +10,10 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .external import source_url
+from .model import client_id
 from .transports import BY_KEY, GROUP_PREFIX, TRANSPORTS, client_email
 
 SCHEMA = """
@@ -60,6 +62,15 @@ CREATE TABLE IF NOT EXISTS pending_deletes (
     email TEXT NOT NULL,
     UNIQUE (server, email)
 );
+CREATE TABLE IF NOT EXISTS panel_work (
+    server TEXT PRIMARY KEY,
+    panel_url TEXT NOT NULL,
+    restart INTEGER NOT NULL DEFAULT 0
+);
+CREATE TRIGGER IF NOT EXISTS pin_panel AFTER INSERT ON pending_deletes
+BEGIN
+    INSERT OR IGNORE INTO panel_work(server, panel_url) SELECT name, panel_url FROM servers WHERE name=NEW.server;
+END;
 CREATE TABLE IF NOT EXISTS revocations (
     id INTEGER PRIMARY KEY,
     slug TEXT NOT NULL,
@@ -75,6 +86,16 @@ CREATE TABLE IF NOT EXISTS revocation_servers (
     confirmed_at TEXT,
     detail TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (revocation_id, server)
+);
+CREATE TABLE IF NOT EXISTS external_revocations (
+    id INTEGER PRIMARY KEY REFERENCES revocations(id)
+);
+INSERT OR IGNORE INTO panel_work(server, panel_url)
+SELECT name, panel_url FROM servers WHERE name IN
+    (SELECT server FROM pending_deletes UNION SELECT server FROM revocation_servers WHERE confirmed_at IS NULL);
+CREATE TABLE IF NOT EXISTS serving_checks (
+    slug TEXT REFERENCES groups(slug) ON DELETE CASCADE,
+    client TEXT, checked_at TEXT, result TEXT, PRIMARY KEY(slug, client)
 );
 CREATE TABLE IF NOT EXISTS server_connection_revisions (
     name TEXT PRIMARY KEY REFERENCES servers(name),
@@ -104,6 +125,10 @@ CREATE TABLE IF NOT EXISTS external_import_history (
     added INTEGER NOT NULL,
     removed INTEGER NOT NULL,
     retained INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS publication_links (
+    slug TEXT REFERENCES groups(slug) ON DELETE CASCADE,
+    server TEXT, transport TEXT, digest TEXT, nb_digest TEXT, PRIMARY KEY(slug, server, transport)
 );
 CREATE TABLE IF NOT EXISTS publication_scopes (
     slug TEXT PRIMARY KEY REFERENCES groups(slug) ON DELETE CASCADE,
@@ -181,6 +206,7 @@ class Revocation:
     created_at: str
     token_hash: str
     servers: dict[str, tuple[str | None, str]]
+    external: bool
 
 
 def connect(path: Path | str) -> sqlite3.Connection:
@@ -214,19 +240,48 @@ def read_copy(path: Path) -> sqlite3.Connection:
 def begin_sync_run(conn, origin: str, now: str, retry_of=None, *, coalesce=False) -> int | None:
     with write_transaction(conn):
         if coalesce and conn.execute(
-            """SELECT 1 FROM sync_runs WHERE origin=? AND retry_of IS ? AND status='running'
+            """SELECT 1 FROM sync_runs WHERE origin=? AND retry_of IS ? AND status IN ('running','waiting')
                AND (julianday(?) - julianday(started_at)) * 86400 < 20 LIMIT 1""",
             (origin, retry_of, now)).fetchone():
             return None
         return conn.execute(
-            "INSERT INTO sync_runs (origin, started_at, status, retry_of) VALUES (?, ?, 'running', ?)",
+            "INSERT INTO sync_runs (origin, started_at, status, retry_of) VALUES (?, ?, 'waiting', ?)",
             (origin, now, retry_of)).lastrowid
+
+
+def wait_for_sync_lock(conn, run_id, pid):
+    with conn:
+        conn.execute("UPDATE sync_runs SET detail=? WHERE id=? AND status='waiting'",
+                     (json.dumps({"pid": pid}), run_id))
+
+
+def reap_sync_runs(conn, now):
+    """Linux workers advertise their PID before waiting for flock."""
+    for row in conn.execute("SELECT id, detail, status, (julianday(?) - julianday(started_at))*86400 AS age "
+                            "FROM sync_runs WHERE finished_at IS NULL", (now,)).fetchall():
+        pid = json.loads(row["detail"]).get("pid")
+        if pid:
+            if not Path("/proc").is_dir() or Path(f"/proc/{pid}").exists():
+                continue
+        elif row["status"] != "waiting" or (row["age"] or 0) < 60:
+            continue
+        conn.execute("UPDATE sync_runs SET status='прервано', finished_at=? WHERE id=? AND finished_at IS NULL",
+                     (now, row["id"]))
+
+
+def claim_sync_run(conn, run_id, now):
+    # Владелец flock единственный, кто может выполнять синхронизацию.
+    with write_transaction(conn):
+        reap_sync_runs(conn, now)
+        conn.execute("UPDATE sync_runs SET status='прервано', finished_at=? WHERE status='running'", (now,))
+        conn.execute("UPDATE sync_runs SET status='running' WHERE id=?", (run_id,))
 
 
 def finish_sync_run(conn, run_id: int, now: str, status: str, detail: dict) -> None:
     with conn:
         conn.execute("UPDATE sync_runs SET finished_at=?, status=?, detail=? WHERE id=?",
                      (now, status, json.dumps(detail, ensure_ascii=False), run_id))
+        reap_sync_runs(conn, now)
         conn.execute("DELETE FROM sync_runs WHERE finished_at IS NOT NULL AND id NOT IN "
                      "(SELECT id FROM sync_runs ORDER BY id DESC LIMIT 50)")
 
@@ -281,6 +336,26 @@ def normalize_domain(domain: str) -> str:
     return domain.strip().rstrip(".").lower()
 
 
+def validate_domain(value: str) -> str:
+    domain = normalize_domain(value)
+    if (len(domain) > 249 or value.strip().endswith("..") or any(
+            not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+            for label in domain.split("."))):
+        raise ValueError("Укажите базовое DNS-имя без схемы, порта и пути")
+    return domain
+
+
+def validate_panel_url(value: str) -> None:
+    try:
+        url = urlsplit(value)
+        if (url.scheme not in {"https", "http"} or not url.hostname or url.username is not None
+                or url.fragment or url.query or url.port == 0 or url.netloc.endswith(":")
+                or any(c.isspace() or c == "\\" for c in value)):
+            raise ValueError
+    except ValueError:
+        raise ValueError("Укажите адрес панели HTTP(S) с корректным хостом и портом") from None
+
+
 def list_servers(conn) -> list[Server]:
     return [_server(r) for r in conn.execute(SERVER_SELECT + " ORDER BY position, name")]
 
@@ -299,7 +374,7 @@ def validate_server_name(name: str) -> None:
 
 def upsert_server(conn, s: Server) -> None:
     validate_server_name(s.name)
-    domain = normalize_domain(s.domain)
+    domain = validate_domain(s.domain)
     with write_transaction(conn):
         conflict = conn.execute("SELECT name FROM servers WHERE name!=? AND lower(rtrim(domain, '.'))=?",
                                 (s.name, domain)).fetchone()
@@ -428,20 +503,14 @@ def update_group(conn, slug: str, title: str, servers: list[str], transports: li
             conn.execute("UPDATE external_sources SET url=? WHERE slug=?", (current_source, slug))
             conn.execute("DELETE FROM external_imports WHERE slug=?", (slug,))
             conn.execute("DELETE FROM external_import_history WHERE slug=?", (slug,))
-            if unpublish is not None:
-                unpublish(old.token)
         if removed:
             _queue_group_deletes(conn, slug, removed)
         if removed or removed_transports or current_source != old.source_url:
+            if unpublish is not None:
+                unpublish(old.token)
             conn.execute("UPDATE groups SET status='pending', published_at=NULL WHERE slug=?", (slug,))
         elif set(transports) != set(old.transports) or set(servers) != set(old.servers):
             conn.execute("UPDATE groups SET status='pending' WHERE slug=?", (slug,))
-    if (removed or removed_transports) and unpublish is not None:
-        # Если sync уже успел выпустить обновлённый набор, его файл оставляем.
-        with write_transaction(conn):
-            current = get_group(conn, slug)
-            if current is None or current.token != old.token or current.published_at is None:
-                unpublish(old.token)
     return removed
 
 
@@ -457,7 +526,7 @@ def set_group_enabled(conn, slug: str, enabled: bool, *, unpublish=None) -> None
             conn.execute("UPDATE groups SET status='', published_at=NULL WHERE slug=?", (slug,))
 
 
-def detach_server(conn, name: str) -> list[tuple[str, str]]:
+def detach_server(conn, name: str, *, unpublish=None) -> list[tuple[str, str]]:
     """Убирает сервер из групп, оставляя его доступным для отзыва клиентов."""
     affected = []
     with write_transaction(conn):
@@ -471,6 +540,8 @@ def detach_server(conn, name: str) -> list[tuple[str, str]]:
                          (json.dumps(remaining), int(bool(remaining) and group.enabled), group.slug))
             _queue_group_deletes(conn, group.slug, [name])
             affected.append((group.slug, group.token))
+        if unpublish and affected:
+            unpublish([token for _, token in affected])
     return affected
 
 
@@ -495,6 +566,8 @@ def delete_group(conn, slug: str, *, unpublish=None, revoked_at: str | None = No
         if g is None:
             return []
         conn.execute("DELETE FROM groups WHERE slug=?", (slug,))
+        conn.executemany("DELETE FROM settings WHERE key=?", [(f"body:{slug}:",), (f"body:{slug}:.nb",),
+                                                             (f"check_prev_links:{slug}",)])
         _queue_group_deletes(conn, slug, g.servers)
         _record_revocation(conn, g, "delete", revoked_at)
     if unpublish is not None:
@@ -590,20 +663,46 @@ def fingerprint(secret: str) -> str:
     return sha256(secret.encode()).hexdigest()
 
 
+def panel_work(conn):
+    return {r["server"]: r for r in conn.execute(
+        """SELECT * FROM panel_work WHERE restart OR server IN
+           (SELECT server FROM pending_deletes UNION SELECT server FROM revocation_servers WHERE confirmed_at IS NULL)""")}
+
+
+def finish_panel_work(conn):
+    with conn:
+        conn.execute("""DELETE FROM panel_work WHERE NOT restart AND server NOT IN
+                     (SELECT server FROM pending_deletes UNION SELECT server FROM revocation_servers
+                      WHERE confirmed_at IS NULL)""")
+
+
+def confirm_panel_move(conn, name):
+    with write_transaction(conn):
+        if not conn.execute("UPDATE panel_work SET panel_url=(SELECT panel_url FROM servers WHERE name=?) "
+                            "WHERE server=?", (name, name)).rowcount:
+            raise ValueError("Нет ожидающих действий на панели")
+
+
 def _record_revocation(conn, group: Group, action: str, revoked_at: str | None) -> None:
     operation = conn.execute(
         "INSERT INTO revocations (slug, title, action, created_at, token_hash, uuid_hash) "
         "VALUES (?, ?, ?, COALESCE(?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')), ?, ?)",
-        (group.slug, group.title, action, revoked_at, fingerprint(group.token), fingerprint(group.uuid.lower())),
+        (group.slug, group.title, action, revoked_at, fingerprint(group.token), fingerprint(client_id(group.uuid))),
     )
+    if group.source_url:
+        conn.execute("INSERT INTO external_revocations VALUES (?)", (operation.lastrowid,))
+        return
+    emails = {client_email(group.slug, t.key) for t in TRANSPORTS}
+    servers = set(group.servers) | {s for _, s, email in pending_deletes(conn) if email in emails}
     conn.executemany("INSERT INTO revocation_servers (revocation_id, server) VALUES (?, ?)",
-                     ((operation.lastrowid, server) for server in group.servers))
+                     ((operation.lastrowid, server) for server in servers))
 
 
 def list_revocations(conn) -> list[Revocation]:
     rows = conn.execute(
         "SELECT r.id, r.slug, r.title, r.action, r.created_at, r.token_hash, "
-        "s.server, s.confirmed_at, s.detail FROM revocations r "
+        "s.server, s.confirmed_at, s.detail, r.id IN (SELECT id FROM external_revocations) AS external "
+        "FROM revocations r "
         "LEFT JOIN revocation_servers s ON r.id=s.revocation_id ORDER BY r.id DESC, s.server"
     )
     operations: dict[int, Revocation] = {}
@@ -611,7 +710,7 @@ def list_revocations(conn) -> list[Revocation]:
         op = operations.get(row["id"])
         if op is None:
             op = Revocation(row["id"], row["slug"], row["title"], row["action"], row["created_at"],
-                            row["token_hash"], {})
+                            row["token_hash"], {}, bool(row["external"]))
             operations[op.id] = op
         if row["server"] is not None:
             op.servers[row["server"]] = (row["confirmed_at"], row["detail"])

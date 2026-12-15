@@ -147,6 +147,15 @@ def node_fingerprints(links: list[str]) -> set[str]:
             if isinstance(data, dict):
                 data.pop("ps", None)
                 target = "vmess://" + json.dumps(data, sort_keys=True, separators=(",", ":"))
+        elif scheme.lower() in {"ssr", "vless"}:
+            body, sep = (_decode(payload), "/?") if scheme.lower() == "ssr" else (payload, "?")
+            base, _, query = body.partition(sep)
+            # Стабильная сортировка сохраняет порядок значений одного ключа.
+            params = [p for p in query.split("&") if p and not (
+                scheme.lower() == "ssr" and p.partition("=")[0] == "remarks")]
+            target = scheme.lower() + "://" + base
+            if params:
+                target += sep + "&".join(sorted(params, key=lambda p: p.partition("=")[0]))
         fingerprints.add(sha256(target.encode()).hexdigest())
     return fingerprints
 

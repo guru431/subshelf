@@ -16,6 +16,29 @@ NODE = "vless://11111111-1111-4111-8111-111111111111@node.example:443?security=t
 BODY = f"#routing: on\nhapp://routing/onadd/example\n{NODE}\n{NODE}\nhttps://other.example/subscribe\n"
 
 
+def test_fingerprints_ignore_cosmetic_changes_but_preserve_repeated_values():
+    def encode(data):
+        return base64.urlsafe_b64encode(data.encode()).decode().rstrip("=")
+
+    prefix = f"node.example:443:origin:aes-256-cfb:plain:{encode('example')}/?remarks="
+    ssr = ["ssr://" + encode(prefix + encode(label)) for label in ("title", "new")]
+    assert len(external.node_fingerprints(ssr)) == 1
+    assert len(external.node_fingerprints([NODE, NODE.replace("security=tls&fp=chrome", "fp=chrome&security=tls")])) == 1
+    assert len(external.node_fingerprints([NODE.replace("fp=chrome", seq)
+               for seq in ("fp=a&fp=b", "fp=b&fp=a")])) == 2
+
+
+def test_partial_external_batch_is_visible_in_report(tmp_path, monkeypatch):
+    rows = external.extract_links((NODE + "\n" + "vless://invalid\n" * 9).encode())
+    monkeypatch.setattr(external, "fetch_links", lambda url: rows)
+    with closing(db.connect(":memory:")) as c:
+        group = db.create_group(c, "other", "Other", [], [], "", NOW, upstream=SOURCE)
+        report = run_sync(c, None, tmp_path, lambda: NOW)
+        assert report.groups[group.slug] == "published 1/10"
+        assert "принято 1, отклонено 9" in report.problems[0]
+        assert (tmp_path / group.token).is_file()
+
+
 @pytest.mark.parametrize("encode", [lambda raw: raw, base64.b64encode,
                                    lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=")])
 def test_extract_only_known_connection_links(encode):

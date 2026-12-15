@@ -362,6 +362,54 @@ def test_servers_page_without_sync_and_bad_json(web):
     assert c.get("/servers").status_code == 200
 
 
+def test_group_edit_clear_labels_and_rollback_on_failure(web, tmp_path, monkeypatch):
+    from subs import file_batch
+
+    client, conn, _ = web
+    client.post("/groups/new", data={**FORM, "labels": "home"})
+    client.post("/groups/family", data=FORM)
+    assert db.get_group(conn, "family").labels == "home"
+    client.post("/groups/family", data={**FORM, "labels": ""})
+    g = db.get_group(conn, "family")
+    assert not g.labels
+    pub = tmp_path / "pub"
+    pub.mkdir()
+    files = [pub / g.token, pub / (g.token + ".nb")]
+    for path in files:
+        path.write_text("before")
+    conn.executescript("""CREATE TRIGGER reject_pause BEFORE UPDATE OF enabled ON groups
+                          BEGIN SELECT RAISE(ABORT, 'pause'); END;""")
+    assert client.post("/groups/family/toggle", data={"enabled": "0"}).status_code == 500
+    assert db.get_group(conn, "family").enabled and all(p.read_text() == "before" for p in files)
+    unlink = file_batch.Path.unlink
+
+    def fail_variant(self, *args, **kwargs):
+        if self == files[1]:
+            raise OSError("locked")
+        return unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(file_batch.Path, "unlink", fail_variant)
+    assert client.post("/groups/family", data={**FORM, "servers": ["pl01"]}).status_code == 500
+    assert db.get_group(conn, "family") == g and all(p.read_text() == "before" for p in files)
+
+
+def test_settings_work_with_unreadable_checks_database(web, tmp_path):
+    client, _, _ = web
+    (tmp_path / "c.sqlite").write_bytes(b"corrupt")
+    for path in ("/settings", "/settings?preview_mail=1"):
+        response = client.get(path)
+        assert response.status_code == 200 and "Мониторинг недоступен" in response.text
+
+
+def test_revocation_retry_error_does_not_claim_success(tmp_path, web_auth):
+    def fail():
+        raise OSError("not started")
+
+    client = TestClient(create_app(make_cfg(tmp_path, web_auth[0]), trigger_sync=fail), headers=web_auth[1])
+    response = client.post("/revocations/retry", follow_redirects=False)
+    assert "retry=1" not in response.headers["location"] and "sync_error=" in response.headers["location"]
+
+
 def test_csrf_foreign_origin_rejected(web):
     c, conn, _ = web
     r = c.post("/groups/new", data=FORM, headers={"Origin": "https://evil.example"},

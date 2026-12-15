@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from urllib.parse import quote
 
-from .model import Endpoint
+from .model import Endpoint, client_id
 from .transports import BY_KEY, TRANSPORTS, VISION, client_email
 
 # Явный отпечаток позволяет сохранить одинаковые параметры ссылок в клиентах с разными значениями по умолчанию.
@@ -75,7 +75,7 @@ def group_links(slug: str, uuid: str, servers: list[ServerView],
             if email in ep.disabled_clients:
                 problems.append(f"{s.name} {key}: клиент группы отключён")
                 continue
-            if ep.clients.get(email) != uuid:
+            if client_id(ep.clients.get(email, "")) != client_id(uuid):
                 problems.append(f"{s.name} {key}: клиент группы не заведён")
                 continue
             link = build_link(s.domain, ep, uuid, remark(s.name, s.country, key))

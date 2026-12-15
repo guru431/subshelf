@@ -114,6 +114,21 @@ def test_unblock_suggested_once_after_three_ok(c):
     assert run(c, "mts", [(cell, R("ok")), *others]) == []
 
 
+def test_unblock_dashboard_counts_from_current_mark_without_mail(c):
+    from subs.web.checks import _unblock
+
+    cell = ("mts", "happ", "uk01", "tcp-tls")
+    for _ in range(2):
+        update_state(c, cell, R("ok"), None, "manual", "", T0)
+    for _ in range(2):
+        mark = cdb.add_mark(c, "block", "mts", "uk01", "", "", "провайдер", T0)
+        for count in (1, 2, 3):
+            update_state(c, cell, R("ok"), None, "manual", "", T0)
+            tips = _unblock(cdb.states(c), cdb.list_marks(c), {"mts": "МТС"}, T0)
+            assert bool(tips) == (count == 3)
+        cdb.delete_mark(c, mark)
+
+
 def test_net_failure_with_server_working_elsewhere_suggests_block_once(c):
     cdb.save_channel_run(c, "home", True, "192.0.2.1", "", "", "", {}, T0)
     for x in cells("home", "uk01"):

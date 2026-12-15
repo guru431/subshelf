@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from hashlib import sha256
 import re
 from contextlib import contextmanager
 from pathlib import Path
@@ -10,6 +11,7 @@ from shutil import copy2, rmtree
 from tempfile import mkdtemp
 
 
+EXPORT_PREFIX = ".subs-export-"
 PUBLICATION_PREFIX = ".subs-publication-"
 MANIFEST = "files.json"
 
@@ -46,10 +48,39 @@ def recover_publication(directory: Path, committed_revision: str) -> None:
         rmtree(stage)
 
 
+def digest(path: Path):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(f"Недопустимый тип файла: {path.name}")
+    return sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+def recover_export(directory: Path) -> None:
+    for stage in directory.glob(EXPORT_PREFIX + "*"):
+        if stage.is_symlink() or not stage.is_dir():
+            continue
+        manifest = stage / MANIFEST
+        if not manifest.is_file():
+            continue
+        if not (stage / "committed").exists():
+            checks = json.loads(manifest.read_text(encoding="utf-8"))
+            restore = []
+            for name, (old, new) in checks.items():
+                if not re.fullmatch(r"[a-z0-9-]+\.(?:png|txt)|groups-index\.tsv|\.subs-owner", name):
+                    raise ValueError("Недопустимый манифест экспорта")
+                current = digest(directory / name)
+                if current == old:
+                    continue
+                if current != new or digest(stage / "previous" / name) != old:
+                    raise ValueError(f"Конфликт восстановления экспорта: {name}")
+                restore.append(name)
+            _restore(directory, stage, restore)
+        rmtree(stage)
+
+
 @contextmanager
-def file_batch(directory: Path, changes: dict[str, bytes | None], mode: int, *, publication=False):
+def file_batch(directory: Path, changes: dict[str, bytes | None], mode: int, *, publication=False, export=False):
     directory.mkdir(mode=0o700 if mode == 0o600 else 0o755, parents=True, exist_ok=True)
-    stage = Path(mkdtemp(prefix=PUBLICATION_PREFIX if publication else ".subs-", dir=directory))
+    stage = Path(mkdtemp(prefix=PUBLICATION_PREFIX if publication else EXPORT_PREFIX if export else ".subs-", dir=directory))
     recovery_needed = False
     try:
         incoming, previous = stage / "incoming", stage / "previous"
@@ -65,9 +96,11 @@ def file_batch(directory: Path, changes: dict[str, bytes | None], mode: int, *, 
                 pending = incoming / name
                 pending.write_bytes(body)
                 pending.chmod(mode)
-        if publication:
+        if publication or export:
+            manifest = ({name: [digest(previous / name), digest(incoming / name)]
+                         for name in changes} if export else list(changes))
             pending_manifest = stage / "pending.json"
-            pending_manifest.write_text(json.dumps(list(changes)), encoding="utf-8")
+            pending_manifest.write_text(json.dumps(manifest), encoding="utf-8")
             os.replace(pending_manifest, stage / MANIFEST)
         applied = []
         try:
@@ -79,6 +112,8 @@ def file_batch(directory: Path, changes: dict[str, bytes | None], mode: int, *, 
                     os.replace(incoming / name, path)
                 applied.append(name)
             yield stage.name
+            if export:
+                (stage / "committed").touch()
         except BaseException as error:
             try:
                 _restore(directory, stage, applied)

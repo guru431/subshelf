@@ -102,6 +102,17 @@ def test_add_channel_goes_last_and_name_is_unique(conn):
     assert cdb.get_channel(conn, "dacha").title == "Дача"
 
 
+def test_job_totals_survive_purge(conn):
+    job, _ = cdb.create_job(conn, "manual", "run", [CELL], T0)
+    item, = cdb.take_cells(conn, CELL[0])
+    cdb.finish_cell(conn, item.id, skipped=True)
+    cdb.close_finished_jobs(conn, T0)
+    cdb.purge(conn, "2026-09-01", "2026-10-10")
+    row, = cdb.job_details(conn, T0)
+    assert row["expired"] and row["done"] == row["total"] == row["skipped"] == 1
+    assert not cdb.retryable_cells(conn, job)
+
+
 def fill_channel(conn, name):
     cell = (name, "happ", "pl01", "tcp-tls")
     job, _ = cdb.create_job(conn, "manual", "x", [cell], T0)

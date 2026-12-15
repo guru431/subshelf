@@ -23,6 +23,8 @@ DEFAULTS: dict[str, str] = {
     "check_mail_to": "",
     "check_dashboard_url": "",
     "check_calibration": "",
+    "check_schedule_wired_hours": "",
+    "check_schedule_mobile_hours": "",
 }
 ENV_DEFAULTS = {"check_mail_to": "SUBS_CHECK_MAIL_TO", "check_dashboard_url": "SUBS_CHECK_DASHBOARD_URL"}
 PROBE_LIMITS = {"check_volume_bytes": 4 * 1024 * 1024, "check_parallel_bytes": 1024 * 1024,
@@ -50,10 +52,17 @@ def get(conn, key: str) -> str:
 def put(conn, key: str, value: str) -> None:
     if key not in DEFAULTS:
         raise ValueError(f"нет такой настройки проверок: {key} (есть: {', '.join(sorted(DEFAULTS))})")
+    if key == "check_group":
+        group = sdb.get_group(conn, value)
+        if not group or not group.enabled or group.source_url:
+            raise ValueError("Выберите включённую управляемую группу")
     sdb.set_setting(conn, key, validate(key, value))
 
 
 def validate(key: str, value: str) -> str:
+    if key in ("check_schedule_wired_hours", "check_schedule_mobile_hours"):
+        if value and not re.fullmatch(r"[1-9][0-9]{0,3}", value):
+            raise ValueError(f"{key}: ожидается интервал в часах")
     if key in PROBE_LIMITS:
         limit = PROBE_LIMITS[key]
         if not re.fullmatch(r"[0-9]{1,8}", value) or not 1 <= int(value) <= limit:

@@ -24,6 +24,26 @@ def test_normalize_names_takes_pasted_urls_and_dedupes():
     assert names.normalize_names(text) == ["strm.yandex.ru", "ya.ru", "mail.ru", "api-maps.yandex.ru"]
 
 
+def test_target_requires_enabled_wired_direct_and_deletion_keeps_verdict():
+    mobile = replace(HOME, name="mobile", klass="mobile")
+    assert names.direct_channel([mobile, replace(HOME, enabled=False)]) is None
+    assert names.direct_channel([mobile, HOME]) == "home"
+    c = cdb.connect(":memory:")
+    try:
+        for ch in [HOME, MTS]:
+            cdb.upsert_channel(c, ch)
+        plan = names.plan_cells(["test.example.org"], ["pl01"], [HOME, MTS])
+        tid = cdb.create_name_test(c, ["test.example.org"], ["pl01"], "all", {}, plan, "2026-12-01")
+        for item in cdb.name_cells(c, tid):
+            status = "blocked" if item["channel"] == "mts" else "ok"
+            cdb.finish_name_cell(c, item["id"], status, "", {}, "2026-12-01")
+        cdb.close_finished_name_tests(c, "2026-12-01")
+        cdb.delete_channel(c, "mts")
+        assert names.verdict(cdb.name_cells(c, tid), {})["test.example.org"]["kind"] == "bad"
+    finally:
+        c.close()
+
+
 @pytest.mark.parametrize("bad", ["localhost", "192.0.2.4", "-a.ru", "a_b.ru", "ya..ru", "[::1]", "a.123"])
 def test_normalize_names_rejects_non_hostnames(bad):
     with pytest.raises(ValueError, match="не имя хоста"):

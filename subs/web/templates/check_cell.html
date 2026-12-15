@@ -15,7 +15,7 @@
 {% if observed.group %}<dt>Группа и версия выдачи</dt><dd>{{ observed.group }} · {{ observed.publication or "время сборки неизвестно" }}</dd>{% endif %}
 <dt>Выход канала</dt><dd>{{ "Подтверждён при измерении" if observed.egress else "Нет подтверждения в записи" }}</dd>
 <dt>Получение подписки</dt><dd>{{ "Получена через канал" if subs == "ok" else subs or "Нет данных" }}</dd>
-<dt>Наличие ссылки</dt><dd>{{ "Отсутствует" if result and result.stage == 'link' else "Обнаружена при проверке" if observed.has_link else "Нет данных" }}</dd>
+<dt>Наличие ссылки</dt><dd>{{ "Не удалось проверить" if result and result.stage in ('download', 'parse') else "Отсутствует" if result and result.stage == 'link' else "Обнаружена при проверке" if observed.has_link else "Нет данных" }}</dd>
 <dt>Подключение</dt><dd>{{ timings.reply ~ " с" if timings.reply is defined else "Нет измерения" }}</dd>
 <dt>Передача данных</dt><dd>{{ timings.volume ~ " с" if timings.volume is defined else "Нет измерения" }}</dd>
 </dl>
@@ -33,8 +33,11 @@
 <h3>История измерений</h3>
 {% if last_ok %}<p>Последний успех · {{ last_ok.at }}</p>{% endif %}
 {% if state and state.status in ("degraded", "fail") %}<p>Длительность текущего отклонения · {{ hours_since }} ч</p>{% endif %}
+<label>Период <select data-history-interval>{% for hours, name in [(0,'Вся история'),(24,'Сутки'),(168,'Неделя')] %}<option value="{{ hours }}"{% if period == hours %} selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>
+{% if offset %}<a href="{{ P }}/{{ back_to }}&amp;period={{ period }}&amp;offset={{ [offset-100,0]|max }}">Следующие по времени</a>{% endif %}
+{% if more %}<a href="{{ P }}/{{ back_to }}&amp;period={{ period }}&amp;offset={{ offset+100 }}">Предыдущие измерения</a>{% endif %}
 {% if history %}
-<label>Период <select data-history-interval data-now="{{ stamp }}"><option value="0">Вся история</option><option value="24">Сутки</option><option value="168">Неделя</option></select></label>
+<p class="muted">Показаны измерения {{ offset+1 }}–{{ offset+history|length }} от новых к старым. Срок хранения до 30 дней.</p>
 <div class="history-axis" role="group" aria-label="Шкала времени измерений">
 {% for h in history %}<a class="{{ h.cls }}" href="#measurement-{{ h.id }}" data-measured="{{ h.at }}"
    style="--point:{{ h.position }}%" aria-label="{{ h.at }} · {{ status_ru.get(h.status, h.status) }}" title="{{ h.at }}"></a>{% endfor %}
@@ -43,7 +46,7 @@
 <div class="history-list">
 {% for h in history %}<details data-measured="{{ h.at }}" id="measurement-{{ h.id }}">
 <summary><time datetime="{{ h.at }}">{{ h.at }}</time> · {{ status_ru.get(h.status, h.status) }}</summary>
-<p>{{ h.reason }} · {{ stage_ru.get(h.stage, h.stage) or "все выполненные этапы прошли" }}</p>
+<p>{% if h.observation.group %}{{ h.observation.group }} · {{ h.observation.publication or "без даты сборки" }} · {% endif %}{{ h.reason }} · {{ stage_ru.get(h.stage, h.stage) or "все выполненные этапы прошли" }}</p>
 {% if h.detail %}<p>{{ h.detail }}</p>{% endif %}
 {% if h.shown_params %}<p>Параметры · {% for key, value in h.shown_params.items() %}{{ key }}={{ value or '—' }}{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
 {% if h.baseline %}<p>Предыдущий успех · {{ h.baseline.at }} · {{ h.baseline.core_version }}
@@ -63,10 +66,11 @@
 <form class="inline" method="post" action="{{ P }}/checks/marks/{{ m.id }}/delete"><input type="hidden" name="back_to" value="{{ back_to }}"><button>Снять</button></form></li>
 {% else %}<li class="muted">нет</li>{% endfor %}</ul>
 <form method="post" action="{{ P }}/checks/marks">
-<label>Тип <select name="kind"><option value="block">блокирует провайдер</option><option value="mute">заглушить</option></select></label>
-<label>Область <select name="area"><option value="cell">только эта ячейка</option><option value="server">весь сервер на этом канале</option><option value="transport">этот транспорт на этом канале</option></select></label>
-<input type="text" name="comment" placeholder="почему (обязательно)">
-<label>Срок заглушения<input type="date" name="until" min="{{ stamp[:10] }}"></label>
+{% if draft %}<p role="alert" class="err" tabindex="-1" autofocus>{{ draft.error }}</p>{% endif %}
+<label>Тип <select name="kind"><option value="block">блокирует провайдер</option><option value="mute"{% if draft and draft.kind == "mute" %} selected{% endif %}>заглушить</option></select></label>
+<label>Область <select name="area"><option value="cell">только эта ячейка</option><option value="server"{% if draft and draft.area == "server" %} selected{% endif %}>весь сервер на этом канале</option><option value="transport"{% if draft and draft.area == "transport" %} selected{% endif %}>этот транспорт на этом канале</option></select></label>
+<input type="text" name="comment" value="{{ draft.comment if draft else '' }}" placeholder="почему (обязательно)">
+<label>Срок заглушения<input type="date" name="until" value="{{ draft.until if draft else '' }}" min="{{ stamp[:10] }}"></label>
 <input type="hidden" name="channel" value="{{ chan.name }}"><input type="hidden" name="client" value="{{ client.key }}">
 <input type="hidden" name="server" value="{{ server }}"><input type="hidden" name="transport" value="{{ transport }}">
 <input type="hidden" name="back_to" value="{{ back_to }}"><button>Отметить</button></form>

@@ -52,6 +52,8 @@ def matrices(t, cells, chans) -> tuple[list[dict], list[dict]]:
     direct = next((x["channel"] for x in cells if x["part"] == "target"), None)
     columns = ([{"part": "target", "channel": direct, "title": "Цель через сервер"}] if direct else []) + \
         [{"part": "dpi", "channel": ch.name, "title": ch.title} for ch in chans if ch.name in in_test]
+    for name in sorted(in_test - {ch.name for ch in chans}):
+        columns.append({"part": "dpi", "channel": name, "title": f"{name} (канал удалён)"})
     out = []
     for n in json.loads(t["names"]):
         used_on = {u.split(":")[0] for u in info.get(n, {}).get("used", [])}

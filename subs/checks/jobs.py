@@ -16,6 +16,33 @@ def enabled_servers(sconn, group) -> list[str]:
     return [name for name in group.servers if name in active]
 
 
+def versions(sconn, group=None):
+    if group is None:
+        group = sdb.get_group(sconn, settings.get(sconn, "check_group"))
+    if not group or not group.enabled:
+        return {}
+    links = {(r[0], r[1]): r[2] for r in sconn.execute(
+        "SELECT server, transport, digest FROM publication_links WHERE slug=?", (group.slug,))}
+    return {(n, t): group.slug + ":" + sdb.fingerprint(group.token + links.get((n, t), ""))
+            for n in enabled_servers(sconn, group) for t in group.transports}
+
+
+def schedule_plan(cconn, sconn, now, klass, with_blocked):
+    chans = [ch for ch in cdb.list_channels(cconn, True) if ch.klass == klass]
+    candidates = cells_for(cconn, sconn, now, klass=klass)
+    marks = cdb.list_marks(cconn)
+    pending = cdb.queued_cells(cconn)
+    current = versions(sconn)
+    probe = settings.probe(sconn)
+    plan = {}
+    for ch in chans:
+        cells = [c for c in candidates if c[0] == ch.name]
+        eligible = [c for c in cells if with_blocked or not cdb.active_mark(marks, c, "block", now)]
+        new = [c for c in eligible if (*c, current[c[2:]], ch.generation) not in pending]
+        plan[ch.name] = (len(new), len(eligible) - len(new), len(cells) - len(eligible), estimate_mb(len(new), probe))
+    return plan
+
+
 def cells_for(cconn, sconn, now: str, *, channels=None, klass=None, clients=None, servers=None,
               transports=None, pairs=None, with_blocked: bool = True) -> list[cdb.Cell]:
     slug = settings.get(sconn, "check_group")
@@ -41,7 +68,7 @@ def cells_for(cconn, sconn, now: str, *, channels=None, klass=None, clients=None
 
 def enqueue(cconn, sconn, reason: str, description: str, now: str, **scope) -> tuple[int | None, int]:
     cells = cells_for(cconn, sconn, now, **scope)
-    return cdb.create_job(cconn, reason, description, cells, now) if cells else (None, 0)
+    return cdb.create_job(cconn, reason, description, cells, now, versions=versions(sconn)) if cells else (None, 0)
 
 
 def estimate_mb(cells: int, probe=None) -> int:

@@ -1,4 +1,5 @@
 import json
+import os
 from contextlib import closing
 
 import pytest
@@ -33,6 +34,13 @@ def seed_args(tmp_path):
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
+    return isolated_home(tmp_path, monkeypatch)
+
+
+def isolated_home(tmp_path, monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("SUBS_"):
+            monkeypatch.delenv(key)
     monkeypatch.setenv("SUBS_HOME", str(tmp_path))
     cfg = from_env()
     cfg.db.parent.mkdir(parents=True)
@@ -99,3 +107,61 @@ def test_schedule_wired_and_settings(home, seed_args, capsys):
     with closing(sdb.connect(home.db)) as s:
         assert settings.get(s, "check_parallel_n") == "4"
     assert cli.main(["check", "set", "check_nonsense", "1"]) == 2
+
+
+
+def test_cli_home_isolates_explicit_paths(tmp_path, monkeypatch, seed_args):
+    outside = tmp_path / "outside.sqlite"
+    with closing(cdb.connect(outside)):
+        pass
+    before = outside.read_bytes()
+    monkeypatch.setenv("SUBS_CHECKS_DB", str(outside))
+    monkeypatch.setenv("SUBS_DB", str(outside))
+    cfg = isolated_home(tmp_path / "sandbox", monkeypatch)
+    assert cli.main(seed_args) == cli.main(["check", "schedule", "wired"]) == 0
+    assert cfg.checks_db.is_relative_to(tmp_path / "sandbox")
+    assert outside.read_bytes() == before
+
+
+@pytest.mark.parametrize(("key", "invalid"), [("enabled", 2), ("title", None), ("expect", None)])
+def test_invalid_seed_does_not_import_partial_inventory(home, tmp_path, seed_args, capsys, key, invalid):
+    path = tmp_path / "channels.json"
+    records = json.loads(path.read_text(encoding="utf-8"))
+    records[1][key] = invalid
+    path.write_text(json.dumps(records), encoding="utf-8")
+    assert cli.main(seed_args) == 2
+    error = capsys.readouterr().err
+    assert "№2" in error and key in error
+    with closing(cdb.connect(home.checks_db)) as c:
+        assert not cdb.list_channels(c)
+
+
+def test_schedule_dry_run_and_empty_attempt(home, seed_args, capsys):
+    assert cli.main(seed_args) == 0
+    args = ["check", "schedule", "mobile", "--with-blocked"]
+    before = home.checks_db.read_bytes()
+    assert cli.main([*args, "--dry-run"]) == 0
+    assert home.checks_db.read_bytes() == before
+    assert "новых 16" in capsys.readouterr().out
+    assert cli.main(args) == 0
+    assert cli.main(args) == 0
+    with closing(cdb.connect(home.checks_db)) as c:
+        assert c.execute("SELECT COUNT(*) FROM schedules").fetchone()[0] == 2
+        assert cdb.last_attempts(c)["mobile"]["reason"] == "уже в очереди"
+        assert len(cdb.active_jobs(c)) == 1
+
+
+def test_invalid_group_and_empty_reach_preserve_settings_and_status(home, seed_args):
+    assert cli.main(seed_args) == 0
+    with closing(sdb.connect(home.db)) as s:
+        sdb.create_group(s, "other", "Other", ["pl01"], ["ws"], "", T0)
+        sdb.set_group_enabled(s, "other", False)
+        for slug in ("other", "absent"):
+            assert cli.main(["check", "set", "check_group", slug]) == 2
+        assert settings.get(s, "check_group") == "my"
+        sdb.set_group_enabled(s, "my", False)
+    home.status_dir.mkdir()
+    path = home.status_dir / "reach-home.json"
+    path.write_text("before")
+    assert cli.main(["check", "reach", "--channel", "home"]) == 1
+    assert path.read_text() == "before"

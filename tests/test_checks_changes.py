@@ -79,3 +79,19 @@ def test_after_sync_ignores_unpublished_and_other_groups(env):
     assert changes.after_sync(cfg, s, {"my": (v, "kept-previous")}, T0) is None
     assert changes.after_sync(cfg, s, {"other": (v, "published")}, T0) is None
     assert sdb.get_setting(s, "check_prev_links", "") == ""
+
+
+def test_no_channels_preserves_change_and_group_switch_sets_baseline(env):
+    cfg, s = env
+    first = [link("pl01", "ws", path="/old")]
+    second = [link("pl01", "ws", path="/new")]
+    changes.after_sync(cfg, s, {"my": (first, "published")}, T0)
+    with closing(cdb.connect(cfg.checks_db)) as c:
+        for channel in cdb.list_channels(c):
+            cdb.set_channel(c, channel.name, enabled=False)
+        assert "отложена" in changes.after_sync(cfg, s, {"my": (second, "published")}, T0)
+        cdb.set_channel(c, "home", enabled=True)
+        assert "ячеек 2" in changes.after_sync(cfg, s, {"my": (second, "published")}, T0)
+    sdb.create_group(s, "other", "Other", ["pl01"], ["ws"], "", T0)
+    sdb.set_setting(s, "check_group", "other")
+    assert changes.after_sync(cfg, s, {"other": (first, "published")}, T0) is None

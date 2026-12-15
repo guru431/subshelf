@@ -49,7 +49,14 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
         cdb.put_state(conn, cell, status="fail", since=NOW, last_at=NOW, last_result=result, reason="manual")
         cdb.save_channel_run(conn, "mts", True, "192.0.2.1", "AS64496", "", "", {}, NOW)
         cdb.create_job(conn, "manual", "фоновая проверка", [("home", "happ", "pl01", "tcp-tls")], NOW)
-    app = create_app(cfg, trigger_sync=lambda: None, now=lambda: NOW)
+    class Panel:
+        def list_inbounds(self):
+            return []
+
+        def close(self):
+            pass
+
+    app = create_app(cfg, trigger_sync=lambda: None, now=lambda: NOW, panel_for=lambda s: Panel())
     server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -84,8 +91,25 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
                     assert qr.value.ok
                     page.keyboard.press("Escape")
                     assert not dialog.is_visible()
-                    for path in ("/servers", "/revocations", "/checks/channels", "/checks/names", "/sync"):
+                    page.set_viewport_size({"width": 320, "height": 844})
+                    for path in ("/sync", "/servers", "/revocations", "/checks/channels", "/checks/names",
+                                 "/checks", "/settings"):
                         assert page.goto(origin + path).ok
+                        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), path
+                    page.set_viewport_size({"width": 1440, "height": 900})
+                    page.goto(origin + "/servers")
+                    page.get_by_role("button", name="Изменить pl01").click()
+                    editor = page.locator("#edit-server-pl01")
+                    token = editor.locator("[name=api_token]")
+                    token.fill("replaced-test-value")
+                    editor.get_by_text("Проверить введённые данные").click()
+                    browser_api.expect(editor.get_by_text("Повторите новый", exact=False)).to_be_visible()
+                    assert not token.input_value() and not token.evaluate("el => el.checkValidity()")
+                    token.fill("replaced-test-value")
+                    editor.get_by_role("button", name="Сохранить", exact=True).click()
+                    browser_api.expect(editor).not_to_be_visible()
+                    with closing(db.connect(cfg.db)) as conn:
+                        assert db.get_server(conn, "pl01").api_token == "replaced-test-value"
                     page.goto(origin + "/groups/new")
                     slug = page.locator("[name=slug]")
                     for value, valid in (("bad space", False), ("UP", False), ("a-b", True), ("a", False), ("a" * 20, True)):
@@ -108,6 +132,20 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
                     with closing(cdb.connect(cfg.checks_db)) as conn:
                         taken = cdb.take_cells(conn, "mts")
                         assert [row.cell for row in taken] == [cell]
+                        tid = cdb.create_name_test(conn, ["test.example.org"], ["pl01"], "all", {},
+                                                   [("target", "home", "pl01", "test.example.org")], NOW)
+                    page.goto(origin + f"/checks/names/{tid}")
+                    detail = page.locator("#name-results details")
+                    detail.evaluate("el => el.open = true")
+                    detail.locator("summary").focus()
+                    with closing(cdb.connect(cfg.checks_db)) as conn:
+                        item, = cdb.take_name_cells(conn, "home")
+                        cdb.finish_name_cell(conn, item.id, "ok", "успешно", {}, NOW)
+                        cdb.close_finished_name_tests(conn, NOW)
+                    page.clock.run_for(21000)
+                    browser_api.expect(page.locator(".page-description")).to_contain_text("1 из 1")
+                    browser_api.expect(page.locator("#name-results")).to_contain_text("✓ годится")
+                    assert detail.evaluate("el => el.open && el.querySelector('summary') === document.activeElement")
         finally:
             server.should_exit = True
             server_thread.join(10)

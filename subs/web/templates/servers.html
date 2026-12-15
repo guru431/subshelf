@@ -26,7 +26,9 @@
 <form method="post" action="{{ P }}/servers/{{ s.name }}">
 <div class="field-grid">
 <label>Внутренний адрес панели<input name="panel_url" type="text" value="{{ values.panel_url }}" required></label>
-<label>API-токен<input name="api_token" type="password" autocomplete="new-password" placeholder="{{ 'Задан' if s.api_token else 'Не задан' }}"></label>
+{% if editing == s.name and reenter %}<input type="hidden" name="reenter" value="1">
+<label>Повторите новый API-токен перед сохранением<input name="api_token" type="password" autocomplete="new-password" required></label>
+{% else %}<label>API-токен<input name="api_token" type="password" autocomplete="new-password" placeholder="{{ 'Задан' if s.api_token else 'Не задан' }}"></label>{% endif %}
 <label>Домен<input type="text" name="domain" value="{{ values.domain }}" required></label>
 <label>Страна<input type="text" name="country" value="{{ values.country }}" maxlength="2"></label>
 </div>
