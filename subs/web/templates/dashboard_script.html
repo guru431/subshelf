@@ -111,14 +111,30 @@ for (const dialog of document.querySelectorAll('[data-share]')) {
       dialog.querySelector('[data-check-results]').textContent = data.rows.map(row =>
         row.client + ' · ' + row.checked_at + ' · ' + (row.result === 'ok' ?
         'HTTP 200, файл и заголовки совпадают' : row.result)).join(' / ');
-      dialog.querySelector('[data-materials]').hidden = !data.ok;
-      dialog.querySelector('[data-refresh]').hidden = false;
+      const materials = dialog.querySelector('[data-materials]');
+      materials.hidden = true;
+      if (!data.ok) return;
+      const refreshed = await fetch(location.href, {cache:'no-store'});
+      const doc = new DOMParser().parseFromString(await refreshed.text(), 'text/html');
+      const current = doc.getElementById(dialog.id);
+      if (!refreshed.ok || current?.dataset.version !== dialog.dataset.version ||
+          !current.querySelector('[data-materials] [download]')) return expired(dialog);
+      if (!await validateShare(dialog)) return;
+      materials.replaceWith(current.querySelector('[data-materials]'));
+      const card = dialog.closest('[data-group]');
+      const updated = current.closest('[data-group]');
+      card.querySelector('.card-status').replaceWith(updated.querySelector('.card-status'));
+      card.querySelector('[data-open-dialog]').textContent = updated.querySelector('[data-open-dialog]').textContent;
+      if (!current.querySelector('[data-warning]')) dialog.querySelector('[data-warning]')?.remove();
+      dialog.querySelector('[data-refresh]').hidden = true;
     } catch { expired(dialog); }
-    finally { button.disabled = false; }
+    finally { button.disabled = false; if (dialog.open) button.focus(); }
   });
-  dialog.querySelector('[download]')?.addEventListener('click', async event => {
+  dialog.addEventListener('click', async event => {
+    const link = event.target.closest('[download]');
+    if (!link) return;
     event.preventDefault();
-    const href = event.currentTarget.href;
+    const href = link.href;
     if (await validateShare(dialog)) location.assign(href);
   });
 }
@@ -179,15 +195,15 @@ if (progress) {
   }
   setTimeout(pollProgress, 20000);
 }
-for (const details of document.querySelectorAll('[data-show-qr]')) {
-  details.addEventListener('toggle', () => {
+document.addEventListener('toggle', event => {
+    const details = event.target;
+    if (!details.matches('[data-show-qr]')) return;
     const img = details.querySelector('img');
     if (!details.open) { img.removeAttribute('src'); return; }
     img.src = details.closest('dialog').dataset.qr;
     img.hidden = false;
     img.addEventListener('error', () => expired(details.closest('dialog')), {once:true});
-  });
-}
+}, true);
 const groupFilter = document.getElementById('group-search');
 if (groupFilter) {
   const grid = document.getElementById('group-grid');
@@ -232,7 +248,7 @@ if (groupFilter) {
   addEventListener('pagehide', saveSession);
   showGroups();
   function reveal(slug) {
-    const target = document.getElementById('group-' + slug);
+    const target = document.getElementById('card-' + slug);
     if (!target) return;
     target.hidden = false;
     document.getElementById('group-count').textContent =
@@ -272,6 +288,7 @@ editor?.elements.source_url?.addEventListener('input', () => document.getElement
 const impact = document.getElementById('group-impact');
 if (editor && impact) {
   const known = JSON.parse(editor.dataset.known);
+  const unsupported = JSON.parse(editor.dataset.unsupported);
   const before = JSON.parse(editor.dataset.original).map(pair => pair.join(':'));
   const individual = editor.elements.individual;
   const fields = name => Array.from(editor.querySelectorAll('[name=' + name + ']'));
@@ -299,7 +316,9 @@ if (editor && impact) {
       estimate.textContent = 'до ' + (active.length * estimate.dataset.perPair) +
         ' проверок, мобильные данные до ' + Math.ceil(active.length * estimate.dataset.bytes / 1000000) + ' МБ.';
     }
-    const found = active.filter(supported).length;
+    const available = active.filter(supported);
+    const found = available.length;
+    const compatible = key => available.filter(p => !unsupported[key].includes(p.split(':')[1])).length;
     const removed = before.filter(p => !pairs.includes(p)).length;
     const added = pairs.filter(p => !before.includes(p)).length;
     const below = !unknown.length && (!found || found * 2 < active.length);
@@ -307,6 +326,8 @@ if (editor && impact) {
     impact.classList.toggle('err', below && !!servers.length);
     impact.textContent = [
       'Запрошено ' + pairs.length + '. По снимкам доступны ' + found + ' из ' + active.length + ' активных вариантов.',
+      'По профилям из доступных подходят Happ ' + compatible('happ') + ', NekoBox ' + compatible('nekobox') +
+        '. Совместимость по типу транспорта. Путь, SNI и параметры TLS требуют измерения.',
       unknown.length ? 'Без снимка: ' + unknown.join(', ') + '. Прогноз неполный.' : '',
       below && servers.length ? 'Новая выдача не пройдёт порог публикации (нужна минимум половина и хотя бы одна ссылка).' : '',
       missing.length ? 'Отсутствуют: ' + missing.join(', ') + '.' : '',

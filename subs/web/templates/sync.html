@@ -10,7 +10,7 @@
 <section class="panel"><h2>Прогноз по снимкам</h2>
 <p>Сетевые запросы, изменения реестра, очереди и публикации не выполняются.</p>
 {% for plan in prediction %}<p><a href="{{ P }}/groups/{{ plan.slug }}">{{ plan.slug }}</a> · {{ plan.status }}
-{% if plan.expected is not none %} · {{ plan.built }}/{{ plan.expected }}{% endif %}</p>
+{% if plan.expected is not none %} · {{ plan.built }}/{{ plan.expected }} · после успешной настройки клиентов ({{ plan.needs_client|length }}) ожидается {{ plan.after_creation }}/{{ plan.expected }}{% endif %}</p>
 {% for name, at in plan.snapshots.items() %}<p class="muted">{{ name }} · {{ at or 'снимка нет' }}</p>{% endfor %}
 {% if plan.issues %}<ul>{% for issue in plan.issues %}<li>{{ issue }}</li>{% endfor %}</ul>{% endif %}
 {% else %}<p>Включённых групп нет.</p>{% endfor %}
@@ -22,6 +22,9 @@
 {% for run in runs %}<details class="panel"{% if loop.first %} open{% endif %}>
 <summary>{{ run.started_at }} · {{ run.origin }} · {{ run.label }}
 {% if run.retry_of %} · повтор запуска {{ run.retry_of }}{% endif %}</summary>
+<details><summary>Обезличенный отчёт</summary>
+<textarea readonly rows="6" id="sync-report-{{ run.id }}">{{ sync_report(run) }}</textarea>
+<button type="button" data-copy="sync-report-{{ run.id }}">Копировать отчёт</button></details>
 <p>Панели</p><ul>{% for name, state in run.detail.get('servers', {}).items() %}
 <li><a href="{{ P }}/servers#server-{{ name }}">{{ name }}</a> · {{ state }}</li>{% endfor %}</ul>
 <p>Сборка</p><ul>{% for slug, state in run.detail.get('groups', {}).items() %}

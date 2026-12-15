@@ -94,6 +94,13 @@ def parse_inbounds(inbounds: list[dict], invalid=None) -> dict[str, Endpoint]:
         sni = sid = pbk = ""
         if ss.get("security") == "reality":
             rs = ss.get("realitySettings") or {}
+            malformed = [field for field in ("serverNames", "shortIds")
+                         if not isinstance(rs, dict) or not isinstance(rs.get(field, []), list)
+                         or any(not isinstance(value, str) for value in rs.get(field, []))]
+            if malformed:
+                if invalid is not None:
+                    invalid.append(f"{key} ({', '.join(malformed)})")
+                continue
             sni = next((n for n in rs.get("serverNames") or [] if n), "")
             sid = next((s for s in rs.get("shortIds") or [] if s), "")
             try:

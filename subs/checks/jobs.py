@@ -76,11 +76,29 @@ def cells_for(cconn, sconn, now: str, *, channels=None, klass=None, clients=None
 def enqueue(cconn, sconn, reason: str, description: str, now: str, *, expected_routes=None, **scope) -> tuple[int | None, int]:
     cells = cells_for(cconn, sconn, now, **scope)
     return cdb.create_job(cconn, reason, description, cells, now, versions=versions(sconn),
-                          expected_routes=expected_routes) if cells else (None, 0)
+                          expected_routes=expected_routes, payload=payload_bytes(settings.probe(sconn))) if cells else (None, 0)
+
+
+def payload_bytes(probe):
+    return probe.volume_bytes + probe.parallel_n * probe.parallel_bytes
 
 
 def estimate_mb(cells: int, probe=None) -> int:
-    payload = (probe.volume_bytes + probe.parallel_n * probe.parallel_bytes
+    payload = (payload_bytes(probe)
                if probe else int(settings.DEFAULTS["check_volume_bytes"]) +
                int(settings.DEFAULTS["check_parallel_n"]) * int(settings.DEFAULTS["check_parallel_bytes"]))
     return ceil(cells * payload / 1_000_000)
+
+
+def weekly_plan(channels, pairs, marks, now, probe, regular, extended, changes, selected):
+    plan = []
+    for ch in channels:
+        if ch.klass != "mobile":
+            continue
+        cells = [(ch.name, client.key, *pair) for pair in pairs for client in CLIENTS]
+        ordinary = sum(not cdb.active_mark(marks, cell, "block", now) for cell in cells)
+        scheduled = (regular * ordinary + extended * len(cells)) * payload_bytes(probe)
+        extra = changes * len(cells) * payload_bytes(probe) if ch.name in selected else 0
+        plan.append(dict(title=ch.title, ordinary=ordinary, full=len(cells), scheduled=scheduled,
+                         extra=extra, total=scheduled + extra))
+    return plan

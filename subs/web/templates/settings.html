@@ -31,6 +31,7 @@
 {% for title, pairs in [('Совпадают',plan.common),('Добавятся',plan.added),('Исключаются',plan.removed)] %}
 <details{% if pairs and title != 'Совпадают' %} open{% endif %}><summary>{{ title }} ({{ pairs|length }})</summary>
 {% for server, transport in pairs %}{{ server }} {{ transport }}{% if not loop.last %}, {% endif %}{% endfor %}</details>{% endfor %}
+<a href="{{ P }}/checks/plan?group={{ slug }}">Недельный расход и недостающее покрытие</a>
 {% if plan.pending %}<p>Нужны измерения · {{ plan.pending|join(", ") }}</p>{% endif %}</div>{% endfor %}
 {% endif %}
 <button>Сохранить группу проверок</button></form>
@@ -40,6 +41,7 @@
 {% for ch in channels %}<label><input type="checkbox" name="channel" value="{{ ch.name }}:{{ ch.generation }}"{% if ch.name in auto %} checked{% endif %}>{{ ch.title }} · {{ "мобильный" if ch.klass == "mobile" else "проводной" }}</label>{% endfor %}
 <button>Сохранить каналы</button></form>{% endif %}
 <h3>Ядра исполнителя</h3>
+<a href="{{ P }}/checks/compare">Сравнить контрольные измерения до и после обновления</a>
 {% for core, files in installed.items() %}{% set selected=core ~ '-' ~ monitoring['check_core_' ~ core][0] %}
 <p>Установлены {{ files|join(', ') or 'нет' }} · выбрано {{ selected }} {% if selected not in files %}<b class="err">файл отсутствует</b>{% endif %}
 · {{ 'используется' if worker[0] else 'последний отклик' }} {{ running.get(core, 'нет данных') }}</p>{% endfor %}
@@ -55,8 +57,12 @@ showCoverage();
 </div>
 <div class="form-panel" id="mail"><h2>Уведомления</h2>
 <p>{{ "Получатель настроен" if mail else "Получатель не настроен" }} · ожидают {{ note_count }} · последняя доставка {{ last_delivery or "отсутствует" }}</p>
-{% if mail_status %}{% if mail_status.reason %}<p class="err">Сбой отправки {{ mail_status.failed_at }} · {{ mail_status.reason }} · повтор с {{ mail_status.retry_at }}</p>{% endif %}
+{% if mail_status %}{% if mail_status.reason %}<p class="err">Сбой отправки {{ mail_status.failed_at }} · {{ mail_status.reason }}{% if mail_status.retry_at and note_count %} · повтор с {{ mail_status.retry_at }}{% else %} · повтор не запланирован{% endif %}</p>{% endif %}
 <p>Просрочено событий {{ mail_status.expired }}</p>{% endif %}
+<form method="post" action="{{ P }}/settings/recoveries">
+<label><input name="enabled" type="checkbox" value="1"{% if recoveries %} checked{% endif %}>
+Включать восстановления после доставленных уведомлений о сбоях</label>
+<button>Сохранить</button></form>
 <a class="button" href="{{ P }}/settings?preview_mail=1#mail">Предпросмотр сводки</a>
 {% if digest %}<pre style="white-space:pre-wrap">{{ digest }}</pre>{% endif %}
 </div>

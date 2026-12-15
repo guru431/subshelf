@@ -36,6 +36,7 @@ class SyncReport:
     problems: list[str] = field(default_factory=list)
     changes: dict[str, dict] = field(default_factory=dict)
     serving: str = "нет опубликованных файлов"
+    delivery: dict[str, dict] = field(default_factory=dict)
 
 
 Snapshot = dict[str, Endpoint]
@@ -108,7 +109,8 @@ def run_sync(conn, panel_for: Callable[[db.Server], Panel], pub_dir: Path,
                 report.serving = "ошибка проверки выдачи"
                 issues = [f"раздача подписки: {type(e).__name__}: {str(e).replace(selected.token, '<токен>')}"]
             report.problems += issues
-            db.store_serving(conn, selected, versions[selected.slug], issues, now(), public_base)
+            if db.store_serving(conn, selected, versions[selected.slug], issues, now(), public_base):
+                report.delivery[selected.slug] = db.serving_codes(conn, selected, public_base)
             db.set_setting(conn, "last_served_slug", selected.slug)
         elif served:
             report.serving = "выдача не проверялась"
@@ -326,7 +328,7 @@ def _ensure_clients(conn, groups, fresh, emails, panels, servers, now, report, r
         _refresh(conn, name, panels, servers, fresh, emails, now, report)
 
 
-def managed_output(group, servers):
+def managed_output(group, servers, *, forecast=None):
     views = []
     problems = []
     for name in group.servers:
@@ -340,6 +342,12 @@ def managed_output(group, servers):
         except (ValueError, TypeError, AttributeError) as error:
             problems.append(f"{name}: недопустимый домен или снимок ({type(error).__name__})")
             snap = None
+        if forecast is not None:
+            for key, ep in (snap or {}).items():
+                email = client_email(group.slug, key)
+                if (name, key) in group.pairs and email not in ep.disabled_clients and ep.clients.get(email) != client_id(group.uuid):
+                    forecast.append(f"{name} {key}")
+                    ep.clients[email] = client_id(group.uuid)
         views.append(ServerView(s.name, s.domain, s.country, snap))
     links, issues, expected = group_links(group.slug, group.uuid, views, group.transports, set(group.pairs))
     if len(link_index(links, {v.domain: v.name for v in views})) != len(links):
@@ -362,9 +370,12 @@ def preview_sync(conn, pub_dir: Path) -> list[dict]:
                             issues=[], snapshots={}))
             continue
         plan, issues = managed_output(group, servers)
+        clients = []
+        projected, remaining = managed_output(group, servers, forecast=clients)
         snapshots = {name: servers[name].snapshot_at for name in group.servers if name in servers}
         out.append(dict(slug=group.slug, status=predict_outcome(pub_dir, plan), built=len(plan.links),
-                        expected=plan.expected, snapshots=snapshots, issues=issues))
+                        expected=plan.expected, after_creation=len(projected.links), needs_client=clients,
+                        remaining_issues=remaining, snapshots=snapshots, issues=issues))
     return out
 
 

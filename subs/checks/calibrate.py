@@ -142,6 +142,9 @@ def traffic(link: str, client_key: str, core_bin: str, count: int, url: str) -> 
     from .cores import BY_CLIENT, build_config
     from .parse import parse_vless
     from .proc import CoreNotReady, SubprocessExec, curl_config, ready_core
+    if count <= 0:
+        print("Количество запросов должно быть положительным")
+        return 2
     client = BY_CLIENT[client_key]
     spec = parse_vless(link)
     ex = SubprocessExec({client.core: Path(core_bin)})
@@ -153,13 +156,18 @@ def traffic(link: str, client_key: str, core_bin: str, count: int, url: str) -> 
         return 1
     try:
         proxy = curl_config({"proxy": f"socks5h://{user}:{password}@127.0.0.1:{port}"})   # пароль — не в argv
+        succeeded = 0
         for i in range(count):
             rc, out, err, secs = ex.curl(["-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "15", url],
                                          20, proxy)
             print(f"{datetime.now():%H:%M:%S} {client.label} #{i + 1}: HTTP {out.strip() or '—'} rc={rc} "
                   f"{secs:.2f} с {err.strip()}")
-            ex.sleep(1)
-        return 0
+            if not rc and out.strip().isdigit() and 200 <= int(out) < 400:
+                succeeded += 1
+            if i + 1 < count:
+                ex.sleep(1)
+        print(f"Успешных запросов {succeeded} из {count}")
+        return int(not succeeded)
     finally:
         core.stop()
 

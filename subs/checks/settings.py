@@ -21,6 +21,7 @@ DEFAULTS: dict[str, str] = {
     "check_parallel_bytes": "32768",
     "check_parallel_n": "6",                # заморозка по отпечатку — после >3 параллельных TLS
     "check_mail_to": "",
+    "check_recoveries": "0",
     "check_dashboard_url": "",
     "check_calibration": "",
     "check_schedule_wired_hours": "",
@@ -63,6 +64,8 @@ def put(conn, key: str, value: str) -> None:
 
 
 def validate(key: str, value: str) -> str:
+    if key == "check_recoveries" and value not in ("0", "1"):
+        raise ValueError("Укажите 0 или 1")
     if key in ("check_schedule_wired_hours", "check_schedule_mobile_hours"):
         if value and not re.fullmatch(r"[1-9][0-9]{0,3}", value):
             raise ValueError(f"{key}: ожидается интервал в часах")

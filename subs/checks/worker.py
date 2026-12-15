@@ -104,7 +104,7 @@ class Worker:
             if to and not self.mail_initialized:
                 self._initial_digest(c, stamp, jobs.versions(s))
             self.mail_initialized = bool(to)
-            alerts.flush(c, self.send, to, settings.get(s, "check_dashboard_url"), stamp)
+            alerts.flush(c, self.send, to, settings.get(s, "check_dashboard_url"), stamp, jobs.versions(s))
         except Exception as error:
             traceback.print_exc()
             retry = (datetime.fromisoformat(self.now()) + timedelta(seconds=FLUSH_RETRY)).isoformat()
@@ -171,15 +171,19 @@ class Worker:
         versions = jobs.versions(s, group)
         active = []
         for t in taken:
-            if (t.cell[2] in allowed and t.cell[3] in group.transports and t.generation == ch.generation
+            if t.payload is None or t.payload < jobs.payload_bytes(probe):
+                if cdb.start_cell(c, t):
+                    cdb.finish_cell(c, t.id, skipped=True, reason="подтвердите новый объём проверки")
+            elif (t.cell[2] in allowed and t.cell[3] in group.transports and t.generation == ch.generation
                     and t.version == versions.get(t.cell[2:])):
                 active.append(t)
             elif cdb.start_cell(c, t):
-                cdb.finish_cell(c, t.id, skipped=True)
+                cdb.finish_cell(c, t.id, skipped=True, reason="изменились группа, ссылка или маршрут")
         if not active:
             return
         taken = active
         release = sdb.release(s, group)["version"]
+        delivery = sdb.serving_codes(s, group, self.public_base)
         egress = chan.check_egress(self.ex.curl, ch.kind, ch.address, ch.expect)
         if not egress.ok and (not egress.ip or (ch.expect.startswith("asn:") and not egress.asn)):
             self.sleep(probe.reply_retry_delay)  # один краткий сбой не прерывает весь прогон канала
@@ -203,17 +207,20 @@ class Worker:
         cdb.save_channel_run(c, ch.name, egress.ok, egress.ip, egress.asn, egress.org, egress.detail,
                              subs_status, self.now(), generation=ch.generation, release=release)
         done: list[alerts.Done] = []
-        observed = dict(group=group.slug, publication=group.published_at, egress=egress.ok, generation=ch.generation)
+        observed = dict(group=group.slug, instance=group.instance, release=release, publication=group.published_at,
+                        egress=egress.ok, generation=ch.generation, probe=sdb.fingerprint(repr(probe)),
+                        build=group.status, delivery=delivery)
         if not egress.ok:
             for t in taken:
                 if cdb.start_cell(c, t):
                     self._record(c, t, CellResult("skipped", "channel", detail=egress.detail), done, observed)
         else:
-            self._run_servers(c, ch, probe, taken, links, subs_status, done, observed)
+            self._run_servers(c, s, ch, probe, taken, links, subs_status, done, observed)
         if versions != jobs.versions(s):
             return
         alerts.evaluate_run(c, ch, egress.ok, egress.detail, done, self.now(),
-                            configured=bool(settings.get(s, "check_mail_to").strip()), versions=versions)
+                            configured=bool(settings.get(s, "check_mail_to").strip()), versions=versions,
+                            recoveries=settings.get(s, "check_recoveries") == "1")
 
     def _links(self, s, ch, client: str, url: str, domains: dict[str, str]):
         """Подписка через канал с User-Agent клиента; не вышло — напрямую (серверы проверяются всё равно)."""
@@ -247,21 +254,24 @@ class Worker:
             return None, f"{status}; ошибка разбора: нет строк VLESS"
         return specs, status
 
-    def _run_servers(self, c, ch, probe, taken, links, subs_status, done, observed) -> None:
+    def _run_servers(self, c, s, ch, probe, taken, links, subs_status, done, observed) -> None:
         by_server: dict[str, list] = {}
         for t in taken:
             by_server.setdefault(t.cell[2], []).append(t)
         for server, items in by_server.items():
-            frozen = self._run_server(c, ch, probe, server, items, links, subs_status, done, observed)
+            frozen = self._run_server(c, s, ch, probe, server, items, links, subs_status, done, observed)
             if frozen:
                 until = datetime.fromisoformat(self.now()) + timedelta(seconds=COOLDOWN)
                 cdb.defer_server(c, ch.name, server, [], until.isoformat(timespec="seconds"))
 
-    def _run_server(self, c, ch, probe, server, items, links, subs_status, done, observed) -> bool:
+    def _run_server(self, c, s, ch, probe, server, items, links, subs_status, done, observed) -> bool:
         network = {}                             # общая проба клиентов на одном адресе и порту
         marks, now = cdb.list_marks(c), self.now()
         for t in items:
             if not cdb.start_cell(c, t):
+                continue
+            if jobs.versions(s).get(t.cell[2:]) != t.version:
+                cdb.finish_cell(c, t.id, skipped=True, reason="группа отключена или ссылка изменилась")
                 continue
             try:
                 res = self._run_cell(ch, probe, server, t, links, subs_status, network)
@@ -309,6 +319,8 @@ class Worker:
 
     def _record(self, c, t: cdb.TakenCell, res: CellResult, done: list, observation=None) -> None:
         now = self.now()
+        if not res.core_version:
+            res.core_version = self.ex.version(BY_CLIENT[t.cell[1]].core)
         with c:
             c.execute("BEGIN IMMEDIATE")
             if not c.execute("SELECT 1 FROM job_cells WHERE id=? AND state='running'", (t.id,)).fetchone():
@@ -342,6 +354,16 @@ class Worker:
         if not named:
             return
         server = named[0].server
+        target = sdb.get_server(s, server)
+        current = []
+        for cell in named:
+            if target and target.revision == cell.revision:
+                current.append(cell)
+            else:
+                self._finish_name(c, cell, NameResult("skipped", "цель сервера изменилась, пересчитайте тест"))
+        named = current
+        if not named:
+            return
         group = sdb.get_group(s, settings.get(s, "check_group"))
         if group is None or server not in jobs.enabled_servers(s, group):
             for cell in named:
@@ -376,6 +398,8 @@ class Worker:
             current = cdb.get_channel(c, ch.name)
             if not current or not current.enabled or current.generation != x.generation:
                 res = NameResult("skipped", "канал выключен или маршрут изменился")
+            elif sdb.get_server(s, server).revision != x.revision:
+                res = NameResult("skipped", "цель сервера изменилась")
             elif ip is None:
                 res = NameResult("skipped", f"адрес сервера {server} не определился ({domain or 'нет домена'})")
             elif broken:
@@ -421,6 +445,10 @@ class Worker:
             domains = parse.domain_index(x for x in sdb.list_servers(s) if x.name in group.servers and x.enabled)
             specs, why = self._links(s, ch, "happ", f"{self.public_base}/{group.token}", domains)
         key, spec = nm.pick_transport(specs or {}, cdb.states(c, jobs.versions(s)), ch.name, server)
+        if sdb.get_server(s, server).revision != cells[0].revision:
+            for x in cells:
+                self._finish_name(c, x, NameResult("skipped", "цель сервера изменилась"))
+            return
         if spec is None:
             text = f"нет ссылки {server} в подписке" + (f" ({why})" if why != "ok" else "")
             for x in cells:

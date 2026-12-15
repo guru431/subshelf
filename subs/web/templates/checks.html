@@ -30,6 +30,14 @@
 <span class="muted">Мобильные данные · до {{ shown_mb }} МБ{% if filt.view == 'servers' %} · все транспорты в показанных строках{% endif %}</span>
 <a class="button" href="{{ P }}/{{ matrix_back }}">Обновить</a>
 </div>
+{% if failures %}<details><summary>Повторить отказы и деградации · {{ failures|length }} ячеек</summary>
+{% for channel, items in failures|groupby(0) %}<p>{{ channel }} · {{ items|length }}
+{% for ch, client, server, transport in items %} · {{ client }} {{ server }} {{ transport }}{% endfor %}</p>{% endfor %}
+<form method="post" action="{{ P }}/checks/run">
+{{ hidden_filter() }}<input type="hidden" name="visible" value="1"><input type="hidden" name="failed_only" value="1">
+<input type="hidden" name="selection" value="{{ failures_id }}">
+<button{% if probe_error %} disabled{% endif %}>Проверить только проблемные · мобильные данные до {{ failures_mb }} МБ</button>
+</form></details>{% endif %}
 <div class="matrix-counts" aria-label="Состояния всей матрицы">
 {% for label, value in [('Работает', counts.ok), ('Деградация', counts.degraded), ('Не работает', counts.fail),
                         ('Блокировка', counts.blocked), ('Не поддерживается', counts.unsupported),
@@ -66,11 +74,16 @@
 <details class="panel"><summary>Задания ({{ jobs|selectattr('queued')|list|length }} ожидают)</summary>
 {% for j in jobs %}<details>
 <summary>Задание {{ j.id }} — {{ j.description }} · {% if j.expired and not j.totals %}итоги не сохранились{% else %}{{ j.done }} из {{ j.total }}{% endif %}</summary>
+<a href="{{ P }}/checks/jobs/{{ j.id }}/report">Обезличенный отчёт</a>
+{% if j.reason == 'manual' and j.finished_at and j.total and not j.skipped and not j.cancelled %}
+<form method="post" action="{{ P }}/checks/jobs/{{ j.id }}/baseline" data-confirm="Заменить контрольную выборку этим прогоном?">
+<button>Сохранить выборку для сравнения ядер</button></form>{% endif %}
 <p>Источник {{ j.reason }} · создано {{ j.created_at }}{% if not j.expired or j.totals %} · выполняется {{ j.running }} · ждёт {{ j.queued }} · пропущено {{ j.skipped }} · отменено {{ j.cancelled }} {{ j.reasons|join(", ") }}{% endif %}</p>
 {% for channel, until in j.deferred %}<p>{{ channel }} · пауза до {{ until }}</p>{% endfor %}
 {% for problem in j.errors %}<p class="err">{{ problem.channel }} · {{ problem.at }} · {{ problem.detail }}</p>{% endfor %}
 {% if j.queued %}<form method="post" action="{{ P }}/checks/jobs/{{ j.id }}/cancel" data-confirm="Отменить ожидающие ячейки задания {{ j.id }}?">
 <input type="hidden" name="back_to" value="{{ matrix_back }}"><button>Отменить оставшиеся</button></form>{% endif %}
+{% for move in j.transfers %}<p>Передано ячеек в задание №{{ move.destination }} · {{ move.amount }}</p>{% endfor %}
 {% if j.expired %}<p class="muted">Детализация удалена. Повтор по старым ячейкам недоступен.</p>
 {% elif j.skipped %}
 {% for changed, count, mb, digest in j.plans %}
@@ -80,6 +93,7 @@
 {% else %}Нет доступных ячеек для повтора.{% endfor %}{% endif %}
 </details>{% else %}<p>Заданий пока нет.</p>{% endfor %}</details>
 <details class="panel"><summary>Каналы и расписание</summary>
+<a href="{{ P }}/checks/plan">Рассчитать неделю и пополнить покрытие</a>
 <p>Расписание задаётся вне Subshelf. Контрольная группа · {{ group.title if group else "не найдена" }}.</p>
 {% for klass, label in [('wired', 'Проводные'), ('mobile', 'Мобильные')] %}
 <p>{{ label }} · последнее плановое задание {{ last_schedule.get(klass, 'отсутствует') }}
@@ -94,6 +108,7 @@
 </div>
 {% if startup %}<details class="panel"{% if draft %} open{% endif %}><summary>Стартовая разметка ({{ startup|length }} каналов)</summary>
 <form method="post" action="{{ P }}/checks/marks/bulk">
+<input type="hidden" name="routes" value="{{ route_version }}">
 {% if draft %}<p role="alert" class="err">{{ draft.error }}</p>{% endif %}
 {% for x in report %}<fieldset><legend>{{ x.title }} · {{ x.server }} · {{ x.n }} яч. · {{ x.verdict }}</legend>
 {% for value, label, confirmed in x.choices %}<label><input type="checkbox" name="pick" value="{{ value }}"{% if (draft and value in draft.pick) or (not draft and confirmed) %} checked{% endif %}>{{ label }}</label>{% endfor %}

@@ -144,3 +144,37 @@ def test_historical_name_column_keeps_original_channel_title(web):
     cdb.add_channel(c, cdb.Channel("mts", "Новый канал", "socks", "192.0.2.2:1080", "asn:AS64497", "mobile"))
     page = client.get(f"/checks/names/{tid}").text
     assert original.title in page and "Новый канал" not in page
+
+
+def test_repeat_only_missing_keeps_original_measurements(web):
+    client, s, c = web
+    plan = form_plan(client)
+    client.post("/checks/names", data=dict(plan=plan, names_text="ya.ru", scope="ru", server=["localnode"]))
+    rows = cdb.name_cells(c, 1)
+    for i, row in enumerate(rows):
+        cdb.finish_name_cell(c, row["id"], "ok" if i else "skipped", "test", {}, T0)
+    cdb.close_finished_name_tests(c, T0)
+    assert "Пропущено 1" in client.get("/checks/names/1").text
+    client.post("/checks/names/1/missing", data=dict(plan=plan))
+    [item] = cdb.name_cells(c, 2)
+    assert item["revision"] == 0
+    cdb.finish_name_cell(c, item["id"], "ok", "test", {}, T0)
+    cdb.close_finished_name_tests(c, T0)
+    text = client.get("/checks/names/2").text
+    assert "пропуск → ok" in text and "✓ годится" in text
+    assert cdb.name_cells(c, 1)[0]["status"] == "skipped"
+
+
+def test_first_direct_channel_checks_exit_and_keeps_draft(web, monkeypatch):
+    from types import SimpleNamespace
+    from subs.web import checks
+
+    client, _, c = web
+    cdb.set_channel(c, "home", enabled=False)
+    form = dict(title="Дом", name="first", expect="ip:192.0.2.7", names_text="ya.ru", server=["localnode"])
+    for ok in (False, True):
+        monkeypatch.setattr(checks.chan, "check_egress", lambda *args: SimpleNamespace(ok=ok, detail="test"))
+        response = client.post("/checks/names/direct", data=form)
+        assert "ya.ru" in response.text and "localnode" in response.text
+        assert bool(cdb.get_channel(c, "first")) == ok
+    assert cdb.get_channel(c, "first").kind == "direct"

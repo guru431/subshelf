@@ -83,3 +83,13 @@ def test_classify_ws_without_tls_needs_abstract_listen():
 
 def test_client_email_format():
     assert client_email("family", "tcp-reality") == "cl_g-family_VLESS-tcp-reality"
+
+
+def test_scalar_reality_lists_isolate_one_inbound():
+    from factory import server_inbounds
+    from subs.model import parse_inbounds
+    rows = server_inbounds()
+    rows[2]["streamSettings"]["realitySettings"].update(serverNames="tcp.example.org", shortIds="1234")
+    invalid = []
+    assert len(parse_inbounds(rows, invalid)) == 7
+    assert invalid == ["tcp-reality (serverNames, shortIds)"]

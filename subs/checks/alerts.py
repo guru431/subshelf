@@ -41,6 +41,10 @@ def update_state(conn, cell, res, result_id, reason: str, description: str, now:
         return None
     st = cdb.get_state(conn, cell)
     same_group = st and st["version"].partition(":")[0] == version.partition(":")[0]
+    if same_group and st["version"] != version and st["last_result"] and result_id:
+        previous = cdb.observation(conn, st["last_result"])
+        current = cdb.observation(conn, result_id)
+        same_group = previous.get("instance") == current.get("instance")
     old = st["status"] if same_group else "new"
     if st and version != st["version"]:
         conn.execute("DELETE FROM cell_state WHERE channel=? AND client=? AND server=? AND transport=?", cell)
@@ -89,7 +93,7 @@ def _what(cell) -> str:
 
 
 def evaluate_run(conn, ch, egress_ok: bool, egress_detail: str, done: list[Done], now: str,
-                 *, configured: bool = True, initial=False, versions=None) -> None:
+                 *, configured: bool = True, initial=False, versions=None, recoveries=False) -> None:
     generation = ch.generation
     ch = cdb.get_channel(conn, ch.name)
     if ch is None or ch.generation != generation or not alerts_active(conn, ch, now) or not configured:
@@ -129,7 +133,28 @@ def evaluate_run(conn, ch, egress_ok: bool, egress_detail: str, done: list[Done]
     elif ch.mass:
         cdb.set_channel(conn, ch.name, mass=0)
     for d in done:
+        if recoveries and d.res.status == "ok" and d.old in ("fail", "degraded"):
+            _recovery_note(conn, ch, d.cell, now)
         _cell_note(conn, ch, d, marks, now, versions)
+
+
+def _recovery_note(conn, ch, cell, now):
+    state = cdb.get_state(conn, cell)
+    if not state or not state["version"]:
+        return
+    last = conn.execute(
+        """SELECT kind, failure_at, sent_at, probe FROM notes WHERE channel=? AND client=? AND server=? AND transport=?
+           AND generation=? AND version=? AND kind IN ('cell','regress','suggest_block','recovered')
+           ORDER BY id DESC LIMIT 1""", (*cell, ch.generation, state["version"])).fetchone()
+    if not last or last["kind"] == "recovered" or not last["sent_at"] or not last["failure_at"]:
+        return
+    current = cdb.observation(conn, state["last_result"])
+    if not last["probe"] or last["probe"] != current.get("probe"):
+        return
+    duration = datetime.fromisoformat(now) - datetime.fromisoformat(last["failure_at"])
+    cdb.add_note(conn, "recovered", ch.name,
+                 f"{ch.title} · {_what(cell)} · восстановлено {now}, сбой с {last['failure_at']} "
+                 f"({max(0, int(duration.total_seconds() // 60))} мин)", now, cell[1], cell[2], cell[3])
 
 
 def recovery(mark, states, versions=None):
@@ -203,11 +228,11 @@ def render_digest(notes: list[cdb.Note], down: set[str], titles: dict[str, str])
         label = BY_CLIENT[client].label if client in BY_CLIENT else client
         lines.append(f"{titles.get(channel, channel)}, {label}:")
         lines += [f"  – {t}" for t in texts]
-    lines += [f"• {n.text}" for n in notes if n.kind == "unblock"]
+    lines += [f"• {n.text}" for n in notes if n.kind in ("unblock", "recovered")]
     return f"subs: проверки — {len(notes)} событий", "\n".join(lines)
 
 
-def pending_digest(conn, now: str) -> tuple[list[cdb.Note], str, str]:
+def pending_digest(conn, now: str, versions=None) -> tuple[list[cdb.Note], str, str]:
     deadline = (datetime.fromisoformat(now) - timedelta(days=2)).isoformat()
     marks = cdb.list_marks(conn)
     notes = []
@@ -216,11 +241,13 @@ def pending_digest(conn, now: str) -> tuple[list[cdb.Note], str, str]:
         if note.at < deadline or note.client and cdb.active_mark(marks, cell, "mute", now):
             continue
         if note.client:
+            if versions is not None and note.version and note.version != versions.get(cell[2:]):
+                continue
             block = cdb.active_mark(marks, cell, "block", now)
             if note.kind == "unblock":
                 if not block:
                     continue
-                good, total = recovery(block, cdb.states(conn))
+                good, total = recovery(block, cdb.states(conn, versions), versions)
                 if not total or good != total:
                     continue
             elif block:
@@ -233,7 +260,7 @@ def pending_digest(conn, now: str) -> tuple[list[cdb.Note], str, str]:
     return notes, subject, body
 
 
-def flush(conn, send, mail_to: str, dashboard_url: str, now: str) -> int:
+def flush(conn, send, mail_to: str, dashboard_url: str, now: str, versions=None) -> int:
     deadline = (datetime.fromisoformat(now) - timedelta(days=2)).isoformat()
     cdb.expire_pending_notes(conn, deadline if mail_to.strip() else now)
     if not mail_to.strip():
@@ -241,8 +268,9 @@ def flush(conn, send, mail_to: str, dashboard_url: str, now: str) -> int:
     with conn:
         # Выключение рассылки и отправка уже собранного письма сериализованы.
         conn.execute("BEGIN IMMEDIATE")
-        notes, subject, body = pending_digest(conn, now)
+        notes, subject, body = pending_digest(conn, now, versions)
         if not notes:
+            conn.execute("UPDATE mail_status SET retry_at=NULL WHERE retry_at IS NOT NULL")
             return 0
         if dashboard_url:
             body += f"\n\nДашборд: {dashboard_url}\n"

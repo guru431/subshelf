@@ -490,7 +490,8 @@ def name_test(env, names_, servers, channels=("home",)):
     c = env.checks()
     chans = [cdb.get_channel(c, n) for n in channels]
     return cdb.create_name_test(c, list(names_), list(servers), "custom", {},
-                                nm.plan_cells(list(names_), list(servers), chans), T0)
+                                nm.plan_cells(list(names_), list(servers), chans), T0,
+                                revisions={s.name: s.revision for s in sdb.list_servers(env.subs())})
 
 
 class Dpi:
@@ -638,3 +639,42 @@ def test_failed_mail_records_retry_and_success_clears_error(env):
     worker._flush(c)
     assert not cdb.pending_notes(c)
     assert c.execute("SELECT failed_at FROM mail_status").fetchone()[0] is None
+
+
+@pytest.mark.parametrize("pause", [True, False])
+def test_worker_rechecks_scope_and_payload_between_cells(env, pause):
+    enqueue(env, servers=["pl01"], transports=["ws"], channels=["home"])
+    s, c = env.subs(), env.checks()
+    calls = []
+
+    def measure(*args):
+        calls.append(1)
+        sdb.set_group_enabled(s, "my", False)
+        return CellResult("ok")
+
+    if not pause:
+        sdb.set_setting(s, "check_parallel_n", "32")
+    make(env, Ex(sub=body(["pl01"])), measure).run_channel("home")
+    assert len(calls) == int(pause)
+    [job] = cdb.job_details(c, T0)
+    assert job["skipped"] == 2 - len(calls) and job["reasons"]
+
+
+def test_name_test_skips_changed_server_before_network(env):
+    tid = name_test(env, ["test.example.org"], ["pl01"])
+    s = env.subs()
+    server = sdb.get_server(s, "pl01")
+    server.domain = "moved.example.org"
+    sdb.upsert_server(s, server)
+    make(env, Ex(), Runner(), resolve=lambda _: pytest.fail("unexpected DNS")).run_channel("home")
+    cells = cdb.name_cells(env.checks(), tid)
+    assert len(cells) == 2 and all(r["status"] == "skipped" and "цель" in r["detail"] for r in cells)
+
+
+def test_cancelling_last_event_clears_retry(env):
+    c = env.checks()
+    cdb.add_note(c, "channel", "mts", "отказ", T0)
+    with c:
+        c.execute("UPDATE mail_status SET reason='failed',retry_at=?", (T0,))
+    cdb.set_channel(c, "mts", alerts_off=True)
+    assert tuple(c.execute("SELECT reason,retry_at FROM mail_status").fetchone()) == ("failed", None)

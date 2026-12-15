@@ -716,3 +716,67 @@ def test_pause_invalidates_measurements_and_old_serve_check(env):
     sync()
     assert before != jobs.versions(conn)
     assert not db.store_serving(conn, g, old, [], T0)
+
+
+def test_dry_run_counts_only_clients_needed_for_usable_pairs(env):
+    from subs.model import parse_inbounds, snapshot_to_json
+    conn, panels, pub, _ = env
+    group(conn, servers=["pl01"], transports=[t.key for t in TRANSPORTS])
+    snapshot = parse_inbounds(panels["pl01"].inbounds)
+    db.save_snapshot(conn, "pl01", snapshot_to_json(snapshot), T0)
+    before = conn.total_changes
+    [plan] = preview_sync(conn, pub)
+    assert plan["built"] == 0 and plan["after_creation"] == len(plan["needs_client"]) == plan["expected"] == 8
+    assert not plan["remaining_issues"] and conn.total_changes == before and not panels["pl01"].calls
+
+
+def test_verified_batch_and_offline_restore(env, tmp_path, monkeypatch, capsys):
+    import os
+
+    from subs import cli, webauth
+    from subs.checks import db as cdb
+    from subs.config import from_env
+    from subs.doctor import readiness
+    from subs.export import export_groups
+
+    conn, _, pub, sync = env
+    for key in list(os.environ):
+        if key.startswith("SUBS_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("SUBS_HOME", str(tmp_path))
+    monkeypatch.setenv("SUBS_PUBLIC_BASE", "https://192.0.2.10")
+    cfg = from_env()
+    cfg.db.parent.mkdir(exist_ok=True)
+    for slug in ("ok", "bad", "newone"):
+        group(conn, slug=slug, servers=["pl01"], transports=["ws"])
+    sync()
+    db.set_setting(conn, "check_group", "ok")
+    groups = db.list_groups(conn)
+    for g in groups:
+        if g.slug != "newone":
+            issues = ["(happ) HTTP 503"] if g.slug == "bad" else []
+            db.store_serving(conn, g, db.release(conn, g)["version"], issues, T0, cfg.public_base)
+    export_groups(cfg.export_dir, [(g.slug, g.title, g.token) for g in groups], cfg.public_base,
+                  owner=db.get_setting(conn, "registry_id", ""))
+    with closing(db.connect(cfg.db)) as dest:
+        conn.backup(dest)
+    with closing(cdb.connect(cfg.checks_db)):
+        pass
+    assert cli.main(["export", "--verified-only", "batch"]) == 0
+    report = capsys.readouterr().out
+    assert "HTTP" not in report and "ошибка" in report and "не проверено" in report
+    assert all(g.token not in report for g in groups)
+    assert {p.name for p in (cfg.export_dir / "batch").iterdir()} == {"ok.png", "ok.txt", "groups-index.tsv"}
+    assert cli.main(["doctor", "--restore", str(tmp_path)]) == 1
+    assert "web-auth" in capsys.readouterr().out
+    webauth.set_password(cfg.web_auth, "admin", "private-password", iterations=1000)
+    def snapshot():
+        return {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    before = snapshot()
+    assert cli.main(["doctor", "--restore", str(tmp_path)]) == 0
+    output = capsys.readouterr().out
+    assert "private-password" not in output and "admin" not in output and all(g.token not in output for g in groups)
+    assert snapshot() == before
+    token = db.get_group(conn, "ok").token
+    (pub / (token + ".nb")).write_text("test")
+    assert ("Публикация NekoBox", False) in [(name, ok) for name, ok, _ in readiness(cfg, conn, T0)]

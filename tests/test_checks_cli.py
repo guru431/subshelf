@@ -196,8 +196,27 @@ def test_reach_unknown_across_multiple_channels(home, seed_args, monkeypatch):
 def test_core_choice_must_be_installed(home, capsys):
     home.cores_dir.mkdir()
     (home.cores_dir / "xray-local").write_bytes(b"test")
+    (home.cores_dir / "xray-local").chmod(0o755)
+    (home.cores_dir / "xray-empty").touch()
+    assert cli.main(["check", "set", "check_core_xray", "empty"]) == 2
     assert cli.main(["check", "set", "check_core_xray", "local"]) == 0
     assert cli.main(["check", "set", "check_core_xray", "missing"]) == 2
     assert "xray-local" in capsys.readouterr().err
     with closing(sdb.connect(home.db)) as s:
         assert settings.core_versions(s)["xray"] == "local"
+
+
+def test_bad_checks_registry_names_its_own_setting(home, capsys):
+    home.checks_db.write_bytes(b"invalid")
+    assert cli.main(["check", "channels", "list"]) == 2
+    assert "SUBS_CHECKS_DB" in capsys.readouterr().err
+
+
+def test_reach_invalid_scope_and_port_before_io(home, seed_args, monkeypatch, capsys):
+    from subs.checks import reach
+    assert cli.main(seed_args) == 0
+    monkeypatch.setattr(reach, "probe_all", lambda *args: pytest.fail("unexpected probe"))
+    for extra in (["--channel", "missing"], ["--port", "-1"], ["--port", "65536"]):
+        assert cli.main(["check", "reach", "--channel", "home", *extra]) == 2
+    assert "missing" in capsys.readouterr().err
+    assert not (home.status_dir / "reach-home.json").exists()

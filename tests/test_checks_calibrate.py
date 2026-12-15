@@ -46,3 +46,18 @@ def test_non_tls_and_other_ports_are_ignored():
 def test_rejects_non_pcap():
     with pytest.raises(ValueError):
         client_hellos(b"garbage-garbage-garbage")
+
+
+def test_traffic_requires_positive_count_and_successful_request(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from subs.checks import calibrate, proc
+    from datetime import datetime
+    monkeypatch.setattr(calibrate, "datetime", SimpleNamespace(now=lambda: datetime(2026, 10, 1, 12)))
+    monkeypatch.setattr(proc, "ready_core", lambda *a: (SimpleNamespace(stop=lambda: None), 1080))
+    monkeypatch.setattr(proc.SubprocessExec, "curl", lambda *a: (28, "000", "", 15))
+    args = ["traffic", "--link", "vless://00000000-0000-0000-0000-000000000001@node.example.org:443",
+            "--client", "happ", "--core-bin", "test", "--count"]
+    for count in (0, -1):
+        assert calibrate.main([*args, str(count)]) == 2
+    assert calibrate.main([*args, "1"]) == 1
+    assert "0 из 1" in capsys.readouterr().out

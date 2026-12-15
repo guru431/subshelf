@@ -67,6 +67,8 @@ def _valid_share(scheme: str, target: str) -> bool:
         if scheme == "vmess" and "@" not in target:
             data = json.loads(_decode(target))
             return (isinstance(data, dict) and bool(data.get("add") and data.get("id"))
+                    and (type(data["port"]) is int or (isinstance(data["port"], str)
+                         and data["port"].isascii() and data["port"].isdecimal()))
                     and 1 <= int(data["port"]) <= 65535)
         if scheme == "ssr":
             host, port, protocol, method, obfs, password = _decode(target).partition("/?")[0].rsplit(":", 5)

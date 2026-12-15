@@ -188,9 +188,13 @@ def test_job_dedup_only_against_queued(conn):
 
 def test_change_job_takes_over_queued_cell(conn):
     # ячейка, стоящая от расписания, переходит в задание «после изменения»: иначе регресс не даст письма сразу
-    cdb.create_job(conn, "schedule", "по расписанию", [CELL], T0)
+    original, _ = cdb.create_job(conn, "schedule", "по расписанию", [CELL], T0)
     job, n = cdb.create_job(conn, "change", "после изменения", [CELL, ("home", "nekobox", "pl01", "tcp-tls")], T0)
     assert job and n == 2
+    cdb.close_finished_jobs(conn, T0)
+    old = next(j for j in cdb.job_details(conn, T0) if j["id"] == original)
+    [transfer] = old["transfers"]
+    assert transfer["amount"] == 1 and transfer["destination"] == job and not old["expired"]
     taken = cdb.take_cells(conn, "home")
     assert [(t.job_id, t.reason) for t in taken] == [(job, "change")] * 2
     assert cdb.create_job(conn, "manual", "x", [CELL], T0) != (None, 0)   # выполняется — ставится заново
@@ -389,3 +393,16 @@ def test_route_change_retires_mark_and_requires_new_traffic_estimate(conn):
     routes = {"home": cdb.get_channel(conn, "home").generation}
     assert not cdb.list_marks(conn) and cdb.list_marks(conn, obsolete=True)
     assert cdb.retry_plan(conn, job, versions, routes) == ([], [cell])
+
+
+def test_delete_channel_waits_for_other_channels_in_job(conn):
+    cells = [(ch, "happ", "pl01", "ws") for ch in ("home", "mts")]
+    cdb.create_job(conn, "manual", "", cells, T0)
+    cdb.abandon(conn, "mts")
+    with pytest.raises(ValueError):
+        cdb.delete_channel(conn, "mts")
+    cdb.abandon(conn, "home")
+    cdb.delete_channel(conn, "mts")
+    cdb.close_finished_jobs(conn, T0)
+    [job] = cdb.job_details(conn, T0)
+    assert job["skipped"] == job["total"] == 2

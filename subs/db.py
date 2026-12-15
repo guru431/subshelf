@@ -111,6 +111,27 @@ CREATE TABLE IF NOT EXISTS releases (
     version TEXT NOT NULL,
     warnings TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS group_instances (
+    slug TEXT PRIMARY KEY REFERENCES groups(slug) ON DELETE CASCADE,
+    instance TEXT NOT NULL
+);
+INSERT OR IGNORE INTO group_instances SELECT slug, lower(hex(randomblob(16))) FROM groups
+WHERE slug NOT IN (SELECT slug FROM group_instances);
+CREATE TRIGGER IF NOT EXISTS identify_group AFTER INSERT ON groups BEGIN
+    INSERT INTO group_instances VALUES (NEW.slug, lower(hex(randomblob(16))));
+END;
+CREATE TABLE IF NOT EXISTS release_profiles (
+    slug TEXT PRIMARY KEY REFERENCES releases(slug) ON DELETE CASCADE,
+    title TEXT NOT NULL, interval_hours TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS replacements (
+    id INTEGER PRIMARY KEY REFERENCES revocations(id),
+    replacement_hash TEXT NOT NULL, delivered_at TEXT
+);
+CREATE TABLE IF NOT EXISTS import_comparison (
+    slug TEXT PRIMARY KEY REFERENCES groups(slug) ON DELETE CASCADE,
+    baseline INTEGER, baseline_count INTEGER, alert_id INTEGER, previous_count INTEGER, reduced_count INTEGER
+);
 CREATE TABLE IF NOT EXISTS withdrawal_epochs (
     slug TEXT PRIMARY KEY REFERENCES groups(slug) ON DELETE CASCADE,
     epoch TEXT NOT NULL
@@ -178,9 +199,11 @@ RESERVED_NAMES = {"new"}  # заняты маршрутами дашборда /
 TITLE_MAX = 25       # лимит Happ на profile-title
 ANNOUNCE_MAX = 200   # лимит Happ на announce
 TRANSPORT_ORDER = {t.key: i for i, t in enumerate(TRANSPORTS)}
-GROUP_SELECT = ("SELECT g.*, e.url AS source_url, i.imported_at, i.added, i.removed, i.retained, "
-                "COALESCE(l.labels, '') AS labels, COALESCE(p.pairs, '[]') AS live_scope, q.selection, COALESCE(h.series, 1) AS series "
-                "FROM groups AS g LEFT JOIN external_sources AS e USING (slug) "
+GROUP_SELECT = ("SELECT g.*, identity.instance, e.url AS source_url, i.imported_at, i.added, i.removed, i.retained, "
+                "COALESCE(l.labels, '') AS labels, COALESCE(p.pairs, '[]') AS live_scope, q.selection, COALESCE(h.series, 1) AS series, "
+                "(SELECT json_group_array(name) FROM servers WHERE enabled=0 AND name IN "
+                "(SELECT value FROM json_each(g.servers))) AS disabled "
+                "FROM groups AS g JOIN group_instances AS identity USING(slug) LEFT JOIN external_sources AS e USING (slug) "
                 "LEFT JOIN external_imports AS i USING (slug) LEFT JOIN group_labels AS l USING (slug) "
                 "LEFT JOIN publication_scopes AS p USING (slug) LEFT JOIN group_pairs AS q USING (slug) "
                 "LEFT JOIN source_series AS h USING (slug)")
@@ -200,6 +223,11 @@ class Server:
     last_error: str | None = None
     last_try_at: str | None = None
     revision: int = 0
+
+    @property
+    def version(self):
+        return fingerprint(json.dumps([self.name, self.panel_url, self.revision, self.domain,
+                                       self.country, self.enabled, self.position]))
 
 
 @dataclass
@@ -224,6 +252,8 @@ class Group:
     live_scope: list[list[str]] = field(default_factory=list)
     selection: list[str] | None = None
     series: int = 1
+    disabled: str = "[]"
+    instance: str = ""
 
     @property
     def pairs(self):
@@ -234,7 +264,7 @@ class Group:
     @property
     def version(self):
         return fingerprint(json.dumps([self.token, self.title, self.servers, self.transports, self.selection,
-                                       self.announce, self.labels, self.enabled, self.source_url, self.series]))
+                                       self.announce, self.labels, self.enabled, self.source_url, self.series, self.disabled]))
 
 
 class EditConflict(ValueError):
@@ -426,11 +456,21 @@ def check_domain(conn, name, value):
     return domain
 
 
-def upsert_server(conn, s: Server) -> None:
+def require_version(expected, current):
+    if expected is not None and expected != current:
+        raise EditConflict("Данные изменились. Сверьте текущие значения и повторите действие.")
+
+
+def detach_version(groups):
+    return fingerprint(json.dumps(sorted((g.slug, g.version) for g in groups)))
+
+
+def upsert_server(conn, s: Server, *, version=None) -> None:
     validate_server_name(s.name)
     with write_transaction(conn):
         domain = check_domain(conn, s.name, s.domain)
         current = get_server(conn, s.name)
+        require_version(version, current.version if current else "")
         if current and current.domain != domain:
             for g in list_groups(conn):
                 if s.name in g.servers and g.published_at:
@@ -575,6 +615,7 @@ def update_group(conn, slug: str, title: str, servers: list[str], transports: li
                       announce, slug))
         if current_source != old.source_url:
             conn.execute("UPDATE external_sources SET url=? WHERE slug=?", (current_source, slug))
+            conn.execute("DELETE FROM import_comparison WHERE slug=?", (slug,))
             conn.execute("DELETE FROM external_imports WHERE slug=?", (slug,))
             conn.execute("INSERT OR REPLACE INTO source_series VALUES (?,?)", (slug, old.series + 1))
         if removed:
@@ -588,9 +629,10 @@ def update_group(conn, slug: str, title: str, servers: list[str], transports: li
     return removed
 
 
-def set_group_enabled(conn, slug: str, enabled: bool, *, unpublish=None) -> None:
+def set_group_enabled(conn, slug: str, enabled: bool, *, version=None, unpublish=None) -> None:
     with write_transaction(conn):
         group = get_group(conn, slug)
+        require_version(version, group.version if group else "")
         if group is not None and enabled and group.source_url is None and not group.servers:
             raise ValueError("Добавьте сервер в группу перед возобновлением раздачи")
         if group is not None and not enabled and unpublish is not None:
@@ -600,15 +642,15 @@ def set_group_enabled(conn, slug: str, enabled: bool, *, unpublish=None) -> None
             conn.execute("UPDATE groups SET status='', published_at=NULL WHERE slug=?", (slug,))
 
 
-def detach_server(conn, name: str, *, unpublish=None) -> list[tuple[str, str]]:
+def detach_server(conn, name: str, *, version=None, unpublish=None) -> list[tuple[str, str]]:
     """Убирает сервер из групп, оставляя его доступным для отзыва клиентов."""
     affected = []
     with write_transaction(conn):
         if get_server(conn, name) is None:
             raise ValueError("Сервер не найден")
-        for group in list_groups(conn):
-            if name not in group.servers:
-                continue
+        groups = [g for g in list_groups(conn) if name in g.servers]
+        require_version(version, detach_version(groups))
+        for group in groups:
             remaining = [server for server in group.servers if server != name]
             conn.execute("UPDATE groups SET servers=?, enabled=?, status='pending', published_at=NULL WHERE slug=?",
                          (json.dumps(remaining), int(bool(remaining) and group.enabled), group.slug))
@@ -622,26 +664,30 @@ def detach_server(conn, name: str, *, unpublish=None) -> list[tuple[str, str]]:
     return affected
 
 
-def rotate_group(conn, slug: str, *, unpublish=None, revoked_at: str | None = None) -> Group:
+def rotate_group(conn, slug: str, *, version=None, unpublish=None, revoked_at: str | None = None) -> Group:
     with write_transaction(conn):
         old = get_group(conn, slug)
         if old is None:
             raise ValueError("Группа не найдена")
+        require_version(version, old.version)
         conn.execute("UPDATE groups SET uuid=?, token=?, status='', published_at=NULL WHERE slug=?",
                      (str(uuidlib.uuid4()), secrets.token_urlsafe(24), slug))
         _queue_group_deletes(conn, slug, old.servers)
-        _record_revocation(conn, old, "rotate", revoked_at)
+        operation = _record_revocation(conn, old, "rotate", revoked_at)
         g = get_group(conn, slug)
+        conn.execute("INSERT INTO replacements(id, replacement_hash) VALUES (?,?)",
+                     (operation, fingerprint(g.token)))
     if unpublish is not None:
         unpublish(old.token)
     return g
 
 
-def delete_group(conn, slug: str, *, unpublish=None, revoked_at: str | None = None) -> list[str]:
+def delete_group(conn, slug: str, *, version=None, unpublish=None, revoked_at: str | None = None) -> list[str]:
     with write_transaction(conn):
         g = get_group(conn, slug)
         if g is None:
             return []
+        require_version(version, g.version)
         conn.execute("DELETE FROM groups WHERE slug=?", (slug,))
         conn.execute("DELETE FROM settings WHERE key LIKE ?", (f"last-domain:{slug}:%",))
         conn.executemany("DELETE FROM settings WHERE key=?", [(f"served:{slug}",), (f"body:{slug}:",), (f"body:{slug}:.nb",),
@@ -681,7 +727,7 @@ def record_external_import(conn, slug: str, links: set[str], timestamp: str, *, 
         (slug, json.dumps(sorted(links)), timestamp,
          len(links - previous), len(previous - links), len(links & previous)),
     )
-    conn.execute(
+    latest = conn.execute(
         """INSERT INTO external_import_history
            (slug, imported_at, unique_count, lines, rejected, formats, added, removed, retained)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -689,9 +735,20 @@ def record_external_import(conn, slug: str, links: set[str], timestamp: str, *, 
          getattr(rows, "rejected", 0), json.dumps(dict(series=get_group(conn, slug).series,
                                                        accepted=getattr(rows, "formats", {}),
                                                        rejected=getattr(rows, "reasons", {}))),
-         len(links - previous), len(previous - links), len(links & previous)))
+         len(links - previous), len(previous - links), len(links & previous))).lastrowid
+    comparison = import_comparison(conn, slug)
+    reference = max(len(previous), comparison.get("baseline_count") or 0)
+    if len(links) * 2 < reference and (len(links) < len(previous) or not previous):
+        conn.execute("INSERT INTO import_comparison(slug,alert_id,previous_count,reduced_count) VALUES (?,?,?,?) "
+                     "ON CONFLICT(slug) DO UPDATE SET alert_id=excluded.alert_id,previous_count=excluded.previous_count,"
+                     "reduced_count=excluded.reduced_count", (slug, latest, reference, len(links)))
     conn.execute("DELETE FROM external_import_history WHERE slug=? AND id NOT IN "
                  "(SELECT id FROM external_import_history WHERE slug=? ORDER BY id DESC LIMIT 20)", (slug, slug))
+
+
+def import_comparison(conn, slug):
+    row = conn.execute("SELECT * FROM import_comparison WHERE slug=?", (slug,)).fetchone()
+    return dict(row) if row else {}
 
 
 def external_import_history(conn, slug: str) -> list[dict]:
@@ -764,7 +821,7 @@ def confirm_panel_move(conn, name):
             raise ValueError("Нет ожидающих действий на панели")
 
 
-def _record_revocation(conn, group: Group, action: str, revoked_at: str | None) -> None:
+def _record_revocation(conn, group: Group, action: str, revoked_at: str | None) -> int:
     operation = conn.execute(
         "INSERT INTO revocations (slug, title, action, created_at, token_hash, uuid_hash) "
         "VALUES (?, ?, ?, COALESCE(?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')), ?, ?)",
@@ -772,11 +829,12 @@ def _record_revocation(conn, group: Group, action: str, revoked_at: str | None) 
     )
     if group.source_url:
         conn.execute("INSERT INTO external_revocations VALUES (?)", (operation.lastrowid,))
-        return
+        return operation.lastrowid
     emails = {client_email(group.slug, t.key) for t in TRANSPORTS}
     servers = set(group.servers) | {s for _, s, email in pending_deletes(conn) if email in emails}
     conn.executemany("INSERT INTO revocation_servers (revocation_id, server) VALUES (?, ?)",
                      ((operation.lastrowid, server) for server in servers))
+    return operation.lastrowid
 
 
 def list_revocations(conn) -> list[Revocation]:
@@ -826,6 +884,8 @@ def record_release(conn, group, headers, warnings):
         conn.execute("DELETE FROM serving_checks WHERE slug=?", (group.slug,))
     conn.execute("INSERT OR REPLACE INTO releases VALUES (?,?,?,?)",
                  (group.slug, digest, version, json.dumps(warnings)))
+    conn.execute("INSERT OR REPLACE INTO release_profiles VALUES (?,?,?)",
+                 (group.slug, group.title, get_setting(conn, "interval_hours", "1")))
 
 
 def store_serving(conn, group, version, issues, at, base=""):
@@ -847,3 +907,12 @@ def serving(conn, group, base):
     if origin not in (fingerprint(base), fingerprint("")):
         return []
     return list(conn.execute("SELECT * FROM serving_checks WHERE slug=? ORDER BY client", (group.slug,)))
+
+
+def serving_codes(conn, group, base):
+    codes = {}
+    for row in serving(conn, group, base):
+        value = row["result"]
+        code = re.search(r"HTTP [1-5]\d{2}\b", value)
+        codes[row["client"]] = "ok" if value == "ok" else code[0] if code else "error"
+    return codes

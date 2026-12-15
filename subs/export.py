@@ -10,9 +10,11 @@ from urllib.parse import urlsplit
 import qrcode
 import qrcode.image.pure
 
+from . import db
+from .config import public_base_error
 from .db import SLUG_RE
 from .file_batch import file_batch, recover_export
-from .publish import TOKEN_RE
+from .publish import TOKEN_RE, invalid_variants
 
 INDEX = "groups-index.tsv"
 LEGACY_INDEX = "index.txt"
@@ -110,3 +112,39 @@ def export_groups(out: Path, groups: list[tuple[str, str, str]], public_base: st
         files[".subs-owner"] = owner.encode()
     with file_batch(out, files, 0o600, export=True):
         pass
+
+
+def delivery_status(cfg, conn, group):
+    checks = {r["client"]: r for r in db.serving(conn, group, cfg.public_base)}
+    variants = []
+    for client in ("happ", "nekobox"):
+        row = checks.get(client)
+        variants.append(("OK" if row["result"] == "ok" else "ошибка") + " " + row["checked_at"]
+                        if row else "нет проверки")
+    if not group.enabled or not group.published_at or invalid_variants(cfg, conn, group) or public_base_error(cfg.public_base):
+        state = "нет выдачи"
+    elif any(r["result"] != "ok" for r in checks.values()):
+        state = "ошибка"
+    elif not {"happ", "nekobox"} <= checks.keys():
+        state = "не проверено"
+    else:
+        state = "готово"
+    return state, *variants
+
+
+def delivery_batch(cfg, conn, batch):
+    report = ["Группа\tВыпуск\tСостояние\tHapp\tNekoBox"]
+    ready = []
+    for g in db.list_groups(conn, enabled_only=True):
+        state, happ, nb = delivery_status(cfg, conn, g)
+        report.append("\t".join((g.slug, db.release(conn, g)["version"], state, happ, nb)))
+        if state == "готово":
+            profile = conn.execute("SELECT title FROM release_profiles WHERE slug=?", (g.slug,)).fetchone()
+            ready.append((g.slug, profile[0] if profile else g.title, g.token))
+    if batch:
+        if not SLUG_RE.fullmatch(batch):
+            raise ValueError("Укажите новое имя пакета из 2–20 строчных латинских букв, цифр или дефисов")
+        dest = export_path(cfg) / batch
+        dest.mkdir(mode=0o700, parents=True, exist_ok=False)
+        export_groups(dest, ready, cfg.public_base)
+    return "\n".join(report)

@@ -229,3 +229,13 @@ def test_inflight_fetch_cannot_publish_replaced_source(tmp_path, monkeypatch):
         assert report.groups["other"].startswith("not-published")
         assert db.get_group(c, "other").source_url == replacement
         assert not (path / g.token).exists()
+
+
+def test_vmess_rejects_non_integer_json_ports():
+    import base64
+    import json
+    from subs.external import _share_links
+    for port in (True, 1.9, 0, "65536", "443", 443):
+        body = json.dumps(dict(add="host.example.org", id="test", port=port)).encode()
+        batch = _share_links("vmess://" + base64.b64encode(body).decode())
+        assert len(batch) == int(port in ("443", 443))

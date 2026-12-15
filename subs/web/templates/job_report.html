@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block title %}Отчёт запуска{% endblock %}
+{% block heading %}Обезличенный отчёт{% endblock %}
+{% block actions %}<a href="{{ P }}/checks">К проверкам</a>{% endblock %}
+{% block body %}
+<textarea id="job-report" readonly rows="15">{{ report }}</textarea>
+<button type="button" data-copy="job-report">Копировать отчёт</button>
+{% endblock %}

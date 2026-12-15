@@ -137,7 +137,7 @@ def test_launch_failure_reports_saved_change_and_keeps_toggle_idempotent(web, tm
     assert response.status_code == 303 and "sync_error=" in response.headers["location"]
     assert db.get_group(conn, "family").enabled
     for _ in range(2):
-        response = c.post("/groups/family/toggle", data={"enabled": "0"}, follow_redirects=False)
+        response = c.post("/groups/family/toggle", data={"version": db.get_group(conn, "family").version, "enabled": "0"}, follow_redirects=False)
         assert response.status_code == 303 and "sync_error=" in response.headers["location"]
     assert not db.get_group(conn, "family").enabled
 
@@ -170,13 +170,13 @@ def test_external_group_form_lifecycle(web, tmp_path):
     assert list(pub.iterdir()) == []
 
     (pub / group.token).write_text("previous")
-    assert client.post("/groups/other/toggle", data={"enabled": "0"}, follow_redirects=False).status_code == 303
+    assert client.post("/groups/other/toggle", data={"version": db.get_group(conn, "other").version, "enabled": "0"}, follow_redirects=False).status_code == 303
     assert not db.get_group(conn, "other").enabled and list(pub.iterdir()) == []
-    rotated = client.post("/groups/other/rotate", follow_redirects=False)
+    rotated = client.post("/groups/other/rotate", data=dict(version=db.get_group(conn, "other").version), follow_redirects=False)
     assert rotated.headers["location"] == "/subs/revocations"
     assert db.get_group(conn, "other").token != group.token
     assert db.get_group(conn, "other").source_url == new_source
-    deleted = client.post("/groups/other/delete", follow_redirects=False)
+    deleted = client.post("/groups/other/delete", data=dict(version=db.get_group(conn, "other").version), follow_redirects=False)
     assert deleted.headers["location"] == "/subs/revocations"
     assert db.get_group(conn, "other") is None
     assert conn.execute("SELECT COUNT(*) FROM external_sources").fetchone()[0] == 0
@@ -218,7 +218,7 @@ def test_edit_removing_server_queues_its_eight_clients(web):
 def test_delete_queues_all_and_removes_group(web):
     c, conn, _ = web
     c.post("/groups/new", data=FORM)
-    c.post("/groups/family/delete")
+    c.post("/groups/family/delete", data=dict(version=db.get_group(conn, "family").version))
     assert db.get_group(conn, "family") is None
     assert len(db.pending_deletes(conn)) == 2 * len(TRANSPORTS)
 
@@ -227,9 +227,9 @@ def test_rotate_and_toggle(web):
     c, conn, _ = web
     c.post("/groups/new", data=FORM)
     old = db.get_group(conn, "family")
-    c.post("/groups/family/rotate")
-    c.post("/groups/family/toggle", data={"enabled": "0"})
-    c.post("/groups/family/toggle", data={"enabled": "0"})
+    c.post("/groups/family/rotate", data=dict(version=db.get_group(conn, "family").version))
+    c.post("/groups/family/toggle", data={"version": db.get_group(conn, "family").version, "enabled": "0"})
+    c.post("/groups/family/toggle", data={"version": db.get_group(conn, "family").version, "enabled": "0"})
     g = db.get_group(conn, "family")
     assert g.token != old.token and g.uuid != old.uuid and g.enabled is False
 
@@ -301,7 +301,7 @@ def test_rotate_and_delete_unpublish_old_link_at_once(web, tmp_path, action):
     (tmp_path / "pub" / old.token).write_text("x")
     (tmp_path / "pub" / f"{old.token}.nb").write_text("x")
     (tmp_path / "pub" / "other-group-token-000").write_text("y")
-    response = c.post(f"/groups/family/{action}", follow_redirects=False)
+    response = c.post(f"/groups/family/{action}", data=dict(version=db.get_group(conn, "family").version), follow_redirects=False)
     assert response.status_code == 303 and response.headers["location"] == "/subs/revocations"
     assert not (tmp_path / "pub" / old.token).exists() and not (tmp_path / "pub" / f"{old.token}.nb").exists()
     assert (tmp_path / "pub" / "other-group-token-000").exists()
@@ -311,7 +311,7 @@ def test_revocation_dashboard_separates_link_cleanup_from_panel_confirmation(web
     c, conn, triggered = web
     c.post("/groups/new", data=FORM)
     old = db.get_group(conn, "family")
-    c.post("/groups/family/delete", follow_redirects=False)
+    c.post("/groups/family/delete", data=dict(version=db.get_group(conn, "family").version), follow_redirects=False)
     op, = db.list_revocations(conn)
     db.update_revocation_servers(conn, [(T0, "", op.id, "de02"),
                                         (None, "панель недоступна", op.id, "pl01")])
@@ -382,7 +382,7 @@ def test_group_edit_clear_labels_and_rollback_on_failure(web, tmp_path, monkeypa
         path.write_text("before")
     conn.executescript("""CREATE TRIGGER reject_pause BEFORE UPDATE OF enabled ON groups
                           BEGIN SELECT RAISE(ABORT, 'pause'); END;""")
-    assert client.post("/groups/family/toggle", data={"enabled": "0"}).status_code == 500
+    assert client.post("/groups/family/toggle", data={"version": db.get_group(conn, "family").version, "enabled": "0"}).status_code == 500
     assert db.get_group(conn, "family").enabled and all(p.read_text() == "before" for p in files)
     unlink = file_batch.Path.unlink
 
@@ -456,8 +456,8 @@ def test_rotate_disabled_group_queues_old_clients(web):
     c, conn, _ = web
     c.post("/groups/new", data=FORM)
     old = db.get_group(conn, "family")
-    c.post("/groups/family/toggle", data={"enabled": "0"})
-    c.post("/groups/family/rotate")
+    c.post("/groups/family/toggle", data={"version": db.get_group(conn, "family").version, "enabled": "0"})
+    c.post("/groups/family/rotate", data=dict(version=db.get_group(conn, "family").version))
     g = db.get_group(conn, "family")
     assert g.token != old.token and g.uuid != old.uuid
     assert len(db.pending_deletes(conn)) == len(old.servers) * len(TRANSPORTS)
@@ -552,10 +552,10 @@ def test_demo_origin_disables_sharing_and_blank_settings_do_not_overwrite(web, t
 def test_domain_conflict_before_panel_and_missing_token_on_enable(web):
     c, conn, _ = web
     contact = dict(panel_url="https://panel.example.org", domain="de02.nodes.example.org")
-    response = c.post("/servers/pl01/check", data=dict(contact, preview=1))
+    response = c.post("/servers/pl01/check", data=dict(contact, preview=1, version=db.get_server(conn, "pl01").version))
     assert response.status_code == 400 and "Домен уже используется" in response.text
     c.post("/servers/new", data=dict(contact, name="new01", domain="new.example.org"))
-    response = c.post("/servers/new01", data=dict(enabled="1"))
+    response = c.post("/servers/new01", data=dict(enabled="1", version=db.get_server(conn, "new01").version))
     assert response.status_code == 400 and not db.get_server(conn, "new01").enabled
 
 
@@ -585,3 +585,109 @@ def test_platform_preview_does_not_offer_retry(tmp_path, web_auth, monkeypatch):
     c = TestClient(create_app(cfg, now=lambda: T0), headers=web_auth[1])
     html = c.get("/?sync_error=Linux").text
     assert "Предпросмотр по снимкам" in html and "Повторить синхронизацию" not in html
+
+
+def test_outdated_group_actions(web):
+    client, conn, triggered = web
+    client.post("/groups/new", data=FORM)
+    old = db.get_group(conn, "family")
+    db.delete_group(conn, old.slug, revoked_at=T0)
+    new = db.create_group(conn, old.slug, old.title, old.servers, old.transports, "", T0)
+    before = len(triggered)
+    for action in ("toggle", "rotate", "delete"):
+        client.post(f"/groups/family/{action}", data=dict(version=old.version, enabled="0"), follow_redirects=False)
+        assert db.get_group(conn, old.slug) == new
+    assert len(triggered) == before
+
+
+def test_disabled_server_must_be_reviewed_on_enable(web):
+    client, conn, _ = web
+    client.post("/groups/new", data=FORM)
+    server = db.get_server(conn, "de02")
+    db.upsert_server(conn, replace(server, enabled=False))
+    version = db.get_group(conn, "family").version
+    db.upsert_server(conn, server)
+    r = client.post("/groups/family", data=dict(FORM, version=version, servers=["pl01"], labels="label"))
+    assert r.status_code == 409
+    assert db.get_group(conn, "family").servers == FORM["servers"] and not db.pending_deletes(conn)
+
+
+def test_changed_detach_plan_and_stale_server(web):
+    client, conn, _ = web
+    client.post("/groups/new", data=FORM)
+    plan = db.detach_version(db.list_groups(conn))
+    client.post("/groups/new", data=dict(FORM, slug="bb", servers=["pl01"]))
+    client.post("/servers/pl01/detach", data=dict(version=plan))
+    assert db.get_group(conn, "bb").enabled and not db.pending_deletes(conn)
+    old = db.get_server(conn, "pl01")
+    db.upsert_server(conn, replace(old, domain="moved.example.org"))
+    assert client.post("/servers/pl01", data=dict(version=old.version, domain=old.domain)).status_code == 409
+    assert db.get_server(conn, "pl01").domain == "moved.example.org"
+
+
+def test_external_replacement_after_validation_error(web):
+    client, conn, _ = web
+    g = db.create_group(conn, "ab", "A", [], [], "", T0, upstream="https://source.example.org/old")
+    new = "https://source.example.org/new"
+    r = client.post("/groups/ab", data=dict(version=g.version, title=" ", source_url=new))
+    assert r.status_code == 400 and new not in r.text and 'name="replacing"' in r.text
+    form = dict(version=g.version, title="B", replacing="1")
+    assert client.post("/groups/ab", data=form).status_code == 400
+    client.post("/groups/ab", data=dict(form, keep_source="1"))
+    assert db.get_group(conn, "ab").title == "B"
+
+
+def test_memo_uses_published_profile_until_rebuild(web, tmp_path):
+    client, conn, _ = web
+    client.post("/groups/new", data=FORM)
+    group = db.get_group(conn, "family")
+    publish_local(tmp_path / "pub", group, conn)
+    with conn:
+        db.record_release(conn, group, "headers", [])
+    db.set_setting(conn, "interval_hours", "12")
+    db.update_group(conn, group.slug, "Draft", group.servers, group.transports, "")
+    memo = client.get("/").text.split('id="memo-family">')[1].split("</textarea>")[0]
+    assert "Семья" in memo and "каждые 1 ч" in memo and "Draft" not in memo
+
+
+def test_external_baseline_reduction_survives_repeat_until_ack(web):
+    from subs.external import LinkBatch
+
+    client, conn, _ = web
+    g = db.create_group(conn, "ab", "A", [], [], "", T0, upstream="https://source.example.org/old")
+
+    def record(n):
+        batch = LinkBatch()
+        batch.formats["vless"] = n
+        with conn:
+            db.record_external_import(conn, "ab", set(range(n)), T0, rows=batch)
+
+    record(100)
+    client.post("/groups/ab/imports", data=dict(version=g.version, baseline=1))
+    for n in (70, 45, 45):
+        record(n)
+    assert "Изменились форматы" not in client.get("/").text
+    assert "100 → 45" in client.get("/").text
+    assert "Просмотрено" in client.get("/groups/ab/imports").text
+    client.post("/groups/ab/imports", data=dict(version=g.version, seen=3))
+    record(45)
+    assert "Резкое сокращение" not in client.get("/").text
+    db.update_group(conn, "ab", "A", [], [], "", upstream="https://source.example.org/new")
+    assert not db.import_comparison(conn, "ab")
+
+
+def test_delivery_record_matches_only_current_rotation(web, tmp_path):
+    import re
+    client, conn, _ = web
+    client.post("/groups/new", data=FORM)
+    rotated = db.rotate_group(conn, "family", revoked_at=T0 + "Z")
+    publish_local(tmp_path / "pub", rotated, conn)
+    db.store_serving(conn, rotated, db.release(conn, rotated)["version"], [], T0, "https://192.0.2.10")
+    path = "/revocations?status=delivery"
+    text = client.get(path).text
+    version = re.search('name="version" value="([^"]+)"', text)[1]
+    client.post("/revocations/1/delivered", data=dict(version=version))
+    assert "Новая ссылка" not in client.get(path).text
+    db.rotate_group(conn, "family", revoked_at=T0)
+    client.post("/revocations/1/delivered", data=dict(version=version))
+    assert client.get(path).text.count("Новая ссылка") == 1

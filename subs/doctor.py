@@ -1,22 +1,22 @@
 """Локальная диагностика конфигурации без подключения к панелям и почте."""
 from __future__ import annotations
 
+import base64
 import os
 import shutil
-
-from .config import public_base_error
 import sqlite3
 import sys
 from hashlib import sha256
 from contextlib import closing
 from datetime import datetime
 
-from . import db
+from . import db, webauth
 from .checks import db as checks_db
 from .checks import jobs, settings
+from .config import DEFAULT_HOME, from_env, public_base_error
 from .export import INDEX, _read_previous, qr_png
 from .ownership import RegistryMismatch, check_directories
-from .publish import GroupOutput, NB_SUFFIX, TOKEN_RE, _previous_complete, render_htaccess
+from .publish import GroupOutput, NB_SUFFIX, TOKEN_RE, invalid_variants, _previous_complete, render_htaccess
 
 
 def worker_status(cfg, now):
@@ -30,6 +30,16 @@ def worker_status(cfg, now):
     return False, reason + ". Запустите subshelf-checks.service: systemctl start subshelf-checks.service"
 
 
+def core_error(path):
+    if not path.is_file():
+        return "нет файла"
+    if not path.stat().st_size:
+        return "файл пуст"
+    if sys.platform.startswith("linux") and not os.access(path, os.X_OK):
+        return "нет права на запуск"
+    return ""
+
+
 def readiness(cfg, conn, now: str) -> list[tuple[str, bool, str]]:
     group = db.get_group(conn, settings.get(conn, "check_group"))
     group_ok = bool(group and group.source_url is None and jobs.enabled_servers(conn, group))
@@ -39,15 +49,13 @@ def readiness(cfg, conn, now: str) -> list[tuple[str, bool, str]]:
     out.append(("Публичный адрес", not error, error or "HTTPS-адрес задан"))
     out.append(("curl", bool(shutil.which("curl")), "Нужен для проверки каналов и загрузки подписки"))
     out.append(("dig", bool(shutil.which("dig")), "Нужен для проверки имён"))
-    for suffix, client in (("", "Happ"), (NB_SUFFIX, "NekoBox")):
-        path = cfg.pub_dir / (group.token + suffix) if group_ok else None
-        published = bool(path and path.is_file() and path.stat().st_size)
-        out.append((f"Публикация {client}", published, "Файл доступен" if published else "Нет файла или он пуст"))
+    invalid = invalid_variants(cfg, conn, group) if group_ok and group.published_at else ["Happ", "NekoBox"]
+    for client in ("Happ", "NekoBox"):
+        published = client not in invalid
+        out.append((f"Публикация {client}", published, "Файл доступен" if published else "Файл отсутствует или повреждён"))
     for core, version in settings.core_versions(conn).items():
         path = cfg.cores_dir / f"{core}-{version}"
-        reason = ("нет файла" if not path.is_file() else "файл пуст" if not path.stat().st_size else
-                  "для запуска нужен Linux" if not sys.platform.startswith("linux") else
-                  "нет права на запуск" if not os.access(path, os.X_OK) else "")
+        reason = core_error(path) or ("для запуска нужен Linux" if not sys.platform.startswith("linux") else "")
         out.append((core, not reason, f"{path.name} · {reason or 'доступен для запуска'}"))
     chans, schedule, attempts = [], {}, {}
     if cfg.checks_db.is_file():
@@ -174,3 +182,61 @@ def publication_issues(cfg, conn):
     for slug in index.keys() - {p.split(".")[0] for p in expected_export}:
         issues.append(f"{slug}: лишняя запись индекса")
     return issues
+
+
+def _usable_user(encoded):
+    try:
+        scheme, iterations, salt, digest = encoded.split("$")
+        return (scheme == webauth.SCHEME and int(iterations) > 0 and bool(base64.b64decode(salt, validate=True))
+                and len(base64.b64decode(digest, validate=True)) == 32)
+    except ValueError:
+        return False
+
+
+def restore_checks(home, service):
+    """Only sealed, offline copies. SQLite immutable ignores WAL, so reject unmerged journals."""
+    home = home.resolve()
+    cfg = from_env({"SUBS_HOME": str(home), "SUBS_PUBLIC_BASE": service.public_base})
+    expected = from_env({"SUBS_HOME": os.environ.get("SUBS_HOME", DEFAULT_HOME)})
+    out = []
+    for role in ("db", "checks_db", "web_auth", "pub_dir", "export_dir", "cores_dir", "status_dir", "lock", "log"):
+        target = getattr(cfg, role)
+        same = getattr(service, role).resolve() == getattr(expected, role).resolve()
+        inside = target.resolve() == target
+        out.append((role, same and inside, str(target.relative_to(home)) if same and inside else
+                    "путь службы отличается от стандартного или копия содержит ссылку"))
+    if any(getattr(cfg, role).resolve() != getattr(cfg, role)
+           for role in ("db", "checks_db", "web_auth", "pub_dir", "export_dir")):
+        return out
+    for file, label, tables in ((cfg.db, "Реестр подписок", ("groups", "servers", "settings")),
+                                (cfg.checks_db, "Реестр проверок", ("channels", "results", "jobs", "cell_state"))):
+        try:
+            if any(p.exists() and p.stat().st_size for p in (file.with_name(file.name + suffix)
+                                                           for suffix in ("-wal", "-journal"))):
+                raise ValueError
+            with closing(sqlite3.connect(file.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise ValueError
+                for table in tables:
+                    conn.execute(f"SELECT * FROM {table} LIMIT 1")
+                if file == cfg.checks_db:
+                    checks_db.list_channels(conn)
+                else:
+                    db.list_groups(conn)
+                out.append((label, True, "читается"))
+                if file == cfg.db:
+                    label = "Публикация и экспорт"
+                    if any(p.is_symlink() for directory in (cfg.pub_dir, cfg.export_dir) for p in directory.iterdir()):
+                        raise ValueError
+                    issues = publication_issues(cfg, conn)
+                    out.append((label, not issues, f"отклонений {len(issues)}"))
+        except (OSError, sqlite3.Error, TypeError, ValueError):
+            out.append((label, False, "проверьте файлы, схему и полноту автономной копии"))
+    try:
+        users = webauth.read_users(cfg.web_auth)
+        valid = any(user and _usable_user(encoded) for user, encoded in users.items())
+    except (OSError, UnicodeError):
+        valid = False
+    out.append(("Пользователи дашборда", valid, "есть записи" if valid else "проверьте web-auth"))
+    return out

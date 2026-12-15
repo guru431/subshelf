@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Сравнение ядер{% endblock %}
+{% block heading %}Сравнение контрольных измерений{% endblock %}
+{% block actions %}<a href="{{ P }}/checks">К проверкам</a>{% endblock %}
+{% block body %}
+<p>До обновления запустите ручную проверку нужных ячеек и сохраните её в разделе «Задания». После перезапуска исполнителя повторите выборку здесь.</p>
+{% if baseline %}
+<p>Исходное задание №{{ baseline.job_id }} · {{ plan.before|length }} ячеек.
+{% if baseline.comparison %}Повтор №{{ baseline.comparison }} · <a href="">Обновить результаты</a>{% endif %}</p>
+{% if plan.cells|length < plan.before|length %}<p>Недоступные пары или каналы исключены из повтора.</p>{% endif %}
+<form method="post"><button name="selection" value="{{ plan.selection }}"{% if not plan.cells %} disabled{% endif %}>
+Повторить {{ plan.cells|length }} ячеек · мобильные данные до {{ plan.mb }} МБ</button></form>
+<div class="table-scroll"><table><tr><th>Ячейка</th><th>До</th><th>После</th><th>Сопоставимость</th></tr>
+{% for old, new, reason in rows %}
+<tr><td>{{ old.cell|join(' · ') }}</td><td>{{ old.at }} · {{ old.core or '—' }} · {{ old.status }}</td>
+<td>{% if new %}{{ new.at }} · {{ new.core or '—' }} · {{ new.status }}{% else %}—{% endif %}</td><td>{{ reason }}</td></tr>
+{% endfor %}</table></div>{% endif %}
+{% endblock %}

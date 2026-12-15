@@ -16,7 +16,8 @@
 <form method="get" action="{{ P }}/revocations">
 <label>Группа <select name="group"><option value="">Все</option>{% for slug in group_names %}<option{% if slug == filter_group %} selected{% endif %}>{{ slug }}</option>{% endfor %}</select></label>
 <label>Состояние <select name="status"><option value="pending">Ожидают подтверждения</option>
-<option value="complete"{% if filter_status == 'complete' %} selected{% endif %}>Завершены</option></select></label>
+<option value="complete"{% if filter_status == 'complete' %} selected{% endif %}>Завершены</option>
+<option value="delivery"{% if filter_status == 'delivery' %} selected{% endif %}>Осталось выдать</option></select></label>
 <button>Показать</button></form>
 {% macro revocations(operations) %}{% if operations %}
 <div class="table-scroll"><table>
@@ -24,7 +25,12 @@
 {% for op in operations %}
 {% set confirmed = op.servers.values() | selectattr('0') | list | length %}
 <tr>
-<td><b>{{ op.title }}</b>{% if op.action == 'rotate' and op.id not in ages %} <a href="{{ P }}/#group-{{ op.slug }}">К актуальной карточке</a>{% endif %} <code>{{ op.slug }}</code><div class="muted">Отпечаток ссылки <code>{{ op.token_hash[:12] }}</code></div></td>
+<td><b>{{ op.title }}</b>{% if op.id in delivery %}
+{% set item = delivery[op.id] %}<p>Новая ссылка · {{ item.state }}</p>
+{% if item.delivered %}Передано {{ item.delivered }}
+{% elif item.state == "готово" %}<form method="post" action="{{ P }}/revocations/{{ op.id }}/delivered">
+<button name="version" value="{{ item.version }}">Передано</button></form>
+{% else %}Ожидает проверки выдачи{% endif %} <a href="{{ P }}/#group-{{ op.slug }}">К актуальной карточке</a>{% endif %} <code>{{ op.slug }}</code><div class="muted">Отпечаток ссылки <code>{{ op.token_hash[:12] }}</code></div></td>
 <td>{{ "Перевыпуск" if op.action == "rotate" else "Удаление" }}<div class="muted">{{ op.created_at }}{% if op.id in ages %} · {{ ages[op.id] }}{% endif %}</div></td>
 <td>{% if published_hashes is none %}Файлы ссылки не удалось проверить{% elif op.token_hash in published_hashes %}Файлы ссылки ещё на диске{% else %}Ссылка погашена <span class="muted">(файлы сняты)</span>{% endif %}</td>
 <td>{% if op.servers %}Подтверждён отзыв на {{ confirmed }}/{{ op.servers|length }} узлах

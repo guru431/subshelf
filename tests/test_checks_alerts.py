@@ -257,3 +257,39 @@ def test_new_small_group_not_suppressed_by_previous_mass_failure(c):
                      [Done(small, res, "schedule", "", old)], T0, versions=versions)
     assert not cdb.get_channel(c, "home").mass
     assert [n.kind for n in cdb.pending_notes(c)] == ["cell"]
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_recovery_only_for_delivered_comparable_failures(c, changed):
+    from subs.checks.runner import CellResult
+
+    ch = cdb.get_channel(c, "mts")
+    cell = ("mts", "happ", "ru01", "tcp-tls")
+    versions = {cell[2:]: "my:current"}
+
+    def observe(status, at):
+        res = CellResult(status, "reply")
+        probe = "changed" if changed and status == "ok" else "original"
+        rid = cdb.save_result(c, None, "manual", cell, res, at, observation=dict(probe=probe))
+        old = update_state(c, cell, res, rid, "manual", "", at, version=versions[cell[2:]])
+        evaluate_run(c, ch, True, "", [Done(cell, res, "manual", "", old)], at, versions=versions, recoveries=True)
+
+    observe("fail", T0)
+    assert flush(c, lambda *_: None, "x", "", T0, versions) == 1
+    observe("ok", "2026-10-01T12:35:00")
+    if changed:
+        assert not cdb.pending_notes(c)
+        return
+    [note] = cdb.pending_notes(c)
+    assert note.kind == "recovered" and "35 мин" in note.text
+    assert not flush(c, lambda *_: pytest.fail("stale"), "x", "", T0, {cell[2:]: "other:new"})
+
+
+def test_current_scope_applies_to_unblock_delivery(c):
+    cell = ("mts", "happ", "ru01", "tcp-tls")
+    cdb.add_mark(c, "block", "mts", "ru01", "", "", "test", T0)
+    cdb.put_state(c, ("mts", "happ", "ru01", "ws"), status="fail", version="my:old", since=T0, last_at=T0)
+    for client in ("happ", "nekobox"):
+        cdb.put_state(c, ("mts", client, "ru01", "tcp-tls"), status="ok", version="my:new", ok_streak=3, since=T0, last_at=T0)
+    cdb.add_note(c, "unblock", "mts", "test", T0, "happ", "ru01", "tcp-tls")
+    assert flush(c, lambda *_: None, "x", "", T0, {cell[2:]: "my:new"}) == 1

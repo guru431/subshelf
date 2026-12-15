@@ -1,9 +1,18 @@
 import base64
+import os
 import sqlite3
+import tempfile
+from pathlib import Path
 
 import pytest
 
 from subs import webauth
+
+# На Windows системный TEMP часто находится на небольшом системном диске.
+if os.name == "nt":
+    scratch = Path(__file__).resolve().parents[1] / ".tmp" / "pytest"
+    scratch.mkdir(parents=True, exist_ok=True)
+    tempfile.tempdir = os.environ["TEMP"] = os.environ["TMP"] = str(scratch)
 
 _sqlite_connect = sqlite3.connect
 

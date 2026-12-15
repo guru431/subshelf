@@ -1,9 +1,10 @@
 {% extends "base.html" %}
 {% block title %}Каналы проверок{% endblock %}
 {% block heading %}Каналы проверок{% endblock %}
-{% block actions %}<a class="button primary" href="#add-channel">Добавить канал</a>{% endblock %}
+{% block actions %}<a class="button" href="#direct-channel">Прямой канал</a> <a class="button primary" href="#add-channel">SOCKS-канал</a>{% endblock %}
 {% block body %}
 {% if msg %}<p class="msg" role="status">{{ msg }}</p>{% endif %}
+{% if error and not editing %}<p class="err" role="alert">{{ error }}</p>{% endif %}
 {% for ch in chans %}
 {% set values = draft if editing == ch.name else ch %}
 {% set configured, grace, pending, last = notices[ch.name] %}
@@ -21,6 +22,7 @@
 <h2 id="edit-channel-title-{{ ch.name }}">Изменить {{ ch.title }}</h2>
 {% if editing == ch.name and error %}<p class="err" role="alert">{{ error }}</p>{% endif %}
 <form method="post" action="{{ P }}/checks/channels/{{ ch.name }}/edit">
+<input type="hidden" name="version" value="{{ ch.version }}">
 <div class="field-grid">
 <label>Название<input name="title" type="text" value="{{ values.title }}" required></label>
 <label>Вид <select name="kind">{% for kind in ['direct','socks','bind'] %}<option{% if values.kind == kind %} selected{% endif %}>{{ kind }}</option>{% endfor %}</select></label>
@@ -46,8 +48,13 @@
 <button class="danger">Удалить</button></form></details>{% endif %}
 </article>
 {% endfor %}
+<details class="form-panel" id="direct-channel"><summary>Добавить прямой проводной канал</summary>
+<form method="post" action="{{ P }}/checks/channels/direct">
+<label>Название<input name="title" placeholder="Дом"></label>
+<label>Имя<input name="name" placeholder="home"></label>
+<label>Ожидаемый выход<input name="expect" placeholder="ip:192.0.2.10 или asn:AS64496"></label>
+<button>Проверить выход и добавить канал</button></form></details>
 <div class="form-panel" id="add-channel"><h2>Новый SOCKS-канал</h2>
-{% if error and not editing %}<p class="err" role="alert">{{ error }}</p>{% endif %}
 <form method="post" action="{{ P }}/checks/channels">
 <div class="field-grid">
 <label>Название<input type="text" name="title" value="{{ new.title if new else '' }}" required></label>

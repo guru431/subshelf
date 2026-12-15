@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
+import tarfile
+import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import httpx
+
 from .. import db as sdb
 from ..config import read_inventory
+from ..doctor import core_error
 from . import db as cdb
 from . import install, jobs, reach, settings
 from .alerts import GRACE_DAYS
@@ -63,17 +69,21 @@ def _scope_text(args) -> str:
 
 
 def run(args, cfg, sconn, now) -> int:
-    if args.check_cmd == "worker":
-        return _worker(cfg, now)
     if args.check_cmd == "install-core":
-        print(install.install_core(args.core, args.version, cfg.cores_dir))
+        try:
+            print(install.install_core(args.core, args.version, cfg.cores_dir))
+        except (ValueError, KeyError, OSError, tarfile.TarError, zipfile.BadZipFile, httpx.HTTPError) as error:
+            print(f"Не удалось установить ядро: {error}", file=sys.stderr)
+            return 2
         return 0
     if args.check_cmd == "set":
         if args.key in ("check_core_xray", "check_core_sing-box"):
             name = args.key.removeprefix("check_core_")
-            installed = sorted(p.name for p in cfg.cores_dir.glob(name + "-*") if p.is_file())
+            installed = sorted(p.name for p in cfg.cores_dir.glob(name + "-*") if not core_error(p))
             if f"{name}-{args.value}" not in installed:
-                print("Файл отсутствует. Установлены: " + (", ".join(installed) or "нет"), file=sys.stderr)
+                file = f"{name}-{args.value}"
+                issue = core_error(cfg.cores_dir / file) if Path(file).name == file else "недопустимое имя"
+                print(f"Ядро не выбрано, {issue}. Установлены: " + (", ".join(installed) or "нет"), file=sys.stderr)
                 return 2
         try:
             settings.put(sconn, args.key, args.value)
@@ -82,7 +92,17 @@ def run(args, cfg, sconn, now) -> int:
             return 2
         print(f"{args.key} = {args.value}")
         return 0
-    cconn = cdb.connect(cfg.checks_db, read_copy=getattr(args, "dry_run", False))
+    if args.check_cmd == "reach" and not 1 <= args.port <= 65535:
+        print("Порт должен быть от 1 до 65535", file=sys.stderr)
+        return 2
+    try:
+        cconn = cdb.connect(cfg.checks_db, read_copy=getattr(args, "dry_run", False))
+    except sqlite3.DatabaseError:
+        print("Не удалось открыть реестр проверок. Проверьте SUBS_CHECKS_DB и его резервную копию.", file=sys.stderr)
+        return 2
+    if args.check_cmd == "worker":
+        cconn.close()
+        return _worker(cfg, now)
     try:
         if args.check_cmd == "channels":
             return _channels(cconn, args)
@@ -120,7 +140,8 @@ def run(args, cfg, sconn, now) -> int:
         if not cells:
             print("Нет ячеек. Проверьте включённые каналы, серверы и параметры фильтра.", file=sys.stderr)
             return 1
-        job, n = cdb.create_job(cconn, "manual", f"вручную: {_scope_text(args)}", cells, t, versions=jobs.versions(sconn))
+        job, n = cdb.create_job(cconn, "manual", f"вручную: {_scope_text(args)}", cells, t, versions=jobs.versions(sconn),
+                                payload=jobs.payload_bytes(probe))
         print(f"задание {job}: ячеек {n}, данные ~{jobs.estimate_mb(n, probe)} МБ" if job
               else "ячейки уже в очереди")
         return 0
@@ -196,8 +217,11 @@ def _reach(cconn, sconn, cfg, args, now) -> int:
     # названный канал проверяем, даже если он выключен: выключают как раз из-за того, что он не ходит
     chans = [c for c in cdb.list_channels(cconn, enabled_only=not args.channel)
              if not args.channel or c.name in args.channel]
+    missing = set(args.channel or []) - {ch.name for ch in chans}
+    if missing:
+        raise ValueError("Нет каналов: " + ", ".join(sorted(missing)))
     if not chans:
-        print("нет таких каналов" if args.channel else "нет включённых каналов", file=sys.stderr)
+        print("нет включённых каналов", file=sys.stderr)
         return 1
     group = sdb.get_group(sconn, (slug := settings.get(sconn, "check_group")))
     if group is None:

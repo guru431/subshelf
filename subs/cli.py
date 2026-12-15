@@ -16,12 +16,12 @@ from pathlib import Path
 import httpx
 
 from . import db, webauth
-from .export import export_groups, export_path
+from .export import delivery_batch, export_groups, export_path
 from .checks import cli as checks_cli
 from .checks import settings as check_settings
 from .checks.changes import after_sync
 from .config import public_base_error, Config, from_env, read_inventory
-from .doctor import publication_issues, readiness
+from .doctor import publication_issues, readiness, restore_checks
 from .ownership import RegistryMismatch, check_directories, ensure_owner
 from .panel import PanelClient, PanelError, create_api_token
 from .publish import NB_SUFFIX, served_problems
@@ -197,7 +197,7 @@ def _sync(cfg: Config, conn, run_id: int | None = None) -> int:
         if run_id is not None:
             db.finish_sync_run(conn, run_id, now_iso(), ("готово", "частично", "нет публикаций")[result],
                                dict(servers=rep.servers, groups=rep.groups, problems=rep.problems, changes=rep.changes,
-                                    serving=rep.serving, export="ошибка" if export_failed else "готово"))
+                                    serving=rep.serving, delivery=rep.delivery, export="ошибка" if export_failed else "готово"))
         return result
     finally:
         os.close(fd)
@@ -228,8 +228,12 @@ def _open_registry(cfg):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Subshelf — подписки VPN по группам")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("export", help="ведомость проверки выдачи без адресов")
+    p.add_argument("--verified-only", metavar="NAME", help="новый пакет проверенных TXT и PNG внутри каталога экспорта")
     p = sub.add_parser("doctor", help="проверить локальную готовность мониторинга")
-    p.add_argument("--publication", action="store_true", help="сверить публикацию и экспорт без сети и записи")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--restore", type=Path, metavar="HOME", help="проверить остановленную копию установки")
+    mode.add_argument("--publication", action="store_true", help="сверить публикацию и экспорт без сети и записи")
     p = sub.add_parser("sync", help="опросить панели, досоздать клиентов, опубликовать подписки")
     p.add_argument("--dry-run", action="store_true", help="прогноз по сохранённым снимкам без запросов к панелям")
     p.add_argument("--run-id", type=int, help=argparse.SUPPRESS)
@@ -256,6 +260,21 @@ def main(argv=None) -> int:
 
 
 def _dispatch(args, cfg):
+    if args.cmd == "export":
+        try:
+            if not cfg.db.is_file():
+                raise ValueError("Реестр SUBS_DB не найден")
+            with closing(db.connect(cfg.db)) as conn, db.write_transaction(conn):
+                print(delivery_batch(cfg, conn, args.verified_only))
+        except (OSError, ValueError) as error:
+            print(f"Не удалось собрать ведомость: {error}", file=sys.stderr)
+            return 2
+        return 0
+    if args.cmd == "doctor" and args.restore is not None:
+        checks = restore_checks(args.restore, cfg)
+        for label, good, detail in checks:
+            print(f"{'OK' if good else '—'} {label}: {detail}")
+        return int(not all(good for _, good, _ in checks))
     if args.cmd == "doctor":
         with closing(db.read_copy(cfg.db)) as conn:
             if args.publication:

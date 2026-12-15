@@ -26,6 +26,7 @@
 {% if editing == s.name and error %}<p class="err" role="alert">{{ error }}</p>{% endif %}
 {% if editing == s.name and msg %}<p class="msg" role="status">{{ msg }}</p>{% endif %}
 <form method="post" action="{{ P }}/servers/{{ s.name }}">
+<input type="hidden" name="version" value="{{ s.version }}">
 <div class="field-grid">
 <label>Внутренний адрес панели<input name="panel_url" type="text" value="{{ values.panel_url }}" required></label>
 {% if editing == s.name and reenter %}<input type="hidden" name="reenter" value="1">
@@ -47,6 +48,7 @@
 {% if g.servers|length == 1 %} · раздача остановится{% endif %}</li>{% endfor %}</ul>
 <p>Текущая публикация затронутых групп снимается. Запланированные удаления клиентов будут видны в синхронизации, сервер останется в реестре.</p>
 <form method="post" action="{{ P }}/servers/{{ s.name }}/detach" data-confirm="Исключить {{ s.name }} из {{ associated[s.name]|length }} групп?">
+<input type="hidden" name="version" value="{{ plans[s.name] }}">
 <button class="danger">Исключить сервер из групп</button></form></details>
 {% endif %}
 </article>

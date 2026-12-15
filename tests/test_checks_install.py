@@ -68,3 +68,14 @@ def test_config_paths_for_checks():
     assert cfg.checks_db == Path("/srv/subs/data/checks.sqlite")
     assert cfg.status_dir == Path("/srv/subs/status")
     assert cfg.cores_dir == Path("/srv/subs/data/cores")
+
+
+def test_install_command_digest_failure(tmp_path, monkeypatch, capsys):
+    from subs import cli
+    from subs.checks import install
+    from subs.config import from_env
+    monkeypatch.setattr(cli, "from_env", lambda: from_env({"SUBS_HOME": str(tmp_path)}))
+    fake = fake_github("Xray-linux-64.zip", zip_with("xray", b"x"), "sha256:" + "0" * 64)
+    monkeypatch.setattr(install, "install_core", lambda *args: install_core(*args, get=fake))
+    assert cli.main(["check", "install-core", "xray", "1.0"]) == 2
+    assert "sha256" in capsys.readouterr().err

@@ -10,6 +10,7 @@ from fastapi.responses import HTMLResponse
 from .. import db as sdb
 from ..checks import db as cdb
 from ..checks import jobs, names, settings
+from .checks import add_direct
 
 SCOPE_RU = {"ru": "российские", "foreign": "зарубежные", "all": "все", "custom": "выбранные"}
 VERDICT_RU = {"ok": "✓ годится", "bad": "✗ не годится", "partial": "… неполно", "running": "… идёт",
@@ -94,7 +95,7 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
     def selection(s, chans):
         group = sdb.get_group(s, settings.get(s, "check_group"))
         return sdb.fingerprint(json.dumps([group.version if group else "",
-                                           [(x.name, x.revision) for x in group_servers(s)],
+                                           [(x.name, x.revision) for x in group_servers(s)], sorted(jobs.versions(s).items()),
                                            [(ch.name, ch.generation) for ch in chans]]))
 
     def form(request: Request, c, s, error="", names_text="", scope="ru", picked=None):
@@ -118,9 +119,22 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
         all_servers = sdb.list_servers(s)
         country = {x.name: x.country.upper() for x in all_servers}
         info = names.gather_info(lst, all_servers, lookup, ru_rule=all(country.get(p) == "RU" for p in picked))
+        if expected != selection(s, chans):
+            raise ValueError("Цель изменилась. Пересчитайте проверку.")
         cdb.purge_name_tests(c)
         return cdb.create_name_test(c, lst, picked, scope, info, planned, now(), selection=expected,
+                                    revisions={x.name: x.revision for x in all_servers},
                                     routes={ch.name: ch.generation for ch in chans})
+
+    @app.post("/checks/names/direct")
+    def direct(request: Request, names_text: str = Form(""), scope: str = Form("ru"),
+               server: list[str] = Form([]), title: str = Form(""), name: str = Form(""), expect: str = Form("")):
+        with cconn() as c, sconn() as s:
+            try:
+                add_direct(c, title, name, expect)
+            except ValueError as error:
+                return form(request, c, s, str(error), names_text, scope, server)
+            return form(request, c, s, names_text=names_text, scope=scope, picked=server)
 
     @app.get("/checks/names", response_class=HTMLResponse)
     def names_page(request: Request):
@@ -143,25 +157,56 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
                 return form(request, c, s, error=str(e), names_text=names_text, scope=scope, picked=server)
         return back(f"checks/names/{tid}")
 
+    def combined(t, fresh):
+        base = json.loads(t["baseline"] or "{}")
+        return base, base.get("kept", []) + fresh
+
+    @app.post("/checks/names/{test_id}/missing")
+    def repeat_missing(test_id: int, plan: str = Form(...)):
+        with cconn() as c, sconn() as s:
+            t = cdb.name_test(c, test_id)
+            channels = cdb.list_channels(c, True)
+            if not t or not t["finished_at"] or t["selection"] != plan or plan != selection(s, channels):
+                return back("checks/names?error=Состав+изменился,+пересчитайте+тест")
+            _, rows = combined(t, [dict(r) for r in cdb.name_cells(c, test_id)])
+            todo = [(r["part"], r["channel"], r["server"], r["name"]) for r in rows if r["status"] == "skipped"]
+            if not todo:
+                return back(f"checks/names/{test_id}")
+            baseline = dict(id=test_id, at=t["created_at"], kept=[r for r in rows if r["status"] != "skipped"])
+            try:
+                tid = cdb.create_name_test(c, json.loads(t["names"]), json.loads(t["servers"]), t["scope"],
+                                           json.loads(t["info"]), todo, now(), selection=plan, baseline=baseline,
+                                           routes={x.name: x.generation for x in channels},
+                                           revisions={r["server"]: r["revision"] for r in rows})
+            except ValueError:
+                return back("checks/names?error=Маршрут+изменился")
+        return back(f"checks/names/{tid}")
+
     @app.get("/checks/names/{test_id}", response_class=HTMLResponse)
     def name_test_page(request: Request, test_id: int):
-        with cconn() as c:
+        with cconn() as c, sconn() as s:
             t = cdb.name_test(c, test_id)
             if t is None:
                 return back("checks/names")
-            cells = [dict(r) for r in cdb.name_cells(c, test_id)]
+            fresh = [dict(r) for r in cdb.name_cells(c, test_id)]
+            base, cells = combined(t, fresh)
+            comparable = selection(s, cdb.list_channels(c, True)) == t["selection"]
             chans = cdb.list_channels(c)
             pauses = list(c.execute("SELECT DISTINCT p.channel, p.until FROM pauses p JOIN name_cells n "
                                     "USING(channel,server) WHERE n.test_id=? AND n.state='queued' AND p.until>?",
                                     (test_id, now())))
+        skips = [x for x in fresh if x["status"] == "skipped"]
+        mobile = {ch.name for ch in chans if ch.klass == "mobile"}
+        mb = round(sum(x["channel"] in mobile for x in skips) * names.DPI_MB, 2)
         columns, mats = matrices(t, cells, chans)
         summary = summary_rows(t, cells, {x["channel"]: x["channel_title"] or x["channel"] for x in cells})
         bad = {r["name"] for r in summary if r["kind"] == "bad"}
         for m in mats:
             m["open"] = m["name"] in bad or len(mats) == 1
         return page(request, "name_test.html", t=dict(t), servers=json.loads(t["servers"]), summary=summary,
-                    columns=columns, matrices=mats, pauses=pauses, done=sum(x["state"] == "done" for x in cells),
-                    total=len(cells), running=bool(cells) and t["finished_at"] is None, scope_ru=SCOPE_RU)
+                    columns=columns, matrices=mats, pauses=pauses, done=sum(x["state"] == "done" for x in fresh),
+                    base=base, skips=skips, mb=mb, comparable=comparable, fresh=fresh,
+                    total=len(fresh), running=bool(fresh) and t["finished_at"] is None, scope_ru=SCOPE_RU)
 
     @app.post("/checks/names/{test_id}/repeat")
     def name_test_repeat(request: Request, test_id: int, confirm: str = Form("")):

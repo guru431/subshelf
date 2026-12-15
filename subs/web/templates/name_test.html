@@ -8,6 +8,14 @@
 {% block body %}
 <p class="muted" data-poll-status data-active="{{ 1 if running else 0 }}" aria-live="polite">{{ done }} из {{ total }} · {{ 'Идёт проверка' if running else 'Проверка завершена' if total else 'Нет данных' }}</p>
 <section id="name-results">
+{% if base %}<p>Сравнение с <a href="{{ P }}/checks/names/{{ base.id }}">№{{ base.id }} от {{ base.at }}</a>.
+Сохранено результатов {{ base.kept|length }}. Итог учитывает исходные измерения.</p>
+{% for r in fresh %}<p>{{ r.name }} · {{ r.server }} · {{ r.channel }} · {{ r.part }} · пропуск → {{ r.status or "ожидается" }}</p>{% endfor %}{% endif %}
+{% if t.finished_at and skips %}<details><summary>Пропущено {{ skips|length }} · {{ t.created_at }}</summary>
+{% for r in skips %}<p>{{ r.name }} · {{ r.server }} · {{ r.channel_title }} · {{ r.part }}</p>{% endfor %}
+{% if comparable %}<form method="post" action="{{ P }}/checks/names/{{ t.id }}/missing">
+<button name="plan" value="{{ t.selection }}">Повторить пропуски · мобильные данные ~{{ mb }} МБ</button></form>
+{% else %}Цели или маршруты изменились. Пересчитайте полный тест.{% endif %}</details>{% endif %}
 {% for pause in pauses %}<p>{{ pause.channel }} · пауза до {{ pause.until }}</p>{% endfor %}
 {% if not total %}<p class="notice">Нет данных. Для теста не было доступных ячеек.</p>{% endif %}
 <div class="table-scroll"><table>

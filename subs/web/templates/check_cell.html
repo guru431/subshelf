@@ -67,6 +67,7 @@
 <form class="inline" method="post" action="{{ P }}/checks/marks/{{ m.id }}/delete"><input type="hidden" name="back_to" value="{{ back_to }}"><button>Снять</button></form></li>
 {% else %}<li class="muted">нет</li>{% endfor %}</ul>
 <form method="post" action="{{ P }}/checks/marks">
+<input type="hidden" name="generation" value="{{ chan.generation }}">
 {% if draft %}<p role="alert" class="err" tabindex="-1" autofocus>{{ draft.error }}</p>{% endif %}
 <label>Тип <select name="kind"><option value="block">блокирует провайдер</option><option value="mute"{% if draft and draft.kind == "mute" %} selected{% endif %}>заглушить</option></select></label>
 <label>Область <select name="area"><option value="cell">только эта ячейка</option><option value="server"{% if draft and draft.area == "server" %} selected{% endif %}>весь сервер на этом канале</option><option value="transport"{% if draft and draft.area == "transport" %} selected{% endif %}>этот транспорт на этом канале</option></select></label>

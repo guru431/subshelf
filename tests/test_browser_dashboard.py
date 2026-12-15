@@ -82,6 +82,24 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
                         assert page.locator("body").evaluate("(body) => getComputedStyle(body).backgroundColor") == "rgb(24, 27, 37)"
                         page.locator("[data-preference=theme]").select_option("light")
                         page.goto(origin)
+                    with closing(db.connect(cfg.db)) as conn:
+                        db.create_group(conn, "search", "Поиск", ["pl01"], ["ws"], "", NOW)
+                        db.store_serving(conn, group, db.release(conn, group)["version"], ["HTTP 503"], NOW, cfg.public_base)
+                    monkeypatch.setattr("subs.web.app.served_problems", lambda *args, **kwargs: [])
+                    page.goto(origin + "/?saved=search")
+                    page.locator("#group-search").fill("de02")
+                    assert not page.locator('[data-group="search"]').is_visible()
+                    page.locator("[data-reveal]").click()
+                    assert page.locator('[data-group="search"]').is_visible()
+                    page.get_by_role("button", name="Проверить раздачу", exact=True).click()
+                    verify = page.locator("[data-verify]")
+                    verify.click()
+                    browser_api.expect(page.locator("[data-materials] [download]")).to_be_visible()
+                    assert verify.evaluate("el => el === document.activeElement")
+                    assert "HTTP 503" not in page.get_by_role("dialog").inner_text()
+                    page.keyboard.press("Escape")
+                    page.locator("#group-search").fill("")
+                    page.goto(origin)
                     page.get_by_role("button", name="Поделиться").focus()
                     page.keyboard.press("Enter")
                     dialog = page.get_by_role("dialog")
@@ -94,7 +112,7 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
                     assert not dialog.is_visible()
                     page.set_viewport_size({"width": 320, "height": 844})
                     for path in ("/sync", "/servers", "/revocations", "/checks/channels", "/checks/names",
-                                 "/checks", "/settings"):
+                                 "/checks", "/settings", "/checks/plan", "/checks/compare"):
                         assert page.goto(origin + path).ok
                         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), path
                     page.set_viewport_size({"width": 1440, "height": 900})

@@ -36,11 +36,11 @@ def web(tmp_path, web_auth):
     c.close()
 
 
-def state(c, cell, status, stage="", params=None):
+def state(c, cell, status, stage="", params=None, instance=""):
     res = SimpleNamespace(status=status, stage=stage, timings={"reply": 0.4}, detail="журнал",
                           params=params or {"fp": "", "sni": "tcp.example.org"}, core_version="xray-t")
     rid = cdb.save_result(c, None, "schedule", cell, res, T0,
-                          observation=dict(group="my", generation=cdb.get_channel(c, cell[0]).generation))
+                          observation=dict(group="my", instance=instance, generation=cdb.get_channel(c, cell[0]).generation))
     cdb.put_state(c, cell, status=status, since=T0, last_at=T0, last_result=rid)
 
 
@@ -103,7 +103,7 @@ def test_back_to_cannot_leave_dashboard(web):
 def test_marks_add_list_delete(web):
     client, s, c = web
     assert post(client, "/checks/marks", kind="block", channel="site2", server="uk01",
-                comment="провайдер режет IP") == "отметка поставлена"
+                generation=cdb.get_channel(c, "site2").generation, comment="провайдер режет IP") == "отметка поставлена"
     assert "провайдер режет IP" in client.get("/checks").text
     [m] = cdb.list_marks(c)
     assert "ставится на канал" in post(client, "/checks/marks", kind="block", server="uk01", comment="x")
@@ -130,7 +130,8 @@ def test_startup_report_lists_failures_and_marks_selected_at_once(web):
     assert "uk01" in report and "похоже на блокировку провайдером" in report
     assert "pl01" in report and "Недостаточно сопоставимых свежих данных" in report
     assert 'value="mts|uk01|ws|happ" checked' in report and 'value="site2|pl01">' in report
-    text = post(client, "/checks/marks/bulk", pick=["mts|uk01", "site2|pl01"], comment="стартовый отчёт")
+    from subs.web.checks import route_version
+    text = post(client, "/checks/marks/bulk", routes=route_version(cdb.list_channels(c, True)), pick=["mts|uk01", "site2|pl01"], comment="стартовый отчёт")
     assert text == "отметок «блокирует провайдер»: 2"
     assert {(m.kind, m.channel, m.server) for m in cdb.list_marks(c)} == {("block", "mts", "uk01"),
                                                                           ("block", "site2", "pl01")}
@@ -161,11 +162,12 @@ def test_visible_confirmation_expires_when_route_changes(web):
 
 
 def test_history_includes_success_before_latest_page(web):
-    client, _, c = web
+    client, s, c = web
     cell = ("home", "happ", "pl01", "ws")
-    state(c, cell, "ok")
+    instance = db.get_group(s, "my").instance
+    state(c, cell, "ok", instance=instance)
     for _ in range(100):
-        state(c, cell, "fail")
+        state(c, cell, "fail", instance=instance)
     url = "/checks/cell?channel=home&client=happ&server=pl01&transport=ws&period=168"
     text = client.get(url).text
     assert f"Последний успех · {T0}" in text and "Предыдущий успех" in text
@@ -202,7 +204,7 @@ def test_missing_pair_and_control_coverage_use_the_same_scope(web, tmp_path):
 def test_mark_area_from_cell_card(web):
     client, s, c = web
     post(client, "/checks/marks", kind="mute", area="server", channel="mts", client="happ", server="ru01",
-         transport="ws", comment="авария")
+         transport="ws", generation=cdb.get_channel(c, "mts").generation, comment="авария")
     [m] = cdb.list_marks(c)
     assert (m.channel, m.server, m.transport, m.client) == ("mts", "ru01", "", "")
 
@@ -519,3 +521,121 @@ def test_partial_recovery_narrows_server_mark(web, tmp_path):
     post(client, f"/checks/marks/{mark}/narrow")
     [remaining] = cdb.list_marks(c)
     assert cdb.covers(remaining, second) and not cdb.covers(remaining, first)
+
+
+def test_channel_form_and_marks_reject_changed_route(web):
+    client, _, c = web
+    old = cdb.get_channel(c, "mts")
+    routes = web_checks.route_version(cdb.list_channels(c, True))
+    cdb.set_channel(c, "mts", address="192.0.2.31:41234")
+    data = dict(version=old.version, title=old.title, address=old.address, expect=old.expect,
+                klass="mobile", enabled=1, note="draft")
+    assert client.post("/checks/channels/mts/edit", data=data).status_code == 400
+    assert cdb.get_channel(c, "mts").address == "192.0.2.31:41234"
+    assert "изменился" in post(client, "/checks/marks", kind="block", channel="mts", server="pl01",
+                               comment="test", generation=old.generation)
+    client.post("/checks/marks/bulk", data=dict(routes=routes, pick=["home|pl01", "mts|pl01"], comment="test"))
+    assert not cdb.list_marks(c)
+
+
+def test_current_downloads_are_independent_and_expire(web):
+    client, s, c = web
+    group = db.get_group(s, "my")
+    release = db.release(s, group)["version"]
+    for key, result in [("nekobox", "HTTP 503"), ("happ", "ok")]:
+        cdb.save_channel_run(c, "home", True, "", "", "", "", {key: result}, T0, release=release)
+    runs = web_checks.current_runs(c, s, group, T0)
+    assert json.loads(runs["home"]["subs"]) == {"happ": "ok", "nekobox": "HTTP 503"}
+    assert "N ✗" in client.get("/checks").text
+    late = web_checks.current_runs(c, s, group, "2026-10-01T15:00:00")
+    assert late["home"]["subs"] == "{}"
+    db.create_group(s, "other", "Other", ["pl01"], ["ws"], "", T0)
+    settings.put(s, "check_group", "other")
+    for path in ("/checks", "/checks/channels"):
+        assert "N ✗" not in client.get(path).text
+
+
+def test_recreated_slug_has_no_previous_success(web):
+    client, s, c = web
+    group = db.get_group(s, "my")
+    cell = ("home", "happ", "pl01", "ws")
+    state(c, cell, "ok", instance=group.instance)
+    db.update_group(s, group.slug, "Edit", ["pl01"], ["ws"], "")
+    assert db.get_group(s, "my").instance == group.instance
+    db.delete_group(s, "my")
+    db.create_group(s, "my", "New", ["pl01"], ["ws"], "", T0)
+    text = client.get("/checks/cell?channel=home&client=happ&server=pl01&transport=ws").text
+    assert f"Последний успех · {T0}" not in text and "Другой маршрут или группа" in text
+
+
+def test_failures_only_recalculates_before_launch(web):
+    client, s, c = web
+    cell = ("mts", "happ", "pl01", "ws")
+    state(c, cell, "fail", "reply")
+    html = client.get("/checks?view=servers").text
+    selection = html.split('name="failed_only"')[1].split('name="selection" value="')[1].split('"')[0]
+    form = dict(view="servers", visible=1, failed_only=1, selection=selection)
+    state(c, ("mts", "nekobox", "pl01", "ws"), "degraded")
+    assert "изменился" in post(client, "/checks/run", **form)
+    state(c, ("mts", "nekobox", "pl01", "ws"), "ok")
+    assert "ячеек 1" in post(client, "/checks/run", **form)
+    [taken] = cdb.take_cells(c, "mts")
+    assert taken.cell == cell and taken.payload == jobs.payload_bytes(settings.probe(s))
+
+
+def test_coverage_excludes_fresh_and_queued_and_estimates_week(web, monkeypatch):
+    client, s, c = web
+    monkeypatch.setattr(web_checks, "missing_links", lambda *args: set())
+    db.update_group(s, "my", "Mine", ["pl01"], ["ws"], "")
+    with s:
+        db.set_group_status(s, "my", "published 1/1", T0)
+    for ch in cdb.list_channels(c, True):
+        if ch.name not in ("home", "mts", "modem"):
+            cdb.set_channel(c, ch.name, enabled=False)
+    cell = ("home", "happ", "pl01", "ws")
+    cdb.put_state(c, cell, status="ok", since=T0, last_at=T0, version=jobs.versions(s)[cell[2:]])
+    jobs.enqueue(c, s, "manual", "", T0, channels=["home"], clients=["nekobox"])
+    cdb.add_mark(c, "block", "mts", "pl01", "", "happ", "test", T0)
+    text = client.get("/checks/plan?regular=14&extended=1&changes=1&mobile=mts").text
+    assert "Свежих измерений 1" in text and "выполняются 1, новых 2" in text
+    assert "5.89824 МБ" in text
+    digest = text.split('name="selection" value="')[1].split('"')[0]
+    form = dict(group="my", mobile="mts", selection=digest)
+    assert "2 ячеек" in post(client, "/checks/coverage", **form)
+    assert "Покрытие изменилось" in post(client, "/checks/coverage", **form)
+    assert not cdb.take_cells(c, "modem")
+
+
+def test_baseline_replay_and_report_do_not_copy_raw_fields(web):
+    from subs.checks.runner import CellResult
+
+    client, s, c = web
+    cell = ("home", "happ", "pl01", "ws")
+    before, _ = jobs.enqueue(c, s, "manual", "sensitive-title", T0, channels=["home"], servers=["pl01"],
+                             transports=["ws"], clients=["happ"])
+
+    def finish(core, status):
+        [taken] = cdb.take_cells(c, "home")
+        meta = dict(generation=taken.generation, version=taken.version, probe="sample", build="published 7/8",
+                    delivery={"happ": "ok", "nekobox": "HTTP 503 sensitive-url"})
+        cdb.save_result(c, taken.job_id, "manual", cell, CellResult(status, "reply", detail="sensitive-log",
+                                                                  core_version=core), T0, observation=meta)
+        cdb.finish_cell(c, taken.id)
+        cdb.close_finished_jobs(c, T0)
+
+    finish("xray-1.0", "fail")
+    report = client.get(f"/checks/jobs/{before}/report").text.split('id="job-report"')[1].split("</textarea>")[0]
+    assert "sensitive" not in report and "pl01" not in report and "7 из 8" in report and "HTTP 503" in report
+    post(client, f"/checks/jobs/{before}/baseline")
+    digest = client.get("/checks/compare").text.split('name="selection" value="')[1].split('"')[0]
+    post(client, "/checks/compare", selection=digest)
+    finish("xray-2.0", "ok")
+    text = client.get("/checks/compare").text
+    assert "изменился статус" in text and "xray-1.0" in text and "xray-2.0" in text
+    digest = client.get("/checks/compare").text.split('name="selection" value="')[1].split('"')[0]
+    cdb.set_channel(c, "home", expect="ip:192.0.2.18")
+    assert "изменился" in post(client, "/checks/compare", selection=digest)
+    digest = client.get("/checks/compare").text.split('name="selection" value="')[1].split('"')[0]
+    post(client, "/checks/compare", selection=digest)
+    finish("xray-3.0", "ok")
+    assert "изменился маршрут" in client.get("/checks/compare").text
