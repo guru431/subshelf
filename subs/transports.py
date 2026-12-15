@@ -1,4 +1,4 @@
-"""Восемь VLESS-входов из vps/_vps-install.sh (p32) и их SSLH-адреса (слой C ранбука)."""
+"""Поддерживаемые VLESS-входы и префиксы их публичных DNS-имён."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -7,7 +7,7 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class Transport:
     key: str       # часть email клиента: cl_g-<slug>_VLESS-<key>
-    host: str      # SNI-префикс SSLH: <host>.<domain>:443
+    host: str      # публичный адрес: <host>.<domain>:443
     label: str     # подпись в приложении
     network: str   # streamSettings.network
     security: str  # streamSettings.security

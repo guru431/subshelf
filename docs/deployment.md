@@ -1,6 +1,23 @@
 # Deployment
 
-These examples use Linux, systemd and Apache. Use 3x-ui 3.6.x panels with HTTPS and API tokens. The public connection domain listed for a panel should resolve to the proxy endpoints that its inbounds use.
+These examples use Linux, systemd and Apache. Use 3x-ui 3.6.x panels with HTTPS and API tokens.
+
+## Wire the public proxy endpoints
+
+Subshelf reads the managed inbounds and client settings from 3x-ui. The connection domain in the server record is a base DNS name such as `node.example.org`. For each selected transport, route the matching DNS name on public port 443 to the corresponding inbound, either directly or through a compatible proxy. Configure the TLS certificate or Reality parameters for that endpoint.
+
+| Transport | DNS prefix | Inbound |
+| --- | --- | --- |
+| TCP TLS | `vtt` | TCP with TLS and XTLS Vision |
+| TCP Reality | `vtr` | TCP with Reality and XTLS Vision |
+| XHTTP TLS | `vxt` | XHTTP with TLS |
+| XHTTP Reality | `vxr` | XHTTP with Reality |
+| gRPC TLS | `vgt` | gRPC with TLS |
+| gRPC Reality | `vgr` | gRPC with Reality |
+| WS TLS | `vwt` | WebSocket with TLS |
+| WS fallback | `xr` | WebSocket behind a TLS frontend, and a 3x-ui inbound listening on an abstract Unix socket |
+
+For example, TCP TLS links for `node.example.org` point to `vtt.node.example.org:443`. Enable only the transports your installation serves. Keep one managed inbound per transport and server so the registry can match each link to a single inbound.
 
 ## Set up the service
 

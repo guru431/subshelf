@@ -7,9 +7,7 @@ from urllib.parse import quote
 from .model import Endpoint
 from .transports import BY_KEY, TRANSPORTS, VISION, client_email
 
-# uTLS-отпечаток всех ссылок. Пустой Xray (Happ) превращает в chrome, а его ТСПУ замораживает уже на 3
-# параллельных соединениях к зарубежным серверам; firefox проходит и на проводных, и на МТС (замер 2026-10-02,
-# XRAY_CHANGE_RUNBOOK.md 4.1a). Тот же отпечаток пишут gen-clients-3x-ui.sh и генераторы профилей.
+# Явный отпечаток позволяет сохранить одинаковые параметры ссылок в клиентах с разными значениями по умолчанию.
 FINGERPRINT = "firefox"
 
 

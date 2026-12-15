@@ -22,7 +22,7 @@ subshelf set-web-password
 python -m uvicorn subs.web.app:app --host 127.0.0.1 --port 8000
 ```
 
-Open `http://127.0.0.1:8000`, sign in as `admin`, then add the URL, API token and public connection domain of a 3x-ui panel you administer. Create a group in **Подписки** and select its servers and transports. See the [deployment guide](docs/deployment.md) to serve the resulting subscriptions over HTTPS and run periodic syncs.
+Open `http://127.0.0.1:8000` and sign in as `admin`. For a 3x-ui panel you administer, add its URL, API token and public connection domain. Create a group in **Подписки** and select its servers and transports. The [deployment guide](docs/deployment.md) describes the required public endpoints, HTTPS subscription serving and periodic sync.
 
 ## CLI and tests
 
