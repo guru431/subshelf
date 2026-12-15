@@ -25,7 +25,7 @@ DOMAINS = {"pl01.nodes.example.org": "pl01", "uk01.nodes.example.org": "uk01"}
 
 
 def body(servers):
-    lines = [build_link(f"{s}.nodes.example.org", Endpoint(t, 1, sni="www.kernel.org", sid="1", pbk="P", path="/p"), U,
+    lines = [build_link(f"{s}.nodes.example.org", Endpoint(t, 1, sni="tcp.example.org", sid="1", pbk="P", path="/p"), U,
                         remark(s, "PL", t)) for s in servers for t in TRS]
     return base64.b64encode("\n".join(lines).encode()).decode()
 
@@ -157,7 +157,7 @@ def test_socks_channel_passes_route_to_runner_and_probe(env):
     make(env, Ex(sub=body(["pl01", "uk01"])), runner,
          probe=lambda *a: probes.append(a) or Stage(True, 0.1)).run_channel("mts")
     assert {x[3:] for x in runner.calls} == {("socks", "192.0.2.20:43132")}
-    assert len(probes) == 1 and probes[0][:2] == ("socks", "192.0.2.20:43132")   # один TCP-тест на сервер
+    assert len(probes) == 4 and all(p[:2] == ("socks", "192.0.2.20:43132") for p in probes)
 
 
 def at(minutes: float) -> str:
@@ -292,7 +292,7 @@ def test_net_stage_needs_server_answer_not_socks_reply(env):
 def test_tick_one_thread_per_channel_max_five(env):
     c = env.checks()
     for i in range(5):
-        cdb.upsert_channel(c, cdb.Channel(f"x{i}", f"x{i}", "direct", "", "ip:1.1.1.1", "wired", position=10 + i))
+        cdb.upsert_channel(c, cdb.Channel(f"x{i}", f"x{i}", "direct", "", "ip:192.0.2.1", "wired", position=10 + i))
     c.close()
     enqueue(env)                                          # работа на 7 каналах
     started = []
@@ -395,8 +395,8 @@ def test_net_failure_is_retried_once_before_verdict(env):
     answers = [Stage(False, 8.0, "timed out"), Stage(True, 0.1)]
     probes, sleeps, runner = [], [], Runner()
     make(env, Ex(sub=body(["pl01"])), runner, sleeps=sleeps,
-         probe=lambda *a: probes.append(a) or answers.pop(0)).run_channel("mts")
-    assert len(probes) == 2 and sleeps == [30.0] and len(runner.calls) == 4
+         probe=lambda *a: probes.append(a) or (answers.pop(0) if answers else Stage(True, 0.1))).run_channel("mts")
+    assert len(probes) == 5 and sleeps == [30.0] and len(runner.calls) == 4
 
 
 def name_test(env, names_, servers, channels=("home",)):
@@ -458,7 +458,7 @@ def test_name_freeze_pauses_pair_and_defers_rest(env):
 
 def test_name_cells_skipped_on_wrong_egress(env):
     tid = name_test(env, ["a.ru"], ["pl01"], channels=("mts",))
-    ex = Ex(sub=body(["pl01"]), egress={"socks": ("1.1.1.1", "AS13335 Cloudflare")})
+    ex = Ex(sub=body(["pl01"]), egress={"socks": ("192.0.2.1", "AS13335 Cloudflare")})
     make(env, ex, Runner(), dpi_runner=Dpi(), target_runner=Target(), sleeps=[]).run_channel("mts")
     row = cdb.name_cells(env.checks(), tid)[0]
     assert row["status"] == "skipped" and row["detail"].startswith("канал:")

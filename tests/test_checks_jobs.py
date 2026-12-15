@@ -19,7 +19,7 @@ def env(tmp_path):
     c = cdb.connect(tmp_path / "c.sqlite")
     cdb.upsert_channel(c, cdb.Channel("home", "Дом", "direct", "", "ip:198.51.100.17", "wired"))
     cdb.upsert_channel(c, cdb.Channel("mts", "МТС", "socks", "192.0.2.20:43132", "asn:AS64496", "mobile", position=1))
-    cdb.upsert_channel(c, cdb.Channel("backup", "backup", "bind", "192.0.2.21", "asn:", "mobile", enabled=False,
+    cdb.upsert_channel(c, cdb.Channel("backup", "backup", "bind", "192.0.2.21", "", "mobile", enabled=False,
                                       position=2))
     yield c, s
     c.close()
@@ -54,7 +54,7 @@ def test_enqueue_dedups_and_estimates(env):
     job, n = jobs.enqueue(c, s, "schedule", "по расписанию: wired", T0, klass="wired")
     assert job and n == 32
     assert jobs.enqueue(c, s, "schedule", "повтор", T0, klass="wired") == (None, 0)
-    assert jobs.estimate_mb(240) == 77
+    assert jobs.estimate_mb(240) == 79
 
 
 def test_missing_group_is_an_error(env):

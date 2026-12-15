@@ -77,8 +77,8 @@ def test_old_database_gets_alerts_off_column(tmp_path):
     path = tmp_path / "old.sqlite"
     raw = sqlite3.connect(path)
     raw.executescript(old_schema)
-    raw.execute("INSERT INTO channels (name, title, kind, address, klass, alerts_on) "
-                "VALUES ('backup', 'backup', 'socks', '192.0.2.23:34032', 'mobile', 1)")
+    raw.execute("INSERT INTO channels (name, title, kind, address, expect, klass, alerts_on) "
+                "VALUES ('backup', 'backup', 'socks', '192.0.2.23:34032', 'asn:AS64496', 'mobile', 1)")
     raw.commit()
     raw.close()
     c, again = cdb.connect(path), cdb.connect(path)        # второе подключение колонку уже видит
@@ -94,11 +94,11 @@ def test_old_database_gets_alerts_off_column(tmp_path):
 
 
 def test_add_channel_goes_last_and_name_is_unique(conn):
-    cdb.add_channel(conn, cdb.Channel("dacha", "Дача", "socks", "10.0.0.1:1080", "ip:1.2.3.4", "wired"))
+    cdb.add_channel(conn, cdb.Channel("dacha", "Дача", "socks", "10.0.0.1:1080", "ip:192.0.2.4", "wired"))
     ch = cdb.get_channel(conn, "dacha")
     assert ch.position == 2 and ch.enabled and not ch.alerts_on and ch.first_run_at is None
     with pytest.raises(ValueError, match="уже есть"):
-        cdb.add_channel(conn, cdb.Channel("dacha", "Другая", "socks", "10.0.0.2:1080", "ip:1.2.3.5", "wired"))
+        cdb.add_channel(conn, cdb.Channel("dacha", "Другая", "socks", "10.0.0.2:1080", "ip:192.0.2.5", "wired"))
     assert cdb.get_channel(conn, "dacha").title == "Дача"
 
 
@@ -110,7 +110,7 @@ def fill_channel(conn, name):
     cdb.finish_cell(conn, t.id)
     cdb.put_state(conn, cell, status="fail", since=T0, last_at=T0, last_result=rid)
     cdb.add_transition(conn, cell, "new", "fail", "manual", "", T0)
-    cdb.save_channel_run(conn, name, True, "1.2.3.4", "AS1", "", "", {}, T0)
+    cdb.save_channel_run(conn, name, True, "192.0.2.4", "AS64496", "", "", {}, T0)
     cdb.add_mark(conn, "block", name, "pl01", "", "", "провайдер", T0)
     cdb.add_note(conn, "cell", name, "не отправлено", T0)
     cdb.add_note(conn, "cell", name, "отправлено", T0)
@@ -143,7 +143,23 @@ def test_delete_channel_refuses_direct_unknown_and_busy(conn):
 
 
 def test_seed_does_not_overwrite(conn):
-    assert cdb.seed_channel(conn, cdb.Channel("home", "Другое", "direct", "", "", "wired")) is False
+    assert cdb.seed_channel(conn, cdb.Channel("home", "Другое", "direct", "", HOME.expect, "wired")) is False
+
+
+def test_cancel_job_preserves_started_and_moved_cells(conn):
+    a = ("home", "happ", "node01", "ws")
+    b = ("home", "happ", "node02", "ws")
+    d = ("home", "happ", "node03", "ws")
+    original, _ = cdb.create_job(conn, "manual", "", [a, b, d], T0)
+    batch = cdb.take_cells(conn, "home", claim=False)
+    assert cdb.start_cell(conn, batch[0])
+    replacement, _ = cdb.create_job(conn, "change", "", [b], T0)
+    assert cdb.cancel_job(conn, original) == 1
+    assert not cdb.start_cell(conn, batch[1])
+    assert not cdb.start_cell(conn, batch[2])
+    assert cdb.retryable_cells(conn, original) == {d}
+    [next_cell] = cdb.take_cells(conn, "home")
+    assert next_cell.cell == b and next_cell.job_id == replacement
     assert cdb.get_channel(conn, "home").title == "Дом"
 
 

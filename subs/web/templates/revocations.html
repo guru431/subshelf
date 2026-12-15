@@ -3,26 +3,33 @@
 {% block heading %}Отзыв доступа{% endblock %}
 {% block description %}Состояние ссылки и старого ключа после удаления или перевыпуска группы.{% endblock %}
 {% block actions %}
-{% if operations %}<form method="post" action="{{ P }}/revocations/retry"><button>Повторить синхронизацию</button></form>{% endif %}
+{% if pending_count %}<form method="post" action="{{ P }}/revocations/retry"><button>Повторить общую синхронизацию</button></form>{% endif %}
 {% endblock %}
 {% block body %}
 {% if retry %}<p class="msg">Синхронизация запущена. Обновите страницу, чтобы увидеть результат.</p>{% endif %}
-{% if unlink_failed %}<p class="msg">Сразу снять файлы ссылки не удалось. Синхронизация повторит попытку.</p>{% endif %}
-{% if operations %}
+{% if unlink_failed %}<p class="err">Сразу снять файлы ссылки не удалось. Синхронизация повторит попытку.</p>{% endif %}
+<form method="get" action="{{ P }}/revocations">
+<label>Группа <select name="group"><option value="">Все</option>{% for slug in group_names %}<option{% if slug == filter_group %} selected{% endif %}>{{ slug }}</option>{% endfor %}</select></label>
+<label>Состояние <select name="status"><option value="pending">Ожидают подтверждения</option>
+<option value="complete"{% if filter_status == 'complete' %} selected{% endif %}>Завершены</option></select></label>
+<button>Показать</button></form>
+{% macro revocations(operations) %}{% if operations %}
 <div class="table-scroll"><table>
 <tr><th>Группа</th><th>Операция</th><th>Старая ссылка</th><th>Старый ключ в конфигурации серверов</th></tr>
 {% for op in operations %}
 {% set confirmed = op.servers.values() | selectattr('0') | list | length %}
 <tr>
 <td><b>{{ op.title }}</b> <code>{{ op.slug }}</code><div class="muted">Отпечаток ссылки <code>{{ op.token_hash[:12] }}</code></div></td>
-<td>{{ "Перевыпуск" if op.action == "rotate" else "Удаление" }}<div class="muted">{{ op.created_at }}</div></td>
+<td>{{ "Перевыпуск" if op.action == "rotate" else "Удаление" }}<div class="muted">{{ op.created_at }}{% if op.id in ages %} · {{ ages[op.id] }}{% endif %}</div></td>
 <td>{% if published_hashes is none %}Файлы ссылки не удалось проверить{% elif op.token_hash in published_hashes %}Файлы ссылки ещё на диске{% else %}Ссылка погашена <span class="muted">(файлы сняты)</span>{% endif %}</td>
 <td>{% if op.servers %}Подтверждён отзыв на {{ confirmed }}/{{ op.servers|length }} узлах
 <ul>{% for server, (at, detail) in op.servers.items() %}
-<li><b>{{ server }}</b> · {% if at %}ключ отсутствовал при проверке {{ at }}{% else %}ожидается подтверждение{% if detail %} · {{ detail }}{% endif %}{% endif %}</li>
+<li><a href="{{ P }}/servers#server-{{ server }}">{{ server }}</a> · {% if at %}ключ отсутствовал при проверке {{ at }}{% else %}ожидается подтверждение{% if detail %} · {{ detail }}{% endif %}{% endif %}</li>
 {% endfor %}</ul>{% else %}Доступом к узлам управляет внешний провайдер.{% endif %}</td>
 </tr>
 {% endfor %}
 </table></div>
-{% else %}<p class="muted">Операций отзыва пока нет.</p>{% endif %}
+{% else %}<p class="muted">Операций в выбранном состоянии нет.</p>{% endif %}{% endmacro %}
+{{ revocations(operations) }}
+{% if archive %}<details><summary>Завершённые операции ({{ archive|length }})</summary>{{ revocations(archive) }}</details>{% endif %}
 {% endblock %}

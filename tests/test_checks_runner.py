@@ -67,7 +67,7 @@ class FakeExec:
             code = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
             ok = code in ("200", "204")
             return (0 if ok else 28), code, "" if ok else "Operation timed out", 0.3
-        return (0 if self.volume >= 131072 else 18), str(self.volume), "", 0.8
+        return (0 if self.volume >= 131072 else 18), f"200 {self.volume}", "", 0.8
 
     def version(self, core):
         return f"{core}-test"
@@ -153,7 +153,7 @@ def test_parallel_partial_is_degraded():
 def test_parallel_short_reply_shows_http_code():
     # rc=0 и короткий ответ (2026-10-02, him → ru01): без кода не отличить отказ сайта от обрыва в пути
     r = run_cell(FakeExec(parallel=(32768,) * 5 + ("429 0",)), PROBE, BY_CLIENT["happ"], spec("tcp-tls"), "direct", "")
-    assert (r.status, r.stage) == ("degraded", "parallel") and "HTTP 429, 0 байт" in r.detail
+    assert (r.status, r.stage) == ("skipped", "parallel") and "HTTP 429, 0 байт" in r.detail
 
 
 def test_nekobox_xhttp_is_unsupported_without_starting_core():

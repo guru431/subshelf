@@ -87,12 +87,19 @@ def run(args, cfg, sconn, now) -> int:
                                   klass=args.klass, with_blocked=args.with_blocked)
             print(f"{t} schedule {args.klass}: задание {job}, ячеек {n}")
             return 0
-        job, n = jobs.enqueue(cconn, sconn, "manual", f"вручную: {_scope_text(args)}", t,
-                              channels=args.channel, clients=args.client, servers=args.server,
-                              transports=args.transport)
-        print(f"задание {job}: ячеек {n}, трафик ~{jobs.estimate_mb(n)} МБ" if job
-              else "нечего ставить: ячейки уже в очереди или фильтр пуст")
+        probe = settings.probe(sconn)
+        cells = jobs.cells_for(cconn, sconn, t, channels=args.channel, clients=args.client,
+                               servers=args.server, transports=args.transport)
+        if not cells:
+            print("Нет ячеек. Проверьте включённые каналы, серверы и параметры фильтра.", file=sys.stderr)
+            return 1
+        job, n = cdb.create_job(cconn, "manual", f"вручную: {_scope_text(args)}", cells, t)
+        print(f"задание {job}: ячеек {n}, данные ~{jobs.estimate_mb(n, probe)} МБ" if job
+              else "ячейки уже в очереди")
         return 0
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 2
     finally:
         cconn.close()
 
@@ -122,7 +129,11 @@ def _channels(cconn, args) -> int:
             setattr(ch, f, getattr(args, f))
     if args.enable or args.disable:
         ch.enabled = bool(args.enable)
-    cdb.upsert_channel(cconn, ch)
+    try:
+        cdb.upsert_channel(cconn, ch)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 2
     if args.alerts:
         cdb.set_channel(cconn, ch.name, alerts_off=args.alerts == "off")
     print(f"{ch.name}: сохранено")
@@ -140,13 +151,17 @@ def _reach(cconn, sconn, cfg, args, now) -> int:
     if group is None:
         print(f"группа для проверок «{slug}» не найдена", file=sys.stderr)
         return 1
-    domains = {s.name: s.domain for s in sdb.list_servers(sconn)}
-    items = reach.targets([(n, domains.get(n, "")) for n in group.servers], args.port)
+    active = set(jobs.enabled_servers(sconn, group))
+    items = reach.targets([(srv.name, reach.published_host(srv, group.transports))
+                           for srv in sdb.list_servers(sconn) if srv.name in active], args.port)
     dead = 0
     for ch in chans:
         results = reach.probe_all(reach.tls_probe, ch.kind, ch.address, items)
         data = reach.summary(ch.name, results, now())
-        reach.write_status(cfg.status_dir, data)
+        if not reach.save_current_status(cconn, cfg.status_dir, ch, data):
+            print(f"{ch.name}: канал изменился во время проверки", file=sys.stderr)
+            dead = 1
+            continue
         print(json.dumps(data, ensure_ascii=False) if args.json else reach.report(data, results))
         dead |= data["verdict"] == "dead"
     return int(dead)

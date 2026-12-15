@@ -6,6 +6,7 @@ import binascii
 from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from ..db import normalize_domain
 from ..transports import TRANSPORTS
 
 # Параметры стандарта ссылок VLESS (XTLS/Xray-core discussion #716), которые понимают клиенты
@@ -86,6 +87,16 @@ def parse_vless(line: str) -> LinkSpec:
 
 def identify(spec: LinkSpec, domains: dict[str, str]) -> tuple[str, str] | None:
     """(сервер, транспорт) по хосту ссылки: <префикс SSLH>.<домен сервера>."""
-    prefix, _, domain = spec.host.partition(".")
+    prefix, _, domain = normalize_domain(spec.host).partition(".")
     key, server = HOST_PREFIX.get(prefix), domains.get(domain)
     return (server, key) if key and server else None
+
+
+def domain_index(servers) -> dict[str, str]:
+    grouped: dict[str, list[str]] = {}
+    for server in servers:
+        grouped.setdefault(normalize_domain(server.domain), []).append(server.name)
+    duplicates = [f"{domain} ({', '.join(names)})" for domain, names in grouped.items() if len(names) > 1]
+    if duplicates:
+        raise ValueError("Домены не различают серверы: " + "; ".join(duplicates))
+    return {domain: names[0] for domain, names in grouped.items()}

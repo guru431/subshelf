@@ -2,13 +2,23 @@
 {% block title %}{{ server }} · {{ label }}{% endblock %}
 {% block heading %}{{ server }} · {{ label }}{% endblock %}
 {% block description %}{{ chan.title }} / {{ client.label }} ({{ client.key }}) — подробности проверки.{% endblock %}
-{% block actions %}<a class="button" href="{{ P }}/checks">← Матрица проверок</a>{% endblock %}
+{% block actions %}<a class="button" href="{{ P }}/{{ matrix_back }}">К матрице</a>{% endblock %}
 {% block body %}
 {% if msg %}<p class="msg">{{ msg }}</p>{% endif %}
 <div class="panel">
+{% if missing %}<p class="err">Ссылки нет в текущей публикации.</p>{% endif %}
+{% if run and not run.egress_ok %}<p class="err">Последняя проверка выхода не прошла · {{ run.at }} · {{ run.detail }}</p>{% endif %}
 {% if state %}
-<p>Сейчас: <b>{{ status_ru.get(state.status, state.status) }}</b> с {{ state.since }}; последняя проверка {{ state.last_at }} ({{ state.reason }})</p>
+<p>Последнее измерение · <b>{{ status_ru.get(state.status, state.status) }}</b> с {{ state.since }} · {{ state.last_at }} ({{ state.reason }}){% if 'stale' in state_class %} · устарело{% endif %}</p>
 {% else %}<p class="muted">Ещё не проверялась.</p>{% endif %}
+<dl>
+{% if observed.group %}<dt>Группа и версия выдачи</dt><dd>{{ observed.group }} · {{ observed.publication or "время сборки неизвестно" }}</dd>{% endif %}
+<dt>Выход канала</dt><dd>{{ "Подтверждён при измерении" if observed.egress else "Нет подтверждения в записи" }}</dd>
+<dt>Получение подписки</dt><dd>{{ "Получена через канал" if subs == "ok" else subs or "Нет данных" }}</dd>
+<dt>Наличие ссылки</dt><dd>{{ "Отсутствует" if result and result.stage == 'link' else "Обнаружена при проверке" if observed.has_link else "Нет данных" }}</dd>
+<dt>Подключение</dt><dd>{{ timings.reply ~ " с" if timings.reply is defined else "Нет измерения" }}</dd>
+<dt>Передача данных</dt><dd>{{ timings.volume ~ " с" if timings.volume is defined else "Нет измерения" }}</dd>
+</dl>
 {% if result %}
 <table>
 <tr><th>Стадия отказа</th><td>{{ stage_ru.get(result.stage, result.stage) if result.stage else "—" }}</td></tr>
@@ -20,7 +30,27 @@
 <tr><th>Журнал</th><td><pre style="white-space: pre-wrap">{{ result.detail }}</pre></td></tr>
 </table>
 {% endif %}
-<p>История: {% for h in history %}<span class="dot {{ h.cls }}" title="{{ h.at }} — {{ status_ru.get(h.status, h.status) }}"></span>{% else %}<span class="muted">нет</span>{% endfor %}</p>
+<h3>История измерений</h3>
+{% if last_ok %}<p>Последний успех · {{ last_ok.at }}</p>{% endif %}
+{% if state and state.status in ("degraded", "fail") %}<p>Длительность текущего отклонения · {{ hours_since }} ч</p>{% endif %}
+{% if history %}
+<label>Период <select data-history-interval data-now="{{ stamp }}"><option value="0">Вся история</option><option value="24">Сутки</option><option value="168">Неделя</option></select></label>
+<div class="history-axis" role="group" aria-label="Шкала времени измерений">
+{% for h in history %}<a class="{{ h.cls }}" href="#measurement-{{ h.id }}" data-measured="{{ h.at }}"
+   style="--point:{{ h.position }}%" aria-label="{{ h.at }} · {{ status_ru.get(h.status, h.status) }}" title="{{ h.at }}"></a>{% endfor %}
+</div>
+<div class="toolbar muted"><time>{{ history[0].at }}</time><time>{{ history[-1].at }}</time></div>
+<div class="history-list">
+{% for h in history %}<details data-measured="{{ h.at }}" id="measurement-{{ h.id }}">
+<summary><time datetime="{{ h.at }}">{{ h.at }}</time> · {{ status_ru.get(h.status, h.status) }}</summary>
+<p>{{ h.reason }} · {{ stage_ru.get(h.stage, h.stage) or "все выполненные этапы прошли" }}</p>
+{% if h.detail %}<p>{{ h.detail }}</p>{% endif %}
+{% if h.shown_params %}<p>Параметры · {% for key, value in h.shown_params.items() %}{{ key }}={{ value or '—' }}{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+{% if h.baseline %}<p>Предыдущий успех · {{ h.baseline.at }} · {{ h.baseline.core_version }}
+{% for key, value in h.baseline.shown_params.items() %}{% if value != h.shown_params.get(key) %} · {{ key }} {{ value or '—' }} → {{ h.shown_params.get(key) or '—' }}{% endif %}{% endfor %}</p>{% endif %}
+</details>{% endfor %}
+</div>
+{% else %}<p>Измерений пока нет.</p>{% endif %}
 <h3>Смены состояния</h3>
 <ul>{% for t in transitions %}<li>{{ t.at }}: {{ status_ru.get(t.old, t.old) }} → {{ status_ru.get(t.new, t.new) }} ({{ t.reason }}{% if t.description %}: {{ t.description }}{% endif %})</li>{% else %}<li class="muted">нет</li>{% endfor %}</ul>
 <form method="post" action="{{ P }}/checks/run">
@@ -28,14 +58,15 @@
 <input type="hidden" name="server" value="{{ server }}"><input type="hidden" name="transport" value="{{ transport }}">
 <input type="hidden" name="back_to" value="{{ back_to }}"><button>Проверить ячейку</button></form>
 <h3>Отметки</h3>
-<ul>{% for m in marks %}<li>{{ "блокирует провайдер" if m.kind == "block" else "заглушено" }}: {{ m.comment }}
+<ul>{% for m in marks %}<li>{{ "блокирует провайдер" if m.kind == "block" else "заглушено" }} · {{ m.comment }}
+{% if m.until %} · {{ "истекло" if m.until <= stamp else "до" }} {{ m.until }}{% endif %}
 <form class="inline" method="post" action="{{ P }}/checks/marks/{{ m.id }}/delete"><input type="hidden" name="back_to" value="{{ back_to }}"><button>Снять</button></form></li>
 {% else %}<li class="muted">нет</li>{% endfor %}</ul>
 <form method="post" action="{{ P }}/checks/marks">
-<select name="kind"><option value="block">блокирует провайдер</option><option value="mute">заглушить</option></select>
-<select name="area"><option value="cell">только эта ячейка</option><option value="server">весь сервер на этом канале</option><option value="transport">этот транспорт на этом канале</option></select>
+<label>Тип <select name="kind"><option value="block">блокирует провайдер</option><option value="mute">заглушить</option></select></label>
+<label>Область <select name="area"><option value="cell">только эта ячейка</option><option value="server">весь сервер на этом канале</option><option value="transport">этот транспорт на этом канале</option></select></label>
 <input type="text" name="comment" placeholder="почему (обязательно)">
-<input type="text" name="until" placeholder="до ГГГГ-ММ-ДД — только для «заглушить»">
+<label>Срок заглушения<input type="date" name="until" min="{{ stamp[:10] }}"></label>
 <input type="hidden" name="channel" value="{{ chan.name }}"><input type="hidden" name="client" value="{{ client.key }}">
 <input type="hidden" name="server" value="{{ server }}"><input type="hidden" name="transport" value="{{ transport }}">
 <input type="hidden" name="back_to" value="{{ back_to }}"><button>Отметить</button></form>

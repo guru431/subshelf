@@ -3,12 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<script>document.documentElement.dataset.theme = localStorage.getItem('subs-theme') || 'system';
+document.documentElement.dataset.density = localStorage.getItem('subs-density') || 'normal';</script>
 <title>{% block title %}Подписки{% endblock %}</title>
 <link rel="icon" type="image/svg+xml" href="{{ P }}/static/icon.svg">
 <link rel="apple-touch-icon" href="{{ P }}/static/apple-touch-icon.png">
 {% block head %}{% endblock %}
 <style>
 {% include 'design.html' %}
+{% include 'dashboard_styles.html' %}
 </style>
 </head>
 <body>
@@ -17,25 +20,43 @@
 <a class="skip-link" href="#content">Перейти к содержимому</a>
 <aside class="sidebar">
 <a class="brand" href="{{ P }}/"><span class="brand-mark">s↗</span><span>Subshelf</span></a>
-<div class="nav-label">Управление</div>
 <nav aria-label="Основная навигация">
-{% for key, href, icon, label in [('groups', '/', '▦', 'Подписки'), ('revocations', '/revocations', '↺', 'Отзыв доступа'), ('servers', '/servers', '▤', 'Серверы'), ('checks', '/checks', '◉', 'Проверки'), ('channels', '/checks/channels', '⇄', 'Каналы'), ('names', '/checks/names', '◇', 'Имена Reality'), ('settings', '/settings', '⚙', 'Настройки')] %}
-<a href="{{ P }}{{ href }}" class="nav-item{% if section == key %} active{% endif %}"{% if section == key %} aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">{{ icon }}</span>{{ label }}<span class="nav-arrow" aria-hidden="true">↗</span></a>
-{% endfor %}
+{% macro nav_item(key, href, label) %}
+<a href="{{ P }}{{ href }}" class="nav-item{% if section == key %} active{% endif %}"{% if section == key %} aria-current="page"{% endif %}>{{ label }}</a>
+{% endmacro %}
+<div class="desktop-nav">
+<div class="nav-label">Управление</div>
+{{ nav_item('groups', '/', 'Подписки') }}{{ nav_item('servers', '/servers', 'Серверы') }}
+{{ nav_item('revocations', '/revocations', 'Отзыв доступа' ~ (' (' ~ pending_count ~ ')' if pending_count else '')) }}
+<div class="nav-label">Диагностика</div>
+{{ nav_item('checks', '/checks', 'Проверки') }}{{ nav_item('channels', '/checks/channels', 'Каналы') }}
+{{ nav_item('names', '/checks/names', 'Имена Reality') }}
+{{ nav_item('settings', '/settings', 'Настройки') }}
+</div>
+<div class="mobile-nav">
+{{ nav_item('groups', '/', 'Подписки') }}{{ nav_item('checks', '/checks', 'Проверки') }}
+<details class="action-menu"><summary class="button">Ещё</summary><div>
+{{ nav_item('servers', '/servers', 'Серверы') }}{{ nav_item('revocations', '/revocations', 'Отзыв доступа') }}
+{{ nav_item('channels', '/checks/channels', 'Каналы') }}{{ nav_item('names', '/checks/names', 'Имена Reality') }}
+{{ nav_item('settings', '/settings', 'Настройки') }}
+</div></details>
+</div>
 </nav>
-<div class="sidebar-footer"><span>⌁</span><b>Одна ссылка.<br>Все подключения.</b><p>Подписки и диагностика<br>в одном пространстве.</p></div>
 </aside>
 <div class="workspace">
-<header class="topbar"><span>Рабочее пространство <span class="breadcrumb">/ {{ {'groups': 'Подписки', 'revocations': 'Отзыв доступа', 'servers': 'Серверы', 'checks': 'Проверки', 'channels': 'Каналы', 'names': 'Имена Reality', 'settings': 'Настройки'}[section] }}</span></span><span class="workspace-badge">VPN · subs</span></header>
-<main id="content"><div class="page-heading"><div><div class="eyebrow">VPN WORKSPACE</div><h1>{% block heading %}Подписки{% endblock %}</h1><p class="page-description">{% block description %}Наборы подключений, которыми удобно делиться.{% endblock %}</p></div><div class="heading-actions">{% block actions %}{% endblock %}</div></div>
+<main id="content"><div class="page-heading"><div><h1>{% block heading %}Подписки{% endblock %}</h1><p class="page-description">{% block description %}{% endblock %}</p></div><div class="heading-actions">{% block actions %}{% endblock %}</div></div>
+{% if request.query_params.get('sync_error') %}
+<div class="err" role="alert">{{ request.query_params['sync_error'] }}
+<form method="post" action="{{ P }}/sync/retry"><button>Повторить синхронизацию</button></form></div>
+{% elif request.query_params.get('sync_started') %}<p class="msg" role="status">Синхронизация запущена.</p>{% endif %}
+{% if request.query_params.get('error') %}<p class="err" role="alert">{{ request.query_params['error'] }}</p>{% endif %}
 {% block body %}{% endblock %}</main>
-<footer class="page-footer">subs <span>Управление VPN-подписками</span></footer>
 </div>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 <script>
 let toastTimer;
 function notify(message) {
-  const toast = document.getElementById('toast');
+  const toast = document.querySelector('dialog[open] [data-dialog-status]') || document.getElementById('toast');
   toast.textContent = message; toast.hidden = false;
   clearTimeout(toastTimer); toastTimer = setTimeout(() => { toast.hidden = true; }, 3500);
 }
@@ -44,18 +65,7 @@ async function copyLink(id) {
   try { await navigator.clipboard.writeText(el.value); notify('Ссылка скопирована'); }
   catch (_) { el.focus(); el.select(); notify('Выделенная ссылка готова к копированию'); }
 }
-document.querySelectorAll('[data-search]').forEach(input => {
-  input.addEventListener('input', () => {
-    const query = input.value.trim().toLocaleLowerCase('ru');
-    let visible = 0;
-    document.querySelectorAll('[data-search-item]').forEach(item => {
-      item.hidden = !item.dataset.searchItem.toLocaleLowerCase('ru').includes(query);
-      if (!item.hidden) visible++;
-    });
-    const empty = document.getElementById('search-empty');
-    if (empty) empty.hidden = visible > 0;
-  });
-});
+{% include 'dashboard_script.html' %}
 </script>
 </body>
 </html>

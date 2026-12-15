@@ -4,8 +4,9 @@
     "title": "Direct",
     "kind": "direct",
     "address": "",
-    "expect": "",
-    "klass": "wired"
+    "expect": "ip:198.51.100.10",
+    "klass": "wired",
+    "enabled": false
   },
   {
     "name": "mobile",

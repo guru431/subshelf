@@ -1,4 +1,4 @@
-"""Страница «Имена Reality» (spec 2026-10-07-reality-name-check-design.md §5): форма, список тестов, тест."""
+"""Форма, список и результаты проверок имён Reality."""
 from __future__ import annotations
 
 import json
@@ -9,10 +9,11 @@ from fastapi.responses import HTMLResponse
 
 from .. import db as sdb
 from ..checks import db as cdb
-from ..checks import names, settings
+from ..checks import jobs, names, settings
 
 SCOPE_RU = {"ru": "российские", "foreign": "зарубежные", "all": "все", "custom": "выбранные"}
-VERDICT_RU = {"ok": "✓ годится", "bad": "✗ не годится", "partial": "… неполно", "running": "… идёт"}
+VERDICT_RU = {"ok": "✓ годится", "bad": "✗ не годится", "partial": "… неполно", "running": "… идёт",
+              "empty": "Нет данных"}
 MARK = {"ok": ("✓", "ok"), "blocked": ("✗", "bad"), "fail": ("✗", "bad"), "reset": ("↯", "bad"),
         "frozen": ("❄", "deg"), "skipped": ("—", "na")}
 RPZ_RU = {True: "режется локальной RPZ", False: "нет", None: "?"}
@@ -34,7 +35,8 @@ def summary_rows(t, cells, titles: dict[str, str]) -> list[dict]:
     info, verdicts = json.loads(t["info"]), names.verdict(cells, titles)
     rows = []
     for n in json.loads(t["names"]):
-        v, i = verdicts.get(n, {"kind": "running", "reasons": []}), info.get(n, {})
+        empty = "empty" if t["finished_at"] or not cells else "running"
+        v, i = verdicts.get(n, {"kind": empty, "reasons": []}), info.get(n, {})
         rows.append({"name": n, "kind": v["kind"], "verdict": VERDICT_RU[v["kind"]], "reasons": v["reasons"],
                      "asn": i.get("asn", "?"), "as_name": i.get("as_name", ""),
                      "rule_bad": i.get("rule_ok") is False, "whitelist": i.get("whitelist", "?"),
@@ -63,7 +65,9 @@ def matrices(t, cells, chans) -> tuple[list[dict], list[dict]]:
 
 def list_row(t) -> dict:
     lst = json.loads(t["names"])
-    if t["finished_at"]:
+    if not t["total"]:
+        state = "нет данных"
+    elif t["finished_at"]:
         state = "готово"
     elif t["done"]:
         state = f"идёт {t['done'] * 100 // max(t['total'], 1)}%"
@@ -85,7 +89,7 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
         """Серверы выбранной группы проверок в её порядке."""
         group = sdb.get_group(s, settings.get(s, "check_group"))
         by_name = {x.name: x for x in sdb.list_servers(s)}
-        return [by_name[n] for n in (group.servers if group else []) if n in by_name]
+        return [by_name[n] for n in jobs.enabled_servers(s, group)] if group else []
 
     def form(request: Request, c, s, error="", names_text="", scope="ru", picked=None):
         servers = group_servers(s)
@@ -95,15 +99,19 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
         # без автообновления: оно стирало бы имена, которые набирают, пока идёт прошлый тест
         return page(request, "names.html", error=error, names_text=names_text, scope=scope, servers=servers,
                     picked=set(picked), chans=chans, cost=names.pair_cost(chans), scope_ru=SCOPE_RU,
+                    needs_direct=names.direct_channel(chans) is None,
                     tests=[list_row(t) for t in cdb.list_name_tests(c)])
 
     def create(c, s, lst: list[str], picked: list[str], scope: str) -> int:
+        chans = cdb.list_channels(c, enabled_only=True)
+        planned = names.plan_cells(lst, picked, chans)
+        if not planned:
+            raise ValueError("Нет ячеек для проверки. Включите канал и выберите доступный сервер.")
         all_servers = sdb.list_servers(s)
         country = {x.name: x.country.upper() for x in all_servers}
         info = names.gather_info(lst, all_servers, lookup, ru_rule=all(country.get(p) == "RU" for p in picked))
-        chans = cdb.list_channels(c, enabled_only=True)
         cdb.purge_name_tests(c)
-        return cdb.create_name_test(c, lst, picked, scope, info, names.plan_cells(lst, picked, chans), now())
+        return cdb.create_name_test(c, lst, picked, scope, info, planned, now())
 
     @app.get("/checks/names", response_class=HTMLResponse)
     def names_page(request: Request):
@@ -120,10 +128,10 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
                 if not picked:
                     raise ValueError("отметьте хотя бы один сервер")
                 lst = names.normalize_names(names_text)
+                label = scope if scope in names.SCOPES and picked == names.scope_servers(servers, scope) else "custom"
+                tid = create(c, s, lst, picked, label)
             except ValueError as e:
                 return form(request, c, s, error=str(e), names_text=names_text, scope=scope, picked=server)
-            label = scope if scope in names.SCOPES and picked == names.scope_servers(servers, scope) else "custom"
-            tid = create(c, s, lst, picked, label)
         return back(f"checks/names/{tid}")
 
     @app.get("/checks/names/{test_id}", response_class=HTMLResponse)
@@ -141,13 +149,23 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
             m["open"] = m["name"] in bad or len(mats) == 1
         return page(request, "name_test.html", t=dict(t), servers=json.loads(t["servers"]), summary=summary,
                     columns=columns, matrices=mats, done=sum(x["state"] == "done" for x in cells),
-                    total=len(cells), running=t["finished_at"] is None, scope_ru=SCOPE_RU)
+                    total=len(cells), running=bool(cells) and t["finished_at"] is None, scope_ru=SCOPE_RU)
 
     @app.post("/checks/names/{test_id}/repeat")
-    def name_test_repeat(test_id: int):
+    def name_test_repeat(request: Request, test_id: int, confirm: str = Form("")):
         with cconn() as c, sconn() as s:
             t = cdb.name_test(c, test_id)
             if t is None:
                 return back("checks/names")
-            tid = create(c, s, json.loads(t["names"]), json.loads(t["servers"]), t["scope"])
+            tested = json.loads(t["servers"])
+            picked = [srv.name for srv in group_servers(s) if srv.name in tested]
+            lst = json.loads(t["names"])
+            excluded = sorted(set(tested) - set(picked))
+            if excluded and not confirm:
+                return form(request, c, s, "Исключены недоступные серверы: " + ", ".join(excluded)
+                            + ". Проверьте обновлённую оценку перед запуском.", "\n".join(lst), t["scope"], picked)
+            try:
+                tid = create(c, s, lst, picked, t["scope"] if not excluded else "custom")
+            except ValueError as e:
+                return form(request, c, s, str(e), "\n".join(lst), t["scope"], picked)
         return back(f"checks/names/{tid}")

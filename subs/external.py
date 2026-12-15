@@ -11,6 +11,7 @@ import socket
 import ssl
 from hashlib import sha256
 from time import monotonic
+from urllib.parse import unquote, urlsplit
 
 import httpx
 
@@ -45,21 +46,72 @@ def source_url(value: str) -> httpx.URL:
     return url
 
 
-def _share_links(text: str) -> list[str]:
-    links = []
+class LinkBatch(list[str]):
+    def __init__(self):
+        super().__init__()
+        self.formats: dict[str, int] = {}
+        self.rejected = 0
+        self.reasons: dict[str, int] = {}
+
+    def reject(self, reason: str) -> None:
+        self.rejected += 1
+        self.reasons[reason] = self.reasons.get(reason, 0) + 1
+
+
+def _decode(value: str) -> str:
+    return base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True).decode()
+
+
+def _valid_share(scheme: str, target: str) -> bool:
+    try:
+        if scheme == "vmess" and "@" not in target:
+            data = json.loads(_decode(target))
+            return (isinstance(data, dict) and bool(data.get("add") and data.get("id"))
+                    and 1 <= int(data["port"]) <= 65535)
+        if scheme == "ssr":
+            host, port, protocol, method, obfs, password = _decode(target).partition("/?")[0].rsplit(":", 5)
+            return bool(host and protocol and method and obfs and _decode(password)
+                        and 1 <= int(port) <= 65535)
+        if scheme == "ss" and "@" not in target:
+            target = _decode(target)
+        url = urlsplit(f"{scheme}://{target}")
+        if not url.hostname or url.port is None or not 1 <= url.port <= 65535 or not url.username:
+            return False
+        if scheme == "ss":
+            credentials = (f"{unquote(url.username)}:{unquote(url.password)}" if url.password is not None
+                           else _decode(unquote(url.username)))
+            method, _, password = credentials.partition(":")
+            return bool(method and password)
+        if scheme == "tuic":
+            return bool(url.password)
+        return True
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def _share_links(text: str) -> LinkBatch:
+    links = LinkBatch()
+    seen = set()
     for line in text.splitlines():
         line = line.strip()
         scheme, separator, target = line.partition("://")
-        if not separator or scheme.lower() not in SHARE_SCHEMES or not target:
+        scheme = scheme.lower()
+        if not separator or scheme not in SHARE_SCHEMES:
             continue
         # Имя узла после # может содержать пробелы. В остальной части ссылки они
         # должны быть экранированы. Управляющие символы не допускаются нигде.
-        if any(c.isspace() for c in target.partition("#")[0]) or any(ord(c) < 32 for c in line):
+        address = target.partition("#")[0]
+        if any(c.isspace() for c in address) or any(ord(c) < 32 for c in line):
+            links.reject("пробелы или управляющие символы")
             continue
-        if target.startswith("#"):
+        if not _valid_share(scheme, address):
+            links.reject(f"неполная или недопустимая ссылка {scheme}")
             continue
-        links.append(line)
-    return list(dict.fromkeys(links))
+        if line not in seen:
+            seen.add(line)
+            links.append(line)
+            links.formats[scheme] = links.formats.get(scheme, 0) + 1
+    return links
 
 
 def extract_links(body: bytes) -> list[str]:
@@ -69,7 +121,7 @@ def extract_links(body: bytes) -> list[str]:
         if text.lstrip().startswith(("{", "[", "<", "---")):
             raise SourceError("Нужна подписка со списком ссылок, в тексте или Base64")
         links = _share_links(text)
-        if not links:
+        if not links and not links.rejected:
             compact = re.sub(rb"\s+", b"", body.removeprefix(b"\xef\xbb\xbf"))
             decoded = base64.b64decode(compact + b"=" * (-len(compact) % 4), altchars=b"-_", validate=True)
             links = _share_links(decoded.decode("utf-8-sig"))

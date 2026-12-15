@@ -1,37 +1,64 @@
 {% extends "base.html" %}
 {% block title %}Серверы{% endblock %}
 {% block heading %}Серверы{% endblock %}
-{% block description %}Панели, адреса и состояние источников VPN-подписок.{% endblock %}
-{% block actions %}<a class="button primary" href="#add-server">＋ Добавить сервер</a>{% endblock %}
+{% block actions %}<a class="button primary" href="#add-server">Добавить сервер</a>{% endblock %}
 {% block body %}
-{% if msg %}<p class="msg">{{ msg }}</p>{% endif %}
-<div class="muted">Последняя синхронизация: {{ last_sync or "ещё не было" }}</div>
+<div id="sync-problems">
+{% if not local_sync %}<p class="notice">Локальная синхронизация недоступна на этой платформе. Запустите её на Linux.</p>{% endif %}
+<p class="muted">Последняя синхронизация · {{ last_sync or "ещё не было" }}</p>
 {% if problems %}<ul class="err">{% for p in problems %}<li>{{ p }}</li>{% endfor %}</ul>{% endif %}
-<div class="table-scroll"><table>
-<tr><th>Сервер</th><th>Панель (внутренний адрес)</th><th>Домен / страна</th><th>Данные</th><th></th></tr>
+</div>
 {% for s in servers %}
-{# форма не может охватывать ячейки таблицы: поля привязаны к ней атрибутом form= #}
-<tr>
-  <td><b>{{ s.name }}</b><br><label><input form="f-{{ s.name }}" type="checkbox" name="enabled" value="1" {% if s.enabled %}checked{% endif %}> включён</label></td>
-  <td><input form="f-{{ s.name }}" type="text" name="panel_url" value="{{ s.panel_url }}" aria-label="Адрес панели {{ s.name }}">
-      <input form="f-{{ s.name }}" type="text" name="api_token" aria-label="API-токен {{ s.name }}" autocomplete="off" placeholder="{{ 'токен задан — оставьте пустым' if s.api_token else 'API-токен панели' }}"></td>
-  <td><input form="f-{{ s.name }}" type="text" name="domain" value="{{ s.domain }}" aria-label="Домен {{ s.name }}">
-      <input form="f-{{ s.name }}" type="text" name="country" value="{{ s.country }}" maxlength="2" aria-label="Страна {{ s.name }}"></td>
-  <td class="muted">{% if s.snapshot_at %}снимок {{ s.snapshot_at }}{% else %}снимка нет{% endif %}{% if s.last_error %}<br>ошибка {{ s.last_try_at }}: {{ s.last_error }}{% endif %}</td>
-  <td><form id="f-{{ s.name }}" method="post" action="{{ P }}/servers/{{ s.name }}"><button>Сохранить</button></form>
-      <form method="post" action="{{ P }}/servers/{{ s.name }}/check"><button>Проверить</button></form></td>
-</tr>
+{% set values = draft if draft and editing == s.name else s %}
+<article class="panel" id="server-{{ s.name }}">
+<div class="toolbar"><h2>{{ s.name }}</h2><span class="pill{{ ' off' if not s.enabled else '' }}">{{ 'Включён' if s.enabled else 'Выключен' }}</span></div>
+<p>{{ s.domain }} · {% if s.snapshot_at %}снимок {{ s.snapshot_at }}{% else %}снимка нет{% endif %}</p>
+{% if s.last_error %}<p class="err">Ошибка {{ s.last_try_at }} · {{ s.last_error }}</p>{% endif %}
+<p>Группы ({{ associated[s.name]|length }}) ·
+{% for g in associated[s.name] %}<a href="{{ P }}/groups/{{ g.slug }}">{{ g.title }}</a>{% if g.servers|length == 1 %} (единственный сервер){% endif %}{% if not loop.last %}, {% endif %}
+{% else %}связей нет{% endfor %}</p>
+<button type="button" data-open-dialog="edit-server-{{ s.name }}">Изменить {{ s.name }}</button>
+<dialog class="editor-sheet" id="edit-server-{{ s.name }}" aria-labelledby="edit-server-title-{{ s.name }}"
+        {% if editing == s.name %}data-open-on-load{% endif %}>
+<h2 id="edit-server-title-{{ s.name }}">Изменить {{ s.name }}</h2>
+{% if editing == s.name and error %}<p class="err" role="alert">{{ error }}</p>{% endif %}
+{% if editing == s.name and msg %}<p class="msg" role="status">{{ msg }}</p>{% endif %}
+<form method="post" action="{{ P }}/servers/{{ s.name }}">
+<div class="field-grid">
+<label>Внутренний адрес панели<input name="panel_url" type="text" value="{{ values.panel_url }}" required></label>
+<label>API-токен<input name="api_token" type="password" autocomplete="new-password" placeholder="{{ 'Задан' if s.api_token else 'Не задан' }}"></label>
+<label>Домен<input type="text" name="domain" value="{{ values.domain }}" required></label>
+<label>Страна<input type="text" name="country" value="{{ values.country }}" maxlength="2"></label>
+</div>
+<p><label><input type="checkbox" name="enabled" value="1"{% if values.enabled %} checked{% endif %}>Включён</label></p>
+<div class="form-actions"><button class="primary">Сохранить</button>
+<button formaction="{{ P }}/servers/{{ s.name }}/check" name="preview" value="1">Проверить введённые данные</button></div>
+</form>
+<form method="dialog"><button>Закрыть</button></form></dialog>
+<form method="post" action="{{ P }}/servers/{{ s.name }}/check" class="form-actions"><button>Проверить сохранённые настройки</button></form>
+{% if associated[s.name] %}
+<details><summary>Вывести из состава групп</summary>
+<ul>{% for g in associated[s.name] %}<li>{{ g.title }} · {{ g.servers|length - 1 }} серверов после исключения
+{% if g.servers|length == 1 %} · раздача остановится{% endif %}</li>{% endfor %}</ul>
+<p>Текущая публикация затронутых групп снимается. Запланированные удаления клиентов будут видны в синхронизации, сервер останется в реестре.</p>
+<form method="post" action="{{ P }}/servers/{{ s.name }}/detach" data-confirm="Исключить {{ s.name }} из {{ associated[s.name]|length }} групп?">
+<button class="danger">Исключить сервер из групп</button></form></details>
+{% endif %}
+</article>
 {% endfor %}
-</table></div>
-<div class="form-panel" id="add-server"><h2>Новый сервер</h2><p class="muted">Подключите панель 3x-ui, чтобы использовать сервер в группах.</p>
+{% if msg and not editing %}<p class="msg" role="status">{{ msg }}</p>{% endif %}
+<div class="form-panel" id="add-server"><h2>Новый сервер</h2>
+{% if editing == "new" and error %}<p class="err" role="alert">{{ error }}</p>{% endif %}
+{% set values = draft if editing == "new" else none %}
 <form method="post" action="{{ P }}/servers/new">
   <div class="field-grid">
-  <label>Имя сервера<input type="text" name="name" placeholder="Например, pl01" pattern="[a-z0-9-]{2,20}" required></label>
-  <label>Страна<input type="text" name="country" placeholder="Две буквы: PL" maxlength="2"></label>
-  <label>Внутренний адрес панели<input type="text" name="panel_url" placeholder="https://адрес:порт/путь" required></label>
-  <label>Домен подключения<input type="text" name="domain" placeholder="node.example.org" required></label>
+  <label>Имя (2–20 символов, строчные латинские буквы, цифры и дефис)
+  <input type="text" name="name" pattern="[a-z0-9\-]{2,20}" value="{{ values.name or '' }}" required></label>
+  <label>Страна<input type="text" name="country" value="{{ values.country or '' }}" maxlength="2"></label>
+  <label>Внутренний адрес панели<input type="text" name="panel_url" value="{{ values.panel_url or '' }}" placeholder="https://адрес:порт/путь" required></label>
+  <label>Домен подключения<input type="text" name="domain" value="{{ values.domain or '' }}" placeholder="node.example.org" required></label>
   </div>
-  <p style="margin-top:20px"><label>API-токен панели<input type="text" name="api_token" autocomplete="off" placeholder="Settings → Security → API Token"></label></p>
+  <p><label>API-токен панели<input type="password" name="api_token" autocomplete="new-password"></label></p>
   <p><button class="primary">Добавить сервер</button></p>
 </form>
 </div>

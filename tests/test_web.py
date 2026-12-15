@@ -93,10 +93,17 @@ def test_dashboard_without_password_file_fails_closed(tmp_path, web_auth):
     assert r.status_code == 503 and "пароль дашборда не задан" in r.text
 
 
+def publish_local(path, group):
+    path.mkdir(exist_ok=True)
+    for suffix in ("", ".nb"):
+        (path / (group.token + suffix)).write_text("publication")
+
+
 def test_groups_page_survives_broken_checks_db(web, tmp_path, monkeypatch):
     """Сбой checks.sqlite не должен ронять страницу с QR-кодами (и проверку здоровья deploy.sh)."""
     c, conn, _ = web
     c.post("/groups/new", data=FORM)
+    publish_local(tmp_path / "pub", db.get_group(conn, "family"))
     with closing(cdb.connect(tmp_path / "c.sqlite")):
         pass
 
@@ -113,6 +120,23 @@ def test_create_group_redirects_and_triggers_sync(web):
     r = c.post("/groups/new", data=FORM, follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/subs/"
     assert db.get_group(conn, "family").servers == ["pl01", "de02"] and triggered == [1]
+
+
+def test_launch_failure_reports_saved_change_and_keeps_toggle_idempotent(web, tmp_path, web_auth):
+    _, conn, _ = web
+    cfg = make_cfg(tmp_path, web_auth[0])
+
+    def fail():
+        raise OSError("лог недоступен")
+
+    c = TestClient(create_app(cfg, trigger_sync=fail, now=lambda: T0), headers=web_auth[1])
+    response = c.post("/groups/new", data=FORM, follow_redirects=False)
+    assert response.status_code == 303 and "sync_error=" in response.headers["location"]
+    assert db.get_group(conn, "family").enabled
+    for _ in range(2):
+        response = c.post("/groups/family/toggle", data={"enabled": "0"}, follow_redirects=False)
+        assert response.status_code == 303 and "sync_error=" in response.headers["location"]
+    assert not db.get_group(conn, "family").enabled
 
 
 def test_external_group_form_lifecycle(web, tmp_path):
@@ -143,7 +167,7 @@ def test_external_group_form_lifecycle(web, tmp_path):
     assert list(pub.iterdir()) == []
 
     (pub / group.token).write_text("previous")
-    assert client.post("/groups/other/toggle", follow_redirects=False).status_code == 303
+    assert client.post("/groups/other/toggle", data={"enabled": "0"}, follow_redirects=False).status_code == 303
     assert not db.get_group(conn, "other").enabled and list(pub.iterdir()) == []
     rotated = client.post("/groups/other/rotate", follow_redirects=False)
     assert rotated.headers["location"] == "/subs/revocations"
@@ -166,6 +190,8 @@ def test_dashboard_at_domain_root_without_prefix(tmp_path, web_auth):
                                          domain="pl01.nodes.example.org", country="PL", position=0))
     r = c.post("/groups/new", data={**FORM, "servers": ["pl01"]}, follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/"
+    with closing(db.connect(cfg.db)) as conn:
+        publish_local(cfg.pub_dir, db.get_group(conn, "family"))
     page = c.get("/").text
     assert 'href="/groups/family/qr.png"' in page and 'href="/checks"' in page and 'href="//' not in page
 
@@ -199,24 +225,29 @@ def test_rotate_and_toggle(web):
     c.post("/groups/new", data=FORM)
     old = db.get_group(conn, "family")
     c.post("/groups/family/rotate")
-    c.post("/groups/family/toggle")
+    c.post("/groups/family/toggle", data={"enabled": "0"})
+    c.post("/groups/family/toggle", data={"enabled": "0"})
     g = db.get_group(conn, "family")
     assert g.token != old.token and g.uuid != old.uuid and g.enabled is False
 
 
-def test_groups_page_shows_link_and_qr(web):
+def test_groups_page_shows_link_and_loads_qr_on_demand(web, tmp_path, monkeypatch):
     c, conn, _ = web
     c.post("/groups/new", data=FORM)
     g = db.get_group(conn, "family")
+    assert c.get("/groups/family/qr.png").status_code == 409
+    publish_local(tmp_path / "pub", g)
+    monkeypatch.setattr("subs.web.app.qr_png", lambda _: pytest.fail("rendered QR on initial page"))
     r = c.get("/")
     assert f"https://subscriptions.example.org/{g.token}" in r.text
-    assert "<svg" in r.text and "<path" in r.text  # QR с модулями, а не пустая рамка
+    assert "<svg" not in r.text and 'data-qr="/subs/groups/family/qr.png' in r.text
 
 
-def test_qr_png_download_encodes_group_link(web):
+def test_qr_png_download_encodes_group_link(web, tmp_path):
     c, conn, _ = web
     c.post("/groups/new", data=FORM)
     g = db.get_group(conn, "family")
+    publish_local(tmp_path / "pub", g)
     assert 'href="/subs/groups/family/qr.png"' in c.get("/").text
     r = c.get("/groups/family/qr.png")
     assert r.status_code == 200 and r.headers["content-type"] == "image/png"
@@ -374,7 +405,7 @@ def test_rotate_disabled_group_queues_old_clients(web):
     c, conn, _ = web
     c.post("/groups/new", data=FORM)
     old = db.get_group(conn, "family")
-    c.post("/groups/family/toggle")
+    c.post("/groups/family/toggle", data={"enabled": "0"})
     c.post("/groups/family/rotate")
     g = db.get_group(conn, "family")
     assert g.token != old.token and g.uuid != old.uuid

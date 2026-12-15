@@ -28,7 +28,7 @@ def test_parse_classifies_all_eight_and_skips_service_inbound():
 def test_parse_reality_fields_and_paths():
     snap = parse_inbounds(server_inbounds())
     r = snap["xhttp-reality"]
-    assert (r.sni, r.sid, r.pbk, r.path) == ("github.com", "19411945", PUB, "/vless-xhttp-vpn")
+    assert (r.sni, r.sid, r.pbk, r.path) == ("xhttp.example.org", "19411945", PUB, "/vless-xhttp-vpn")
     assert snap["grpc-tls"].path == "vless-grpc-vpn"
     assert snap["tcp-tls"].pbk == ""
 

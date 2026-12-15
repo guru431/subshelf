@@ -11,6 +11,10 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from .transports import classify
 
 
+class AmbiguousInbounds(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class Endpoint:
     transport: str
@@ -62,13 +66,17 @@ def _path(ss: dict) -> str:
 
 def parse_inbounds(inbounds: list[dict]) -> dict[str, Endpoint]:
     out: dict[str, Endpoint] = {}
+    duplicates: dict[str, set[int]] = {}
     for raw in inbounds:
         if not raw.get("enable", True):
             continue
         ib = {**raw, "settings": _obj(raw.get("settings")),
               "streamSettings": _obj(raw.get("streamSettings"))}
         key = classify(ib)
-        if key is None or key in out:
+        if key is None:
+            continue
+        if key in out:
+            duplicates.setdefault(key, {out[key].inbound_id}).add(int(ib["id"]))
             continue
         ss = ib["streamSettings"]
         sni = sid = pbk = ""
@@ -85,7 +93,16 @@ def parse_inbounds(inbounds: list[dict]) -> dict[str, Endpoint]:
         disabled = [c["email"] for c in ib["settings"].get("clients") or []
                     if c.get("email") and not c.get("enable", True)]
         out[key] = Endpoint(key, int(ib["id"]), sni, sid, pbk, _path(ss), clients, disabled)
+    if duplicates:
+        details = [f"{key} ({', '.join(map(str, sorted(ids)))})"
+                   for key, ids in sorted(duplicates.items())]
+        raise AmbiguousInbounds("Несколько входов для одного транспорта: " + "; ".join(details))
     return out
+
+
+def parse_panel_snapshot(inbounds: list[dict]) -> tuple[dict[str, Endpoint], set[str]]:
+    emails = client_emails(inbounds)
+    return parse_inbounds(inbounds), emails
 
 
 def _panel_clients(inbounds: list[dict]):

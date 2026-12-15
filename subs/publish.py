@@ -11,7 +11,7 @@ from .file_batch import replace_files
 
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}\Z")
 # NekoBox (sing-box) получает вариант <токен>.nb по User-Agent. Для управляемых групп
-# он без fp (решение 2026-10-02, XRAY_CHANGE_RUNBOOK.md 4.1a).
+# он без fp из-за совместимости клиентов.
 NB_SUFFIX = ".nb"
 FP_PARAM_RE = re.compile(r"&fp=[^&#]*")
 SAFE_HEADER_RE = re.compile(r'^[^"\r\n\\]*\Z')
@@ -91,8 +91,19 @@ def _previous_complete(pub_dir: Path, group: GroupOutput, headers: str) -> bool:
     return bool(links) and nb_body == render_body(expected_nb).encode()
 
 
+def predict_outcome(pub_dir: Path, group: GroupOutput, headers: str | None = None) -> str:
+    if should_publish(len(group.links), group.expected):
+        return "published"
+    if not group.keep_previous:
+        return "not-published"
+    if headers is None:
+        path = pub_dir / ".htaccess"
+        headers = path.read_text(encoding="utf-8") if path.is_file() else ""
+    return "kept-previous" if _previous_complete(pub_dir, group, headers) else "not-published"
+
+
 def publish(pub_dir: Path, outputs: list[GroupOutput], interval_hours: int,
-            support_url: str) -> dict[str, str]:
+            support_url: str, *, replace=replace_files) -> dict[str, str]:
     if not SAFE_HEADER_RE.match(support_url):
         raise ValueError("support-url не должен содержать кавычки и переводы строк")
     pub_dir.mkdir(parents=True, exist_ok=True)
@@ -104,26 +115,24 @@ def publish(pub_dir: Path, outputs: list[GroupOutput], interval_hours: int,
     for g in outputs:
         if not TOKEN_RE.match(g.token):
             raise ValueError(f"недопустимый токен {g.token!r}")
-        if should_publish(len(g.links), g.expected):
+        status[g.token] = predict_outcome(pub_dir, g, headers)
+        if status[g.token] == "published":
             changes[g.token] = render_body(g.links).encode()
             nb_links = g.links if g.preserve_fingerprint else without_fp(g.links)
             changes[g.token + NB_SUFFIX] = render_body(nb_links).encode()
-            status[g.token] = "published"
             live.append(g)
-        elif g.keep_previous and _previous_complete(pub_dir, g, headers):
-            status[g.token] = "kept-previous"
+        elif status[g.token] == "kept-previous":
             live.append(g)
         else:
             changes[g.token] = None
             changes[g.token + NB_SUFFIX] = None
-            status[g.token] = "not-published"
     keep = {g.token for g in outputs}
     for f in pub_dir.iterdir():  # файлы удалённых и перевыпущенных групп (и их варианты .nb)
         name = f.name.removesuffix(NB_SUFFIX)
         if f.is_file() and TOKEN_RE.match(name) and name not in keep:
             changes[f.name] = None
     changes[".htaccess"] = render_htaccess(live, interval_hours, support_url).encode()
-    replace_files(pub_dir, changes, 0o644)
+    replace(pub_dir, changes, 0o644)
     return status
 
 

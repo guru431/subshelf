@@ -1,6 +1,7 @@
 import base64
 import copy
 import json
+import sqlite3
 from contextlib import closing
 
 import pytest
@@ -9,7 +10,7 @@ from factory import server_inbounds
 from subs import db
 from subs.panel import PanelError
 from subs.publish import NB_SUFFIX
-from subs.sync import run_sync
+from subs.sync import preview_sync, run_sync
 from subs.transports import TRANSPORTS, client_email
 
 T0 = "2026-09-29T12:00:00"
@@ -110,6 +111,53 @@ def test_offline_server_uses_cached_snapshot(env):
     assert rep.servers["de02"].startswith("ошибка")
     assert len(lines(pub, g.token)) == 2
     assert db.get_server(conn, "de02").last_error == "offline"
+
+
+def test_changed_panel_does_not_publish_snapshot_for_old_address(env):
+    conn, panels, pub, sync = env
+    g = group(conn, servers=["pl01"], transports=["tcp-tls"])
+    sync()
+    before = lines(pub, g.token)
+    server = db.get_server(conn, "pl01")
+    server.panel_url = "https://new.example.org/p"
+    server.domain = "New.Example.org"
+    db.upsert_server(conn, server)
+    panels["pl01"].offline = True
+    result = sync()
+    assert db.get_server(conn, "pl01").snapshot is None
+    assert result.groups["fam"] == "kept-previous 0/1" and result.problems
+    assert lines(pub, g.token) == before
+
+
+@pytest.mark.parametrize("failure", ["status", "commit"])
+def test_publication_restores_previous_files_on_sqlite_failure(env, failure):
+    conn, panels, pub, sync = env
+    group(conn, servers=["pl01"], transports=["tcp-tls"])
+    sync()
+    before = {path.name: path.read_bytes() for path in pub.iterdir()}
+    db.update_group(conn, "fam", "Семья", ["pl01"], ["ws"], "")
+    if failure == "status":
+        conn.executescript("""CREATE TRIGGER broken_publish BEFORE UPDATE OF status ON groups
+            BEGIN SELECT RAISE(ABORT, 'status failed'); END;""")
+    else:
+        conn.executescript("""CREATE TABLE deferred_failure (key TEXT REFERENCES groups(slug)
+            DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER broken_publish AFTER UPDATE OF status ON groups
+            BEGIN INSERT INTO deferred_failure VALUES ('absent'); END;""")
+    with pytest.raises(sqlite3.IntegrityError):
+        sync()
+    assert {path.name: path.read_bytes() for path in pub.iterdir()} == before
+    assert db.get_group(conn, "fam").status == "pending"
+
+
+def test_sync_forecast_leaves_database_panels_and_files_unchanged(env):
+    conn, panels, pub, sync = env
+    group(conn, servers=["pl01"], transports=["tcp-tls"])
+    sync()
+    before = conn.total_changes, list(panels["pl01"].calls), sorted(pub.iterdir())
+    [plan] = preview_sync(conn, pub)
+    assert (plan["status"], plan["built"], plan["expected"]) == ("published", 1, 1)
+    assert (conn.total_changes, panels["pl01"].calls, sorted(pub.iterdir())) == before
 
 
 def test_group_below_half_is_not_published_until_servers_answer(env):

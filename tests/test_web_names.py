@@ -30,7 +30,7 @@ def web(tmp_path, web_auth):
 
     def txt(q):
         return ['"13238 | 37.9.64.0/21 | RU"'] if "origin" in q else ['"13238 | RU | ripencc | 2004 | YANDEX, RU"']
-    lookup = names.Lookup(a=lambda n: ["37.9.64.225"], txt=txt, whitelist=lambda: {"ya.ru"})
+    lookup = names.Lookup(a=lambda n: ["198.51.100.27"], txt=txt, whitelist=lambda: {"ya.ru"})
     app = create_app(cfg, trigger_sync=lambda: None, now=lambda: T0, name_lookup=lookup)
     yield TestClient(app, headers=web_auth[1]), s, c
     s.close()
@@ -47,8 +47,8 @@ def test_form_shows_group_servers_channels_and_nav(web):
 
 def test_create_rejects_bad_input_without_creating(web):
     client, s, c = web
-    r = client.post("/checks/names", data={"names_text": "1.2.3.4", "scope": "ru", "server": ["localnode"]})
-    assert r.status_code == 200 and "не имя хоста: 1.2.3.4" in r.text
+    r = client.post("/checks/names", data={"names_text": "192.0.2.4", "scope": "ru", "server": ["localnode"]})
+    assert r.status_code == 200 and "не имя хоста: 192.0.2.4" in r.text
     r = client.post("/checks/names", data={"names_text": "ya.ru", "scope": "ru"})
     assert "отметьте хотя бы один сервер" in r.text
     assert cdb.list_name_tests(c) == []
@@ -78,7 +78,8 @@ def test_test_page_running_then_verdicts(web):
     client.post("/checks/names", data={"names_text": "yastatic.net\nstrm.yandex.ru", "scope": "ru",
                                        "server": ["localnode"]})
     r = client.get("/checks/names/1")
-    assert r.status_code == 200 and "… идёт" in r.text and 'http-equiv="refresh"' in r.text
+    assert r.status_code == 200 and "… идёт" in r.text and ">Обновить</a>" in r.text
+    assert 'http-equiv="refresh"' not in r.text
     for row in cdb.name_cells(c, 1):
         bad = row["name"] == "yastatic.net" and row["channel"] == "mts" and row["part"] == "dpi"
         cdb.finish_name_cell(c, row["id"], "blocked" if bad else "ok",

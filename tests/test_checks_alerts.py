@@ -30,7 +30,7 @@ def run(c, channel, results, reason="schedule", now=T0, egress_ok=True, descript
     for cell, res in results:
         old = update_state(c, cell, res, None, reason, description, now)
         done.append(Done(cell, res, reason, description, old))
-    evaluate_run(c, cdb.get_channel(c, channel), egress_ok, "выход 1.2.3.4, ожидался asn:AS64496", done, now)
+    evaluate_run(c, cdb.get_channel(c, channel), egress_ok, "выход 192.0.2.4, ожидался asn:AS64496", done, now)
     return [n.text for n in cdb.pending_notes(c)]
 
 
@@ -115,6 +115,7 @@ def test_unblock_suggested_once_after_three_ok(c):
 
 
 def test_net_failure_with_server_working_elsewhere_suggests_block_once(c):
+    cdb.save_channel_run(c, "home", True, "192.0.2.1", "", "", "", {}, T0)
     for x in cells("home", "uk01"):
         update_state(c, x, R("ok"), None, "schedule", "", T0)
     results = [(("mts", "happ", "uk01", "tcp-tls"), R("fail", "net", "TCP до vtt.uk01.nodes.example.org:443 не проходит")),
@@ -143,7 +144,7 @@ def test_mass_failure_collapses_to_one_note(c):
 
 
 def test_broken_channel_one_note(c):
-    assert run(c, "mts", [], egress_ok=False) == ["канал МТС неисправен: выход 1.2.3.4, ожидался asn:AS64496"]
+    assert run(c, "mts", [], egress_ok=False) == ["канал МТС неисправен: выход 192.0.2.4, ожидался asn:AS64496"]
     sent(c)
     assert run(c, "mts", [], egress_ok=False) == []
     run(c, "mts", [])

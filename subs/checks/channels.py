@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 import socket
 from dataclasses import dataclass
 from typing import Callable
@@ -44,10 +45,53 @@ def curl_route(kind: str, address: str) -> list[str]:
 def expect_matches(expect: str, ip: str, asn: str) -> bool:
     what, _, value = expect.partition(":")
     if what == "ip":
-        return ip == value
+        try:
+            return ipaddress.ip_address(ip) == ipaddress.ip_address(value)
+        except ValueError:
+            return False
     if what == "asn":
         return bool(value) and asn.upper() == value.upper()
     return False
+
+
+def normalize_expect(expect: str, *, required: bool = True) -> str:
+    expect = expect.strip()
+    if expect in {"", "asn:", "ip:"} and not required:
+        return ""
+    prefix, _, value = expect.partition(":")
+    if prefix == "ip":
+        try:
+            return f"ip:{ipaddress.ip_address(value)}"
+        except ValueError:
+            pass
+    elif prefix == "asn" and re.fullmatch(r"AS[0-9]{1,10}", value.upper()):
+        number = int(value[2:])
+        if 1 <= number <= 4294967295:
+            return f"asn:AS{number}"
+    raise ValueError("Укажите ожидаемый выход ip:<адрес> или asn:AS<номер>")
+
+
+def socks_address(address: str) -> tuple[str, int]:
+    host, _, port = address.rpartition(":")
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise ValueError("Адрес SOCKS-канала: хост:порт, порт от 1 до 65535")
+    if host.startswith("[") and host.endswith("]"):
+        host = str(ipaddress.IPv6Address(host[1:-1]))
+    elif not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+        raise ValueError("Адрес SOCKS-канала: домен, IPv4 или IPv6 в квадратных скобках")
+    return host, int(port)
+
+
+def normalize_address(kind: str, address: str) -> str:
+    address = address.strip()
+    if kind == "socks":
+        host, port = socks_address(address)
+        return f"[{host}]:{port}" if ":" in host else f"{host.lower()}:{port}"
+    if kind == "bind":
+        return str(ipaddress.ip_address(address))
+    if address:
+        raise ValueError("Для прямого канала адрес прокси не задаётся")
+    return ""
 
 
 def parse_egress(body: str) -> tuple[str, str, str]:
@@ -97,6 +141,11 @@ def _zone_ip(curl: Curl, route: list[str], errors: list[str]) -> str:
 
 
 def check_egress(curl: Curl, kind: str, address: str, expect: str) -> Egress:
+    if expect:
+        try:
+            expect = normalize_expect(expect)
+        except ValueError as error:
+            return Egress(False, detail=str(error))
     errors: list[str] = []
     route = curl_route(kind, address)
     found = _ask(curl, route, EGRESS_URLS, errors)

@@ -16,6 +16,7 @@ class Stage:
     ok: bool
     seconds: float = 0.0
     detail: str = ""
+    issue: str = ""
 
 
 @dataclass
@@ -52,18 +53,20 @@ class Exec(Protocol):
 
 def classify(reply: Stage, volume: Stage | None, parallel: Stage | None) -> tuple[str, str]:
     if not reply.ok:
+        if reply.issue == "service":
+            return "skipped", "reply"
         return "fail", "reply"
     if volume is not None and not volume.ok:
-        return "degraded", "volume"
+        return "skipped" if volume.issue == "service" else "degraded", "volume"
     if parallel is not None and not parallel.ok:
-        return "degraded", "parallel"
+        return "skipped" if parallel.issue == "service" else "degraded", "parallel"
     return "ok", ""
 
 
 def _int(text: str) -> int:
     try:
         return int(float(text))
-    except ValueError:
+    except (ValueError, OverflowError):
         return 0
 
 
@@ -72,15 +75,20 @@ def reply_stage(ex: Exec, proxy_conf: str, probe: Probe) -> Stage:
                                   probe.reply_url], 20, proxy_conf)
     code = out.strip()
     ok = rc == 0 and code in ("200", "204")
-    return Stage(ok, secs, "" if ok else f"curl rc={rc}, HTTP {code or '—'}: {err.strip()}")
+    issue = "service" if rc == 0 and _int(code) >= 300 else ""
+    return Stage(ok, secs, "" if ok else f"curl rc={rc}, HTTP {code or '—'}: {err.strip()}", issue)
 
 
 def volume_stage(ex: Exec, proxy_conf: str, probe: Probe) -> Stage:
-    rc, out, err, secs = ex.curl(["-sS", "-o", "/dev/null", "-w", "%{size_download}", "--max-time", "20",
+    rc, out, err, secs = ex.curl(["-sS", "-o", "/dev/null", "-w", "%{http_code} %{size_download}", "--max-time", "20",
                                   probe.volume_url], 25, proxy_conf)
-    got = _int(out.strip())
-    ok = rc == 0 and got >= probe.volume_bytes
-    return Stage(ok, secs, "" if ok else f"получено {got} из {probe.volume_bytes} байт, curl rc={rc}: {err.strip()}")
+    code, _, size = out.strip().partition(" ")
+    got = _int(size)
+    ok = rc == 0 and code in ("200", "206") and got >= probe.volume_bytes
+    issue = "service" if _int(code) >= 300 else ""
+    return Stage(ok, secs, "" if ok else
+                 f"HTTP {code or '—'}, получено {got} из {probe.volume_bytes} байт, curl rc={rc}: {err.strip()}",
+                 issue)
 
 
 def parallel_stage(ex: Exec, proxy_conf: str, probe: Probe) -> Stage:
@@ -93,13 +101,14 @@ def parallel_stage(ex: Exec, proxy_conf: str, probe: Probe) -> Stage:
     rc, out, err, secs = ex.curl(args, 30, proxy_conf)
     replies = [line.split() for line in out.splitlines() if line.strip()]
     sizes = [(r[0], _int(r[1])) if len(r) == 2 else ("—", 0) for r in replies]
-    short = [(code, size) for code, size in sizes if size < probe.parallel_bytes]
+    short = [(code, size) for code, size in sizes if code not in ("200", "206") or size < probe.parallel_bytes]
     good = len(replies) - len(short)
     ok = rc == 0 and good == n
     # код короткого ответа отличает отказ сайта (429, 403) от обрыва в пути (000 — ответа не было)
     shorts = "; ".join(f"HTTP {code}, {size} байт" for code, size in short)
     return Stage(ok, secs, "" if ok else f"полностью пришло {good} из {n} параллельных ответов"
-                                         f"{f' (короткие: {shorts})' if shorts else ''}, curl rc={rc}: {err.strip()}")
+                 f"{f' (ошибки: {shorts})' if shorts else ''}, curl rc={rc}: {err.strip()}",
+                 "service" if any(_int(code) >= 300 for code, _ in short) else "")
 
 
 def run_cell(ex: Exec, probe: Probe, client: Client, spec: LinkSpec, kind: str, address: str) -> CellResult:

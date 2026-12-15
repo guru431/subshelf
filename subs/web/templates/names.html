@@ -12,8 +12,11 @@
 {% for key in ["ru", "foreign", "all"] %}<label><input type="radio" name="scope" value="{{ key }}"{% if scope == key %} checked{% endif %}> {{ scope_ru[key] }}</label> {% endfor %}</p>
 <p>{% for s in servers %}<label><input type="checkbox" name="server" value="{{ s.name }}" data-ru="{{ 1 if s.country|upper == 'RU' else 0 }}"{% if s.name in picked %} checked{% endif %}> {{ s.name }}</label> {% endfor %}</p>
 <p class="muted">Каналы: {% for ch in chans %}{{ ch.title }}{% if not loop.last %}, {% endif %}{% endfor %}</p>
+{% if not chans %}<p class="notice">Нет включённых каналов. <a href="{{ P }}/checks/channels">Настроить каналы</a></p>
+{% elif needs_direct %}<p class="notice">Для проверки цели через туннель нужен прямой проводной канал. Добавьте его командой
+<code>subshelf check channels seed --inventory /path/to/channels.json</code> и включите после настройки ожидаемого выхода.</p>{% endif %}
 <p class="muted" id="estimate" data-cells="{{ cost.cells }}" data-seconds="{{ cost.seconds }}" data-mb="{{ cost.mobile_mb }}"></p>
-<button>Проверить</button>
+<button class="primary"{% if not chans or not servers %} disabled{% endif %}>Проверить</button>
 </form>
 <h3>Последние проверки</h3>
 <div class="table-scroll"><table>

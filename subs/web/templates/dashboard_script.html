@@ -1,0 +1,172 @@
+const menus = Array.from(document.querySelectorAll('.action-menu'));
+const interval = document.querySelector('[data-history-interval]');
+if (interval) interval.addEventListener('change', () => {
+  const cutoff = Date.parse(interval.dataset.now) - Number(interval.value) * 3600000;
+  for (const sample of document.querySelectorAll('[data-measured]')) {
+    sample.hidden = interval.value !== '0' && Date.parse(sample.dataset.measured) < cutoff;
+  }
+});
+for (const point of document.querySelectorAll('.history-axis a')) point.addEventListener('click', () => {
+  const measurement = document.querySelector(point.hash);
+  measurement.open = true;
+  measurement.querySelector('summary').focus();
+});
+document.querySelector('dialog[data-open-on-load]')?.showModal();
+for (const field of document.querySelectorAll('[data-preference]')) {
+  const key = field.dataset.preference;
+  field.value = document.documentElement.dataset[key];
+  field.addEventListener('change', () => {
+    localStorage.setItem('subs-' + key, field.value);
+    document.documentElement.dataset[key] = field.value;
+  });
+}
+document.addEventListener('click', event => {
+  for (const menu of menus) {
+    if (menu.open && !menu.contains(event.target)) menu.open = false;
+  }
+  const open = event.target.closest('[data-open-dialog]');
+  if (open) document.getElementById(open.dataset.openDialog).showModal();
+  const copy = event.target.closest('[data-copy]');
+  if (copy) copyLink(copy.dataset.copy);
+});
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape') return;
+  const menu = menus.find(item => item.open && item.contains(document.activeElement));
+  if (menu) {
+    menu.open = false;
+    menu.querySelector('summary').focus();
+  }
+});
+for (const menu of menus) {
+  menu.addEventListener('toggle', () => {
+    if (menu.open) for (const other of menus) if (other !== menu) other.open = false;
+  });
+}
+for (const form of document.querySelectorAll('form[data-confirm]')) {
+  if (!form.hasAttribute('onsubmit')) form.addEventListener('submit', event => {
+    if (!confirm(form.dataset.confirm)) event.preventDefault();
+  });
+}
+for (const form of document.querySelectorAll('form[method=post]')) {
+  form.addEventListener('submit', event => {
+    if (event.defaultPrevented) return;
+    if (form.getAttribute('aria-busy') === 'true') {
+      event.preventDefault();
+      return;
+    }
+    form.setAttribute('aria-busy', 'true');
+    if (event.submitter) event.submitter.classList.add('submitting');
+  });
+}
+addEventListener('pageshow', () => {
+  for (const form of document.querySelectorAll('form[aria-busy]')) form.removeAttribute('aria-busy');
+  for (const button of document.querySelectorAll('.submitting')) button.classList.remove('submitting');
+});
+const progress = document.querySelector('[data-poll-status][data-active="1"]');
+if (progress) {
+  async function pollProgress() {
+    try {
+      const response = await fetch(location.href, {cache:'no-store'});
+      if (response.ok) {
+        const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+        const update = doc.querySelector('[data-poll-status]');
+        if (update) {
+          progress.textContent = update.textContent;
+          if (update.dataset.active !== '1') return;
+        }
+      }
+    } catch (error) {
+      progress.textContent = 'Прогресс недоступен. Повторяем запрос.';
+    }
+    setTimeout(pollProgress, 20000);
+  }
+  setTimeout(pollProgress, 20000);
+}
+for (const details of document.querySelectorAll('[data-show-qr]')) {
+  details.addEventListener('toggle', () => {
+    const img = details.querySelector('img');
+    if (!details.open || img.getAttribute('src')) return;
+    img.src = details.closest('dialog').dataset.qr;
+    img.hidden = false;
+    img.addEventListener('error', () => notify('QR недоступен. Обновите список подписок.'), {once:true});
+  });
+}
+const groupFilter = document.getElementById('group-search');
+if (groupFilter) {
+  const grid = document.getElementById('group-grid');
+  const items = Array.from(grid.children);
+  const fields = ['search', 'status', 'view', 'sort'].map(id => document.getElementById('group-' + id));
+  const defaults = fields.map(field => field.value);
+  function showGroups() {
+    const [query, status, view, sort] = fields.map(field => field.value);
+    const word = query.trim().toLocaleLowerCase('ru');
+    const ordered = sort === 'latest' ? items.slice().sort((a, b) =>
+      b.dataset.published.localeCompare(a.dataset.published)) : items;
+    grid.classList.toggle('group-list', view === 'list');
+    let visible = 0;
+    for (const item of ordered) {
+      const stateOK = !status || (status === 'external' ? item.dataset.external === '1' : item.dataset.state === status);
+      item.hidden = !stateOK || !item.dataset.keywords.toLocaleLowerCase('ru').includes(word);
+      if (!item.hidden) visible++;
+      grid.append(item);
+    }
+    document.getElementById('group-count').textContent = 'Найдено ' + visible + ' из ' + items.length;
+    document.getElementById('group-empty').hidden = visible > 0;
+  }
+  const storageKey = location.pathname + ':group-view';
+  const sessionKey = storageKey + ':session';
+  const stored = JSON.parse(sessionStorage.getItem(sessionKey) || localStorage.getItem(storageKey) || '{}');
+  function selection() { return fields.map(field => field.value); }
+  function saveSession() { sessionStorage.setItem(sessionKey, JSON.stringify({values: selection(), y: scrollY})); }
+  for (const [index, field] of fields.entries()) {
+    if (stored.values) field.value = stored.values[index] ?? defaults[index];
+    field.addEventListener('input', showGroups);
+  }
+  document.getElementById('save-view').addEventListener('click', () => {
+    localStorage.setItem(storageKey, JSON.stringify({values: selection()}));
+    notify('Вид сохранён');
+  });
+  document.getElementById('reset-view').addEventListener('click', () => {
+    fields.forEach((field, index) => { field.value = defaults[index]; });
+    localStorage.removeItem(storageKey);
+    showGroups();
+    saveSession();
+  });
+  addEventListener('pagehide', saveSession);
+  showGroups();
+  if (stored.y) requestAnimationFrame(() => scrollTo(0, stored.y));
+}
+const editor = document.getElementById('group-editor');
+const impact = document.getElementById('group-impact');
+if (editor && impact) {
+  const known = JSON.parse(editor.dataset.known);
+  const [oldServers, oldTransports] = JSON.parse(editor.dataset.original);
+  let suggest = editor.dataset.suggest === '1';
+  function assess() {
+    const servers = Array.from(editor.querySelectorAll('[name=servers]:checked'), x => x.value);
+    const transports = Array.from(editor.querySelectorAll('[name=transports]:checked'), x => x.value);
+    const removed = oldServers.length * oldTransports.length -
+      oldServers.filter(x => servers.includes(x)).length * oldTransports.filter(x => transports.includes(x)).length;
+    const added = servers.length * transports.length - oldServers.length * oldTransports.length + removed;
+    const expected = servers.length * transports.length;
+    const found = servers.reduce((n, s) => n + transports.filter(t => (known[s] || []).includes(t)).length, 0);
+    const unknown = servers.filter(s => !Object.hasOwn(known, s)).length;
+    const inbounds = servers.reduce((n, s) => n + (known[s] || []).length, 0);
+    impact.textContent = [
+      'По снимкам доступны ' + found + ' из ' + expected + ' вариантов, обслуживаемых входов ' + inbounds + '.',
+      unknown ? 'Серверов без снимка: ' + unknown + '.' : '',
+      added || removed ? 'Добавится ' + added + ', исключится ' + removed + '.' : '',
+      removed ? 'Текущая выдача будет снята до новой сборки. Исключение сервера поставит его клиентов в очередь удаления.' : ''
+    ].filter(Boolean).join(' ');
+  }
+  editor.addEventListener('change', event => {
+    if (event.target.name === 'transports') suggest = false;
+    if (suggest && event.target.name === 'servers') {
+      const selected = Array.from(editor.querySelectorAll('[name=servers]:checked'), x => x.value);
+      const keys = new Set(selected.flatMap(server => known[server] || []));
+      for (const field of editor.querySelectorAll('[name=transports]')) field.checked = keys.has(field.value);
+    }
+    assess();
+  });
+  assess();
+}

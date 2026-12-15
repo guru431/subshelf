@@ -36,6 +36,28 @@ def test_legacy_index_is_replaced_with_personal_file(tmp_path):
     assert "other" in (out / INDEX).read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("extension", ["txt", "png"])
+@pytest.mark.parametrize("retain", [False, True])
+def test_export_preserves_modified_files_and_rolls_back_whole_batch(tmp_path, extension, retain):
+    family = ("family", "Family", "A" * 32)
+    export_groups(tmp_path, [family], URL)
+    (tmp_path / f"family.{extension}").write_bytes(b"edited")
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    with pytest.raises(ValueError, match=rf"family\.{extension}"):
+        export_groups(tmp_path, ([family] if retain else []) + [("new", "New", "B" * 32)], URL)
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+def test_export_removes_owned_qr_even_without_owned_text(tmp_path):
+    group = ("family", "Family", "A" * 32)
+    export_groups(tmp_path, [group], URL)
+    (tmp_path / "family.txt").unlink()
+    export_groups(tmp_path, [], URL)
+    assert not (tmp_path / "family.png").exists()
+    export_groups(tmp_path, [("family", "Updated", "B" * 32)], URL)
+    assert "Updated" in (tmp_path / "family.txt").read_text(encoding="utf-8")
+
+
 def test_rejects_working_directory_and_data_tree(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     cfg = from_env({"SUBS_HOME": str(tmp_path)})

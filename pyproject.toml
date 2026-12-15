@@ -20,6 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-timeout>=2.3", "httpx2"]
+browser = ["playwright>=1.49"]
 
 [project.scripts]
 subshelf = "subs.cli:main"

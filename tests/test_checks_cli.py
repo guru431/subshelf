@@ -18,7 +18,7 @@ def seed_args(tmp_path):
     channels = [
         dict(name='home', kind='direct', address='', expect='ip:198.51.100.17', klass='wired', enabled=True),
         dict(name='mts', kind='socks', address='192.0.2.20:43132', expect='asn:AS64496', klass='mobile', enabled=True),
-        dict(name='backup', kind='socks', address='192.0.2.23:34032', expect='asn:', klass='mobile', enabled=False),
+        dict(name='backup', kind='socks', address='192.0.2.23:34032', expect='', klass='mobile', enabled=False),
         dict(name='modem', kind='socks', address='192.0.2.24:34032', expect='asn:AS64496', klass='mobile', enabled=True),
         dict(name='wiredproxy', kind='socks', address='192.0.2.22:43132', expect='asn:AS64497', klass='wired', enabled=True),
         dict(name='him', kind='socks', address='192.0.2.26:43132', expect='ip:198.51.100.158', klass='wired', enabled=True),
@@ -52,7 +52,7 @@ def test_seed_is_idempotent_and_keeps_tr_disabled(home, seed_args, capsys):
     assert list(chans) == ["home", "mts", "backup", "modem", "wiredproxy", "him", "site2"]
     assert not chans["backup"].enabled and chans["wiredproxy"].address == "192.0.2.22:43132"
     tr = {n: (chans[n].kind, chans[n].address, chans[n].expect, chans[n].enabled) for n in ("backup", "modem")}
-    assert tr == {"backup": ("socks", "192.0.2.23:34032", "asn:", False),       # Dante на самом модеме
+    assert tr == {"backup": ("socks", "192.0.2.23:34032", "", False),
                   "modem": ("socks", "192.0.2.24:34032", "asn:AS64496", True)}
     assert "уже есть" in capsys.readouterr().out
 

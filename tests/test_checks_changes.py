@@ -19,11 +19,11 @@ def link(server, transport, **kw):
 
 
 def test_diff_reports_param_change_and_new_link_ignores_name():
-    old = [link("ru01", "xhttp-reality", sni="github.com", sid="1", pbk="P", path="/x"), link("pl01", "ws", path="/w")]
+    old = [link("ru01", "xhttp-reality", sni="xhttp.example.org", sid="1", pbk="P", path="/x"), link("pl01", "ws", path="/w")]
     new = [link("ru01", "xhttp-reality", sni="yastatic.net", sid="1", pbk="P", path="/x"),
            link("pl01", "ws", path="/w").split("#")[0] + "#новое имя", link("pl01", "tcp-tls")]
     assert changes.diff_links(old, new, DOMAINS) == [
-        ("ru01", "xhttp-reality", "sni github.com → yastatic.net"), ("pl01", "tcp-tls", "новая ссылка")]
+        ("ru01", "xhttp-reality", "sni xhttp.example.org → yastatic.net"), ("pl01", "tcp-tls", "новая ссылка")]
 
 
 @pytest.fixture
@@ -46,12 +46,12 @@ def env(tmp_path):
 
 def test_after_sync_enqueues_changed_links_on_all_channels(env):
     cfg, s = env
-    v1 = [link("ru01", "xhttp-reality", sni="github.com", sid="1", pbk="P", path="/x"), link("pl01", "ws", path="/w")]
+    v1 = [link("ru01", "xhttp-reality", sni="xhttp.example.org", sid="1", pbk="P", path="/x"), link("pl01", "ws", path="/w")]
     v2 = [link("ru01", "xhttp-reality", sni="yastatic.net", sid="1", pbk="P", path="/x"), link("pl01", "ws", path="/w")]
     assert changes.after_sync(cfg, s, {"my": (v1, "published")}, T0) is None     # первый раз — только запомнить
     assert changes.after_sync(cfg, s, {"my": (v1, "published")}, T0) is None     # без изменений
     msg = changes.after_sync(cfg, s, {"my": (v2, "published")}, T0)
-    assert "ru01 xhttp-reality: sni github.com → yastatic.net" in msg
+    assert "ru01 xhttp-reality: sni xhttp.example.org → yastatic.net" in msg
     with closing(cdb.connect(cfg.checks_db)) as c:
         [job] = cdb.active_jobs(c)
         assert job["total"] == 4                      # 2 канала × 2 клиента × 1 ссылка

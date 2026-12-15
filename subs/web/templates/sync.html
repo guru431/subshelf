@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Синхронизация{% endblock %}
+{% block heading %}Синхронизация{% endblock %}
+{% block actions %}<a class="button" href="{{ P }}/sync?preview=1">Предпросмотр</a>{% endblock %}
+{% block body %}
+{% if show_preview %}
+<section class="panel"><h2>Прогноз по снимкам</h2>
+<p>Сетевые запросы, изменения реестра, очереди и публикации не выполняются.</p>
+{% for plan in prediction %}<p><a href="{{ P }}/groups/{{ plan.slug }}">{{ plan.slug }}</a> · {{ plan.status }}
+{% if plan.expected is not none %} · {{ plan.built }}/{{ plan.expected }}{% endif %}</p>
+{% for name, at in plan.snapshots.items() %}<p class="muted">{{ name }} · {{ at or 'снимка нет' }}</p>{% endfor %}
+{% if plan.issues %}<ul>{% for issue in plan.issues %}<li>{{ issue }}</li>{% endfor %}</ul>{% endif %}
+{% else %}<p>Включённых групп нет.</p>{% endfor %}
+</section>{% endif %}
+<h2>История запусков</h2>
+{% for run in runs %}<details class="panel"{% if loop.first %} open{% endif %}>
+<summary>{{ run.started_at }} · {{ run.origin }} · {{ 'идёт' if run.status == 'running' else run.status }}
+{% if run.retry_of %} · повтор запуска {{ run.retry_of }}{% endif %}</summary>
+<p>Панели</p><ul>{% for name, state in run.detail.get('servers', {}).items() %}
+<li><a href="{{ P }}/servers#server-{{ name }}">{{ name }}</a> · {{ state }}</li>{% endfor %}</ul>
+<p>Сборка</p><ul>{% for slug, state in run.detail.get('groups', {}).items() %}
+<li><a href="{{ P }}/groups/{{ slug }}">{{ slug }}</a> · {{ state }}</li>{% endfor %}</ul>
+<p>Раздача · {{ run.detail.get('serving', 'ожидается') }}. Экспорт · {{ run.detail.get('export', 'ожидается') }}.</p>
+{% for problem in run.detail.get('problems', []) %}<p class="err">{{ problem }}</p>{% endfor %}
+{% if local_sync and run.finished_at %}<form method="post" action="{{ P }}/sync/retry">
+<button name="run_id" value="{{ run.id }}">Повторить синхронизацию</button></form>{% endif %}
+</details>{% else %}<p>Запусков пока нет.</p>{% endfor %}
+{% endblock %}

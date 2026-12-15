@@ -39,13 +39,44 @@ subshelf import-servers --inventory /path/to/servers.json --creds-dir /path/to/c
 
 Panel TLS certificate verification is enabled by default. Use the certificate's hostname or install your local CA. An existing installation can opt out explicitly with `SUBS_PANEL_VERIFY_TLS=false` when it connects to panels through a trusted private network.
 
-Create a group in the dashboard and choose the servers, transports and optional external HTTPS subscriptions. Run `subshelf sync` as the service user with the service environment. Set a scheduler to run it periodically, for example every 15 minutes. Check the displayed sync status, then open the group's URL in a compatible client. Exported group URLs and QR codes are under `$SUBS_HOME/data/export` by default.
+Create a managed group in the dashboard and choose its servers and published transports. Synchronization maintains one managed client per recognized inbound on each selected server. Changing the list of published transports changes the links in the subscription. Removing a server also queues removal of the group's clients on that server.
+
+To relay an external HTTPS subscription, choose **Внешняя подписка**. The upstream provider manages those nodes. Subshelf keeps its own subscription URL, imports supported links and omits the upstream profile instructions. Automatic link-change checks use a managed group.
+
+Run `subshelf sync` on Linux as the service user with the service environment. Run `subshelf sync --dry-run` to see a forecast based on the saved snapshots. Set a scheduler to run synchronization periodically, for example every 15 minutes. Check the sync history and then open the group's URL in a compatible client. Exported URLs and QR codes are under `$SUBS_HOME/data/export` by default. Export aborts as a batch if a managed file was edited locally or a destination name is occupied.
+
+## Publication results
+
+| Result | Files |
+| --- | --- |
+| Full build | All links and both client variants are published. |
+| At least half the expected links, including exactly 50% | The valid subset replaces the previous files. |
+| Below 50%, or a temporary source failure | The previous complete set can be retained when its servers, transports, token and source are still eligible. |
+| No eligible prior set | Files are removed. Turning off, rotating or deleting a group also removes the old URL. External sources returning HTTP 401, 403, 404 or 410 withdraw the publication. |
+| Serving check failed | Files are already written. The sync reports a serving failure independently of the build. |
+
+`sync` exits with 0 for a full successful run, 1 for an incomplete run with at least one usable publication, or 2 when no publication is available or startup fails. A failed serving check gives 1 when files exist. The importer returns 0 when all selected servers have API tokens, 1 for partial import, and 2 for invalid input or when none are ready.
 
 ## Run checks
 
-The worker uses `curl`, and name checks use `dig` with a local DNS resolver at `127.0.0.1`. Install these tools and the compatible Xray and sing-box binaries before starting checks. `subshelf check install-core CORE VERSION` installs a supported GitHub release with checksum verification. Use `subshelf check set check_core_xray VERSION` or `subshelf check set check_core_sing-box VERSION` to select compatible installed versions for the worker.
+The worker uses `curl`, and name checks use `dig` with a local DNS resolver at `127.0.0.1`. Install these tools and compatible Xray and sing-box binaries before starting checks. On Linux amd64, run `subshelf check install-core xray VERSION` or `subshelf check install-core sing-box VERSION` to download and verify a release. Select the installed version with `subshelf check set check_core_xray VERSION` or `subshelf check set check_core_sing-box VERSION`. Let active checks finish, then restart `subshelf-checks.service`. Each cell records the core version used. Defaults reflect the Happ 4.12.0 and NekoBox 1.4.2 calibration from 2026-10-02. Repeat a local calibration with your deployed versions and routes.
 
-Add channels in the dashboard or seed them from [an example inventory](../examples/channels.json). Seed adds missing channels and preserves existing ones. Choose the group to check with `subshelf check set check_group GROUP_SLUG` and install [the worker unit](../examples/subshelf-checks.service). `subshelf check run` queues a manual check. Schedule `subshelf check schedule wired` and `subshelf check schedule mobile` to queue routine checks.
+Add a SOCKS channel in the dashboard or copy [the example inventory](../examples/channels.json). Replace the sample documentation IP, host and ASN with the actual expected egress (`ip:ADDRESS` or `asn:ASNUMBER`). Run `subshelf check channels seed --inventory /path/to/channels.json`. Both examples start disabled so the sample egress cannot affect results. Enable the configured entry with `subshelf check channels set direct --enable`. Seed adds missing channels and preserves existing ones.
+
+Select an enabled managed group with `subshelf check set check_group GROUP_SLUG`, install [the worker unit](../examples/subshelf-checks.service), and run `subshelf doctor`. A regular probe tests the hostname and port in each published link through the selected channel. The quick address check uses a selected transport's DNS name and a ClientHello. The Reality name test needs a direct wired channel to test the target through a tunnel, and uses the base domain's IPv4 or a configured transport's DNS as a fallback for the separate path test. A dashboard-only setup uses SOCKS and can cover the path test. Seed a direct wired channel to add the target test.
+
+Use the service account and its environment when scheduling. An example in the scheduler's configured timezone (here UTC):
+
+```cron
+CRON_TZ=UTC
+5 * * * * /opt/subshelf/.venv/bin/subshelf check schedule wired
+30 4,16 * * * /opt/subshelf/.venv/bin/subshelf check schedule mobile
+30 3 * * 0 /opt/subshelf/.venv/bin/subshelf check schedule mobile --with-blocked
+```
+
+The weekly pass includes marked cells and uses additional mobile data. Review the shown estimate and the latest cell measurement. After three successful marked measurements Subshelf offers to remove the block mark.
+
+The historical client defaults can be compared with a local capture using `python -m subs.checks.calibrate --help`. Compare one real measurement per supported transport and client before assuming the historical fingerprints apply to an upgraded installation.
 
 Set `SUBS_CHECK_MAIL_TO` and optionally `SUBS_CHECK_MAIL_FROM` and `SUBS_CHECK_DASHBOARD_URL` to send alerts through a local sendmail-compatible MTA. `check_mail_to` and `check_dashboard_url` values set through the CLI take precedence over the corresponding environment defaults.
 

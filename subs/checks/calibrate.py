@@ -1,7 +1,7 @@
 """Калибровка проверки против реального клиента: ClientHello из захвата на сервере.
 
   python -m subs.checks.calibrate traffic --link 'vless://…' --client happ --core-bin PATH [--count 6]
-  python -m subs.checks.calibrate analyze capture.pcap [--sni vtt.node.example.org --sni www.kernel.org]
+  python -m subs.checks.calibrate analyze capture.pcap [--sni vtt.node.example.org --sni tcp.example.org]
 
 traffic — несколько новых соединений через ядро проверки (канал «Дом»); analyze — таблица ClientHello
 из pcap (tcpdump -w): длина, SNI, группы, JA3n (JA3 с отсортированными расширениями — устойчив к

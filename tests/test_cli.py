@@ -96,6 +96,15 @@ def test_import_rejects_duplicate_names_before_reading_credentials(conn, tmp_pat
     assert db.list_servers(conn) == []
 
 
+def test_import_validates_entire_inventory_before_issuing_tokens(conn, tmp_path):
+    cdir = creds(tmp_path, "pl01")
+    invalid = dict(SERVERS[1], name="new")
+    with pytest.raises(ValueError, match="занято"):
+        import_servers(conn, cdir, [SERVERS[0], invalid],
+                       make_token=lambda *_: pytest.fail("token requested before validating inventory"))
+    assert db.list_servers(conn) == []
+
+
 def creds(tmp_path, name, text="server: https://127.0.0.1:43160/sec\nuser: u\npass: p\n"):
     d = tmp_path / "creds" / name / "proxy"
     d.mkdir(parents=True)

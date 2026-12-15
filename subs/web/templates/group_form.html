@@ -6,23 +6,34 @@
 {% block body %}
 <div class="form-panel">
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
-<form method="post" action="{{ P }}/groups/{{ group.slug if group else 'new' }}">
+{% if template and not template.source_url %}<p>Состав скопирован из группы «{{ template.title }}».
+{% if not form.announce and template.announce %}<a href="?template={{ template.slug }}&amp;copy_announce=1">Также скопировать объявление</a>{% endif %}</p>{% endif %}
+{% if not external and not group and not servers|selectattr('enabled')|list %}
+<p class="notice">Для управляемой группы нужен включённый сервер.</p>
+<a class="button primary" href="{{ P }}/servers#add-server">Добавить сервер</a>
+<a class="button" href="{{ P }}/groups/new?external=1">Импортировать внешнюю подписку</a>
+{% else %}
+<form method="post" action="{{ P }}/groups/{{ group.slug if group else 'new' }}" id="group-editor"
+      data-known="{{ known|tojson|forceescape }}"
+      data-suggest="{{ 1 if not group and not template and not error and not external else 0 }}"
+      data-original="{{ ([group.servers, group.transports] if group else [[], []])|tojson|forceescape }}">
   <p><label>Название в приложении (до 25 символов)<br>
     <input type="text" name="title" maxlength="25" value="{{ form.title or '' }}" required></label></p>
   {% if not group %}
-  <p><label>Идентификатор — латиница, цифры, дефис{% if not external %} (часть имён клиентов на серверах, потом не меняется){% endif %}<br>
-    <input type="text" name="slug" pattern="[a-z0-9-]{2,20}" value="{{ form.slug or '' }}" required></label></p>
+  <p><label>Идентификатор (2–20 символов, строчные латинские буквы, цифры и дефис)<br>
+    <input type="text" name="slug" pattern="[a-z0-9\-]{2,20}" value="{{ form.slug or '' }}" required></label></p>
   {% endif %}
   {% if external %}
   <input type="hidden" name="external" value="true">
   <p><label>HTTPS-ссылка внешней подписки<br>
     <input type="password" name="source_url" autocomplete="new-password" maxlength="4096"
            {% if group %}placeholder="Оставьте пустым, чтобы сохранить источник"{% else %}required{% endif %}></label></p>
+  {% if group %}<p class="notice">Смена источника снимает текущую публикацию до успешного импорта. Адрес группы сохраняется.</p>{% endif %}
   {% else %}
   <fieldset><legend>Серверы</legend>
   <div class="choice-grid">{% for s in servers %}
     <label class="cb"><input type="checkbox" name="servers" value="{{ s.name }}" {% if s.name in form.servers %}checked{% endif %} {% if not s.enabled %}disabled{% endif %}>
-      {{ s.name }} <span class="muted">{% if not s.enabled %}выключен{% elif s.last_error %}ошибка{% elif s.snapshot_at %}ok{% else %}не опрошен{% endif %}</span></label>
+      {{ s.name }} <span class="muted">{% if not s.enabled %}выключен{% elif s.name in known %}входов {{ known[s.name]|length }}{% else %}входы неизвестны{% endif %}</span></label>
   {% endfor %}</div>
   </fieldset>
   <fieldset><legend>Протоколы</legend>
@@ -30,10 +41,14 @@
     <label class="cb"><input type="checkbox" name="transports" value="{{ t.key }}" {% if t.key in form.transports %}checked{% endif %}> {{ t.label }}</label>
   {% endfor %}</div>
   </fieldset>
+  <p id="group-impact" class="notice" role="status"></p>
+  <p class="muted">Протоколы задают состав выдачи. Синхронизация обслуживает клиентов группы на всех распознанных входах выбранных серверов.</p>
   {% endif %}
+  <p><label>Метки через запятую<input type="text" name="labels" maxlength="160" value="{{ form.labels or '' }}"></label></p>
   <p><label>Объявление в Happ (до 200 символов, необязательно)<br>
     <input type="text" name="announce" maxlength="200" value="{{ form.announce or '' }}"></label></p>
   <p class="form-actions"><button class="primary">Сохранить группу</button> <a class="button" href="{{ P }}/">Отмена</a></p>
 </form>
+{% endif %}
 </div>
 {% endblock %}

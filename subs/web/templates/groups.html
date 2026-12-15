@@ -1,33 +1,77 @@
 {% extends "base.html" %}
-{% block actions %}<a class="button" href="{{ P }}/groups/new?external=1">Добавить внешнюю подписку</a> <a class="button primary" href="{{ P }}/groups/new">＋ Новая группа</a>{% endblock %}
+{% block actions %}
+<details class="action-menu"><summary class="button primary">Создать</summary><div>
+{% if has_servers %}<a class="button" href="{{ P }}/groups/new">Управляемая группа</a>
+{% else %}<a class="button" href="{{ P }}/servers#add-server">Добавить сервер</a>{% endif %}
+<a class="button" href="{{ P }}/groups/new?external=1">Внешняя подписка</a>
+</div></details>
+{% endblock %}
 {% block body %}
-<div class="stats">
-<div class="stat"><span class="stat-icon">▦</span><div class="stat-label">Всего групп</div><div class="stat-value">{{ rows|length }}</div><div class="stat-detail">Наборы VPN-подключений</div></div>
-<div class="stat"><span class="stat-icon">↗</span><div class="stat-label">Включены</div><div class="stat-value">{{ rows|selectattr('0.enabled')|list|length }}</div><div class="stat-detail">Раздача подписки включена</div></div>
-<div class="stat"><div class="stat-label">Подключение</div><div class="stat-value">Одна ссылка</div><div class="stat-detail">Для Happ, v2RayTun и NekoBox</div></div>
+<p class="muted"><a href="{{ P }}/sync">Синхронизация{% if sync_status %} · {{ sync_status[0].status }} · {{ sync_status[0].started_at }}{% endif %}</a></p>
+{% if rows %}
+<div class="toolbar group-filters">
+<input class="search" type="search" id="group-search" placeholder="Название, сервер или метка" aria-label="Поиск групп">
+<label>Состояние <select id="group-status">
+<option value="">Все</option><option value="ready">Опубликованы</option>
+<option value="pending">Нужны действия</option><option value="off">Выключены</option>
+<option value="external">Внешние подписки</option></select></label>
+<label>Вид <select id="group-view"><option value="cards">Карточки</option><option value="list">Список</option></select></label>
+<label>Порядок <select id="group-sort"><option value="default">По созданию</option><option value="latest">По обновлению</option></select></label>
+<button type="button" id="save-view">Сохранить вид</button><button type="button" id="reset-view">Сбросить</button>
+<span class="muted" id="group-count" aria-live="polite"></span>
 </div>
-<div class="toolbar"><h2>Ваши группы <span class="muted"> / {{ rows|length }}</span></h2>{% if rows %}<input class="search" type="search" data-search placeholder="Найти группу или сервер…" aria-label="Поиск групп">{% endif %}</div>
-<div class="group-grid">
-{% for g, url, qr, badge in rows %}
-<article class="group-card" data-search-item="{{ g.title }} {{ g.slug }} {{ g.servers|join(' ') }}">
-<div class="card-top"><div class="card-avatar" aria-hidden="true">{{ g.title[:1]|upper }}</div><div><div class="card-title">{{ g.title }}</div><div class="muted">{{ g.slug }}</div></div><span class="pill{% if not g.enabled %} off{% endif %}">{{ 'Включена' if g.enabled else 'Выключена' }}</span></div>
-{% if g.source_url %}<div class="card-label">Внешняя подписка</div>
-{% if g.imported_at %}<div class="muted">Последний успешный импорт {{ g.imported_at }}</div>
-<div class="muted">Добавлено {{ g.added }} · исчезло {{ g.removed }} · осталось {{ g.retained }}</div>{% endif %}{% else %}
-<div class="card-label">Серверы · {{ g.servers|length }}</div><div class="chips">{% for s in g.servers %}<span class="chip">{{ s }}</span>{% endfor %}</div>
-<div class="card-label">Протоколы · {{ g.transports|length }}</div><div class="chips">{% for t in g.transports %}<span class="chip">{{ t }}</span>{% endfor %}</div>
 {% endif %}
-<div class="card-label">Ссылка подписки</div><div class="copy-row"><input type="text" id="u-{{ g.slug }}" value="{{ url }}" aria-label="Ссылка подписки {{ g.title }}" readonly><button type="button" onclick="copyLink('u-{{ g.slug }}')">Копировать</button></div>
-<div class="share-row"><details><summary>Показать QR-код</summary>{{ qr|safe }}</details><a href="{{ P }}/groups/{{ g.slug }}/qr.png" download>Скачать PNG ↗</a></div>
-<div class="card-status">{{ g.status or "Ещё не собиралась" }}<div class="muted">{{ g.published_at or "Ожидает первой синхронизации" }}</div>{% if badge %}<div class="muted">проверка: {{ badge }}</div>{% endif %}</div>
-<div class="card-bottom"><a class="button" href="{{ P }}/groups/{{ g.slug }}">Изменить группу</a><details class="card-menu"><summary aria-label="Действия с группой {{ g.title }}">Действия ···</summary><div>
-<form method="post" action="{{ P }}/groups/{{ g.slug }}/toggle"><button>{{ "Выключить" if g.enabled else "Включить" }}</button></form>
-<form method="post" action="{{ P }}/groups/{{ g.slug }}/rotate" onsubmit="return confirm('{% if g.source_url %}Старая ссылка перестанет открываться. Уже импортированные узлы сохранятся на устройствах.{% else %}Новую ссылку нужно будет раздать группе. Проверить отзыв старого ключа по серверам можно на странице «Отзыв доступа».{% endif %} Продолжить?')"><button>Перевыпустить</button></form>
-<form method="post" action="{{ P }}/groups/{{ g.slug }}/delete" onsubmit="return confirm('Группа будет удалена. {% if g.source_url %}Уже импортированные узлы сохранятся на устройствах.{% else %}Проверить отзыв её ключа по серверам можно на странице «Отзыв доступа».{% endif %} Продолжить?')"><button class="danger">Удалить группу</button></form>
+<div class="group-grid" id="group-grid">
+{% for g, url, ready, state, badge in rows %}
+<article class="group-card" data-group="{{ g.slug }}" data-keywords="{{ g.title }} {{ g.slug }} {{ g.servers|join(' ') }} {{ g.labels }}"
+         data-state="{{ state }}" data-external="{{ 1 if g.source_url else 0 }}" data-published="{{ g.published_at or '' }}">
+<div class="card-top"><div><h2 class="card-title">{{ g.title }}</h2><div class="muted">{{ g.slug }}</div></div>
+<span class="pill {{ 'off' if state == 'off' else 'error' if state == 'pending' else '' }}">
+{{ 'Выключена' if state == 'off' else 'Опубликована' if state == 'ready' else 'Нужны действия' }}</span></div>
+<div class="card-status">
+{% if g.source_url %}<div>Внешняя подписка</div>
+{% if g.imported_at %}<div class="muted">Уникальные узлы · добавлено {{ g.added }} · исчезло {{ g.removed }} · осталось {{ g.retained }}</div>{% endif %}
+<a href="{{ P }}/groups/{{ g.slug }}/imports">Сравнить импорты</a>
+{% else %}<div>{{ g.servers|join(', ') }} · {{ g.transports|length }} протоколов</div>{% endif %}
+{% if g.labels %}<div class="muted">Метки · {{ g.labels }}</div>{% endif %}
+{% if ready %}<div>{{ g.status }}{% if g.published_at %} · последняя сборка <time datetime="{{ g.published_at }}">{{ ages[g.slug] }}</time>{% endif %}</div>
+{% if g.live_scope and g.live_scope|length != g.servers|length * g.transports|length %}
+<details><summary>Состав текущей выдачи</summary>
+<p>Запрошены {{ g.servers | join(', ') }} · {{ g.transports | join(', ') }}</p>
+<ul>{% for server, transport in g.live_scope %}<li>{{ server }} · {{ transport }}</li>{% endfor %}</ul></details>{% endif %}
+{% elif g.enabled %}<div>{{ 'Изменения ожидают синхронизации' if g.status == 'pending' else g.status or 'Ожидает первой синхронизации' }}</div>
+{% else %}<div>Раздача остановлена.</div>{% endif %}
+{% if badge %}<div class="muted">{{ badge }}</div>{% endif %}
+</div>
+<div class="card-bottom">
+{% if ready %}
+<button type="button" class="primary" data-open-dialog="share-{{ g.slug }}">Поделиться</button>
+<dialog id="share-{{ g.slug }}" data-qr="{{ P }}/groups/{{ g.slug }}/qr.png?inline=1&amp;version={{ version(g.token) }}" aria-labelledby="share-title-{{ g.slug }}">
+<h2 id="share-title-{{ g.slug }}">{{ g.title }}</h2>
+{% if state == 'pending' %}<p class="notice">Выдача требует проверки. Текущее состояние · {{ g.status or 'неизвестно' }}.</p>{% endif %}
+<label>Ссылка подписки<input type="text" id="u-{{ g.slug }}" value="{{ url }}" readonly></label>
+<p><button class="primary" type="button" data-copy="u-{{ g.slug }}">Копировать ссылку</button>
+<a class="button" href="{{ P }}/groups/{{ g.slug }}/qr.png" download>Скачать PNG</a></p>
+<details data-show-qr><summary>Показать QR-код</summary><img alt="QR-код подписки {{ g.title }}" hidden></details>
+<p role="status" data-dialog-status hidden></p>
+<form method="dialog"><button>Закрыть</button></form>
+</dialog>
+{% elif g.enabled and g.status %}<a class="button primary" href="{{ P }}/servers#sync-problems">Разобрать ошибку</a>{% endif %}
+<a class="button" href="{{ P }}/groups/{{ g.slug }}">Изменить</a>
+<details class="card-menu action-menu"><summary class="button" aria-label="Действия с группой {{ g.title }}">Ещё</summary><div>
+{% if not g.source_url %}<a class="button" href="{{ P }}/groups/new?template={{ g.slug }}">Создать по образцу</a>{% endif %}
+<form method="post" action="{{ P }}/groups/{{ g.slug }}/toggle">
+<input type="hidden" name="enabled" value="{{ 0 if g.enabled else 1 }}"><button>{{ "Приостановить раздачу" if g.enabled else "Возобновить раздачу" }}</button></form>
+<form method="post" action="{{ P }}/groups/{{ g.slug }}/rotate" data-confirm="Перевыпустить ссылку группы «{{ g.title }}»? Её потребуется раздать заново."><button>Перевыпустить ссылку</button></form>
+<form method="post" action="{{ P }}/groups/{{ g.slug }}/delete" data-confirm="Удалить группу «{{ g.title }}»? Отзыв ключа управляемой группы можно проверить в журнале."><button class="danger">Удалить группу</button></form>
 </div></details></div>
 </article>
-{% else %}<div class="empty-state"><div class="empty-icon">▦</div><h2>Начните с первой группы</h2><p>Выберите серверы и протоколы — и получите одну ссылку для подключения.</p><a class="button primary" href="{{ P }}/groups/new">Создать группу</a></div>{% endfor %}
+{% else %}
+<div class="empty-state"><h2>Подписок пока нет</h2>
+{% if has_servers %}<a class="button primary" href="{{ P }}/groups/new">Создать группу</a>
+{% else %}<a class="button primary" href="{{ P }}/servers#add-server">Добавить сервер</a>{% endif %}
+<a class="button" href="{{ P }}/groups/new?external=1">Импортировать внешнюю подписку</a></div>
+{% endfor %}
 </div>
-<div id="search-empty" class="empty-state" hidden>Группы не найдены. Попробуйте другое название или имя сервера.</div>
-{% if rows %}<p class="notice" style="margin-top:24px">Выключение останавливает раздачу подписки. Уже настроенные устройства продолжают работать. Доступ к управляемым серверам можно отозвать перевыпуском или удалением группы.</p>{% endif %}
+<p class="notice" id="group-empty" hidden>Группы с такими фильтрами отсутствуют.</p>
 {% endblock %}

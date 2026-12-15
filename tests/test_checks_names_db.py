@@ -65,7 +65,7 @@ def test_requeue_running_and_abandon(c):
 
 
 def test_delete_channel_refuses_with_queued_name_cells(c):
-    cdb.upsert_channel(c, cdb.Channel("modem", "modem", "socks", "192.0.2.24:34032", "asn:AS25159", "mobile"))
+    cdb.upsert_channel(c, cdb.Channel("modem", "modem", "socks", "192.0.2.24:34032", "asn:AS64499", "mobile"))
     cdb.create_name_test(c, ["a.ru"], ["ru01"], "ru", {}, [("dpi", "modem", "ru01", "a.ru")], T0)
     with pytest.raises(ValueError, match="проверяется"):
         cdb.delete_channel(c, "modem")

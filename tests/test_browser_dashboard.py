@@ -1,0 +1,113 @@
+"""Локальный прогон Chromium. Выбирается через pytest -m integration."""
+from __future__ import annotations
+
+import os
+import re
+import socket
+from contextlib import closing
+from threading import Thread
+
+import pytest
+import uvicorn
+
+from factory import check_channels
+from subs import db, webauth
+from subs.checks import db as cdb
+from subs.checks.runner import CellResult
+from subs.config import from_env
+from subs.publish import render_body
+from subs.transports import TRANSPORTS
+from subs.web.app import create_app
+
+NOW = "2026-12-15T12:00:00"
+
+
+@pytest.mark.integration
+def test_dashboard_chromium(tmp_path, monkeypatch):
+    browser_api = pytest.importorskip("playwright.sync_api")
+    cfg = from_env({"SUBS_HOME": str(tmp_path)})
+    cfg.db.parent.mkdir()
+    monkeypatch.setattr(webauth, "ITERATIONS", 1000)
+    webauth.set_password(cfg.web_auth, "admin", "local-browser-test")
+    with closing(db.connect(cfg.db)) as conn:
+        for name in ("pl01", "de02"):
+            db.upsert_server(conn, db.Server(name, "https://panel.example.org", "test-token",
+                                             f"{name}.example.org", "PL"))
+        group = db.create_group(conn, "my", "Подписка для теста", ["pl01", "de02"],
+                                [transport.key for transport in TRANSPORTS], "", NOW)
+        db.set_group_status(conn, group.slug, "published 16/16", NOW)
+        conn.commit()
+        cfg.pub_dir.mkdir()
+        body = render_body([f"vless://{group.uuid}@{transport.host}.{name}.example.org:443"
+                            for name in ("pl01", "de02") for transport in TRANSPORTS])
+        for suffix in ("", ".nb"):
+            (cfg.pub_dir / (group.token + suffix)).write_text(body)
+    with closing(cdb.connect(cfg.checks_db)) as conn:
+        cdb.seed_channels(conn, check_channels())
+        cell = ("mts", "happ", "pl01", "tcp-tls")
+        result = cdb.save_result(conn, None, "manual", cell, CellResult("fail", "link"), NOW)
+        cdb.put_state(conn, cell, status="fail", since=NOW, last_at=NOW, last_result=result, reason="manual")
+        cdb.save_channel_run(conn, "mts", True, "192.0.2.1", "AS64496", "", "", {}, NOW)
+        cdb.create_job(conn, "manual", "фоновая проверка", [("home", "happ", "pl01", "tcp-tls")], NOW)
+    app = create_app(cfg, trigger_sync=lambda: None, now=lambda: NOW)
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        origin = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        server_thread = Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        server_thread.start()
+        try:
+            with browser_api.sync_playwright() as playwright:
+                options = {"executable_path": executable} if (executable := os.environ.get("SUBS_TEST_CHROMIUM")) else {}
+                with playwright.chromium.launch(**options) as browser:
+                    page = browser.new_page(http_credentials={"username": "admin", "password": "local-browser-test"})
+                    page.goto(origin)
+                    for width, height in ((320, 844), (390, 844), (1024, 520), (1440, 900)):
+                        page.set_viewport_size({"width": width, "height": height})
+                        share = page.get_by_role("button", name="Поделиться")
+                        assert share.is_visible() and share.bounding_box()["y"] < height
+                        if width <= 390:
+                            page.locator(".mobile-nav summary").click()
+                        page.get_by_role("link", name="Настройки", exact=True).click()
+                        page.locator("[data-preference=theme]").select_option("dark")
+                        assert page.locator("html").get_attribute("data-theme") == "dark"
+                        assert page.locator("body").evaluate("(body) => getComputedStyle(body).backgroundColor") == "rgb(24, 27, 37)"
+                        page.locator("[data-preference=theme]").select_option("light")
+                        page.goto(origin)
+                    page.get_by_role("button", name="Поделиться").focus()
+                    page.keyboard.press("Enter")
+                    dialog = page.get_by_role("dialog")
+                    assert dialog.is_visible()
+                    assert not dialog.locator("img").get_attribute("src")
+                    with page.expect_response(re.compile(r"/qr\.png\?inline=1")) as qr:
+                        dialog.get_by_text("Показать QR-код").click()
+                    assert qr.value.ok
+                    page.keyboard.press("Escape")
+                    assert not dialog.is_visible()
+                    for path in ("/servers", "/revocations", "/checks/channels", "/checks/names", "/sync"):
+                        assert page.goto(origin + path).ok
+                    page.goto(origin + "/groups/new")
+                    slug = page.locator("[name=slug]")
+                    for value, valid in (("bad space", False), ("UP", False), ("a-b", True), ("a", False), ("a" * 20, True)):
+                        slug.fill(value)
+                        assert slug.evaluate("(input) => input.checkValidity()") == valid
+                    page.clock.install()
+                    page.goto(origin + "/checks?problems=1&channel=mts&client=happ")
+                    assert page.locator("[data-row]").count() == 1
+                    page.get_by_text("Стартовая разметка", exact=False).click()
+                    comment = page.locator("[name=comment]")
+                    comment.fill("Незавершённая разметка")
+                    for _ in range(2):
+                        with page.expect_response(lambda response: response.request.resource_type == "fetch"):
+                            page.clock.run_for(21000)
+                    assert comment.input_value() == "Незавершённая разметка"
+                    assert comment.evaluate("(field) => field === document.activeElement")
+                    page.on("dialog", lambda prompt: prompt.accept())
+                    page.get_by_role("button", name="Проверить показанное (1)").click()
+                    browser_api.expect(page.get_by_text("ячее", exact=False).first).to_be_visible()
+                    with closing(cdb.connect(cfg.checks_db)) as conn:
+                        taken = cdb.take_cells(conn, "mts")
+                        assert [row.cell for row in taken] == [cell]
+        finally:
+            server.should_exit = True
+            server_thread.join(10)

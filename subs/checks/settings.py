@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
+from string import Formatter
+from urllib.parse import urlsplit
 
 from .. import db as sdb
 
 DEFAULTS: dict[str, str] = {
-    "check_group": "my",                    # группа, ссылки которой проверяются (_My — самая полная)
-    "check_core_xray": "26.7.28",           # как в Happ 4.12.0; калибровка 2026-10-02 (README, «Калибровка»)
+    "check_group": "my",                    # выберите управляемую группу своей установки
+    "check_core_xray": "26.7.28",           # историческая калибровка для Happ 4.12.0
     "check_core_sing-box": "1.12.19",       # как в NekoBox 1.4.2
     "check_ua_happ": "Happ/4.12.0/Android",
     "check_ua_nekobox": "NekoBox/Android/1.4.2 (Prefer ClashMeta Format)",
@@ -22,6 +25,8 @@ DEFAULTS: dict[str, str] = {
     "check_calibration": "",
 }
 ENV_DEFAULTS = {"check_mail_to": "SUBS_CHECK_MAIL_TO", "check_dashboard_url": "SUBS_CHECK_DASHBOARD_URL"}
+PROBE_LIMITS = {"check_volume_bytes": 4 * 1024 * 1024, "check_parallel_bytes": 1024 * 1024,
+                "check_parallel_n": 32}
 
 
 @dataclass(frozen=True)
@@ -45,14 +50,43 @@ def get(conn, key: str) -> str:
 def put(conn, key: str, value: str) -> None:
     if key not in DEFAULTS:
         raise ValueError(f"нет такой настройки проверок: {key} (есть: {', '.join(sorted(DEFAULTS))})")
-    sdb.set_setting(conn, key, value)
+    sdb.set_setting(conn, key, validate(key, value))
+
+
+def validate(key: str, value: str) -> str:
+    if key in PROBE_LIMITS:
+        limit = PROBE_LIMITS[key]
+        if not re.fullmatch(r"[0-9]{1,8}", value) or not 1 <= int(value) <= limit:
+            raise ValueError(f"{key}: целое число от 1 до {limit}")
+        return str(int(value))
+    if key in {"check_download_url", "check_reply_url"}:
+        try:
+            if key == "check_download_url":
+                fields = [(name, spec, conv) for _, name, spec, conv in Formatter().parse(value)
+                          if name is not None]
+                if fields != [("n", "", None)]:
+                    raise ValueError
+                url = value.format(n=1)
+            else:
+                url = value
+            parts = urlsplit(url)
+            if parts.scheme not in {"https", "http"} or not parts.hostname or parts.port == 0 or parts.username:
+                raise ValueError
+            if any(c.isspace() or c in "\\{}" for c in url):
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"{key}: укажите HTTP(S)-адрес"
+                             + (" с параметром {n}" if key == "check_download_url" else "")) from None
+    return value
 
 
 def probe(conn) -> Probe:
-    url = get(conn, "check_download_url")
-    volume, parallel = int(get(conn, "check_volume_bytes")), int(get(conn, "check_parallel_bytes"))
-    return Probe(get(conn, "check_reply_url"), url.format(n=volume), volume, url.format(n=parallel), parallel,
-                 int(get(conn, "check_parallel_n")))
+    values = {key: validate(key, get(conn, key))
+              for key in (*PROBE_LIMITS, "check_download_url", "check_reply_url")}
+    url = values["check_download_url"]
+    volume, parallel = int(values["check_volume_bytes"]), int(values["check_parallel_bytes"])
+    return Probe(values["check_reply_url"], url.format(n=volume), volume, url.format(n=parallel), parallel,
+                 int(values["check_parallel_n"]))
 
 
 def core_versions(conn) -> dict[str, str]:

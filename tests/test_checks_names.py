@@ -24,7 +24,7 @@ def test_normalize_names_takes_pasted_urls_and_dedupes():
     assert names.normalize_names(text) == ["strm.yandex.ru", "ya.ru", "mail.ru", "api-maps.yandex.ru"]
 
 
-@pytest.mark.parametrize("bad", ["localhost", "1.2.3.4", "-a.ru", "a_b.ru", "ya..ru", "[::1]", "a.123"])
+@pytest.mark.parametrize("bad", ["localhost", "192.0.2.4", "-a.ru", "a_b.ru", "ya..ru", "[::1]", "a.123"])
 def test_normalize_names_rejects_non_hostnames(bad):
     with pytest.raises(ValueError, match="не имя хоста"):
         names.normalize_names(f"ya.ru\n{bad}")
@@ -88,19 +88,19 @@ def test_run_dpi_ok_one_connection_socks5_and_resolve():
 @pytest.mark.parametrize("rc,status", [(28, "blocked"), (35, "reset"), (56, "reset"), (7, "skipped"),
                                        (97, "skipped")])
 def test_run_dpi_handshake_failures(rc, status):
-    res = names.run_dpi(fake_curl(handshake=(rc, "", "boom")), "direct", "", "yastatic.net", "1.2.3.4")
+    res = names.run_dpi(fake_curl(handshake=(rc, "", "boom")), "direct", "", "yastatic.net", "192.0.2.4")
     assert res.status == status and f"rc={rc}" in res.detail
 
 
 def test_run_dpi_volume_cut_is_frozen():
     def cut(n):
         return 56, "404 280 1\n" * 40 + "000 0 0\n", "Recv failure"
-    res = names.run_dpi(fake_curl(volume=cut), "direct", "", "a.ru", "1.2.3.4")
+    res = names.run_dpi(fake_curl(volume=cut), "direct", "", "a.ru", "192.0.2.4")
     assert res.status == "frozen" and "ответов 40 из" in res.detail
 
 
 def test_run_dpi_empty_body_cannot_measure_volume():
-    res = names.run_dpi(fake_curl(handshake=(0, "204 0", "")), "direct", "", "a.ru", "1.2.3.4")
+    res = names.run_dpi(fake_curl(handshake=(0, "204 0", "")), "direct", "", "a.ru", "192.0.2.4")
     assert res.status == "skipped" and "объём не измерить" in res.detail
 
 
@@ -212,16 +212,16 @@ def lookup(a=None, wl=frozenset({"ya.ru"})):
 
     def txt(q):
         return ['"13238 | 37.9.64.0/21 | RU"'] if "origin" in q else ['"13238 | RU | ripencc | 2004 | YANDEX, RU"']
-    return names.Lookup(a=a or (lambda n: ["37.9.64.225"]), txt=txt, whitelist=whitelist)
+    return names.Lookup(a=a or (lambda n: ["198.51.100.27"]), txt=txt, whitelist=whitelist)
 
 
 def test_gather_info_asn_rule_rpz_and_failures():
-    info = names.gather_info(["ya.ru", "mc.yandex.ru", "github.com"], [],
-                             lookup(a=lambda n: ["10.0.0.27"] if n == "mc.yandex.ru" else ["37.9.64.225"]), True)
+    info = names.gather_info(["ya.ru", "mc.yandex.ru", "xhttp.example.org"], [],
+                             lookup(a=lambda n: ["10.0.0.27"] if n == "mc.yandex.ru" else ["198.51.100.27"]), True)
     assert (info["ya.ru"]["asn"], info["ya.ru"]["as_name"], info["ya.ru"]["rule_ok"]) == ("AS13238", "YANDEX", True)
     assert info["ya.ru"]["whitelist"] == "да" and info["ya.ru"]["rpz"] is False
     assert info["mc.yandex.ru"]["rpz"] is True and info["mc.yandex.ru"]["asn"] == "?"
-    assert info["github.com"]["rule_ok"] is False                         # не .ru
+    assert info["xhttp.example.org"]["rule_ok"] is False                         # не .ru
     broken = names.gather_info(["a.ru"], [], lookup(a=lambda n: 1 / 0, wl=None), False)
     assert broken["a.ru"]["whitelist"] == "?" and broken["a.ru"]["rpz"] is None and broken["a.ru"]["rule_ok"] is None
 
@@ -284,7 +284,7 @@ def test_run_dpi_volume_timeout_is_not_freeze():
         if not stdin:
             return 0, "302 331", "", 0.2
         return 28, "", "curl не уложился в 105 с", 105.0
-    res = names.run_dpi(curl, "direct", "", "a.ru", "1.2.3.4")
+    res = names.run_dpi(curl, "direct", "", "a.ru", "192.0.2.4")
     assert res.status == "skipped" and "объём не измерен" in res.detail
     vol, timeout = calls[1]
     assert "--fail-early" in vol and vol[vol.index("--max-time") + 1] == "10" and timeout > 75
@@ -302,9 +302,9 @@ def test_run_dpi_counts_bytes_of_first_connection():
                 return 0, "302 331", "", 0.2
             return 0, keepalive_out(first, stdin.count("url = ")), "", 3.0
         return curl
-    ok = names.run_dpi(curl_for(101), "direct", "", "a.ru", "1.2.3.4")     # Apache: MaxKeepAliveRequests 100
+    ok = names.run_dpi(curl_for(101), "direct", "", "a.ru", "192.0.2.4")     # Apache: MaxKeepAliveRequests 100
     assert ok.status == "ok" and "в первом 32 КБ" in ok.detail
-    short = names.run_dpi(curl_for(50), "direct", "", "a.ru", "1.2.3.4")
+    short = names.run_dpi(curl_for(50), "direct", "", "a.ru", "192.0.2.4")
     assert short.status == "skipped" and "после 16 КБ" in short.detail
 
 
@@ -314,7 +314,7 @@ def test_gather_info_stops_lookups_after_budget():
     def a(n):
         calls.append(n)
         t["now"] += 8.0
-        return ["37.9.64.225"]
+        return ["198.51.100.27"]
     info = names.gather_info(["a.ru", "b.ru", "c.ru", "d.ru"], [], lookup(a=a), False, budget=20.0,
                              clock=lambda: t["now"])
     assert info["a.ru"]["asn"] == "AS13238" and info["d.ru"]["asn"] == "?" and "d.ru" not in calls

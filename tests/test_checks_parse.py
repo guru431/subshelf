@@ -17,10 +17,10 @@ def link(transport, **kw):
 
 
 def test_reality_link_params_come_back_exactly():
-    s = parse_vless(link("tcp-reality", sni="www.kernel.org", sid="19411945", pbk="PBK"))
+    s = parse_vless(link("tcp-reality", sni="tcp.example.org", sid="19411945", pbk="PBK"))
     assert (s.uuid, s.host, s.port) == (U, "vtr." + D, 443)
     assert s.params == {"type": "tcp", "flow": "xtls-rprx-vision", "security": "reality",
-                        "pbk": "PBK", "sni": "www.kernel.org", "sid": "19411945"}
+                        "pbk": "PBK", "sni": "tcp.example.org", "sid": "19411945"}
     assert s.network == "tcp" and s.security == "reality" and s.unknown() == []
 
 

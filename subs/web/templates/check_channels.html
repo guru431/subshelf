@@ -1,44 +1,62 @@
 {% extends "base.html" %}
 {% block title %}Каналы проверок{% endblock %}
 {% block heading %}Каналы проверок{% endblock %}
-{% block description %}Точки выхода в интернет для проверки доступности подключений.{% endblock %}
-{% block actions %}<a class="button primary" href="#add-channel">＋ Добавить канал</a>{% endblock %}
+{% block actions %}<a class="button primary" href="#add-channel">Добавить канал</a>{% endblock %}
 {% block body %}
-{% if msg %}<p class="msg">{{ msg }}</p>{% endif %}
-<div class="table-scroll"><table>
-<tr><th>Название</th><th>Имя</th><th>Вид</th><th>Адрес</th><th>Ожидаемый выход</th><th>Класс</th><th>Состояние</th><th>Последний прогон</th><th>Адреса серверов</th><th></th></tr>
-{% for ch in chans %}<tr><td><b>{{ ch.title }}</b>{% if ch.note %}<div class="muted">{{ ch.note }}</div>{% endif %}</td>
-<td><code>{{ ch.name }}</code></td><td>{{ ch.kind }}</td><td>{{ ch.address or "—" }}</td><td>{{ ch.expect or "—" }}</td>
-<td>{{ "мобильный" if ch.klass == "mobile" else "проводной" }}</td>
-<td>{{ "включён" if ch.enabled else "выключен" }} · алерты {{ "выключены" if ch.alerts_off else "включены" if ch.alerts_on else "ещё нет" }}
-<form method="post" action="{{ P }}/checks/channels/{{ ch.name }}/alerts">
-{% if ch.alerts_off %}
-<button name="state" value="on" title="Снять запрет на письма, сохранив льготный период">Включить письма</button>
-{% else %}
-<button name="state" value="off" title="Отключить письма по этому каналу">Выключить письма</button>
-{% endif %}
-</form></td>
-<td class="muted">{{ runs.get(ch.name, "ещё не проверялся") }}</td>
-<td class="muted">{{ reaches.get(ch.name, "адреса не проверялись") }}
-<form method="post" action="{{ P }}/checks/channels/{{ ch.name }}/reach">
-<button title="соединение и ClientHello до каждого сервера группы: ~15 с, без ядер и подписки">Проверить адреса</button></form></td>
-<td>{% if ch.kind == "socks" %}<form method="post" action="{{ P }}/checks/channels/{{ ch.name }}/delete">
-<label title="вместе с результатами, отметками и историей"><input type="checkbox" name="confirm" value="1" required> удалить со всей историей</label> <button>Удалить</button></form>{% endif %}</td></tr>
-{% endfor %}
-</table></div>
-<p class="muted">Удаляются только socks-каналы и только когда у них нет ячеек в очереди. Остальные параметры каналов меняются командой <code>subs check channels set</code>.</p>
-<div class="form-panel" id="add-channel"><h2>Новый SOCKS-канал</h2>
-<form method="post" action="{{ P }}/checks/channels">
-<table>
-<tr><th><label for="channel-title">Название</label></th><td><input id="channel-title" type="text" name="title" placeholder="как в матрице, например «Дача»" required></td></tr>
-<tr><th><label for="channel-name">Имя</label></th><td><input id="channel-name" type="text" name="name" placeholder="латиница: dacha (a–z, 0–9, _ и -, до 20 знаков)" pattern="[a-z0-9_\-]{1,20}" required></td></tr>
-<tr><th><label for="channel-address">Адрес socks</label></th><td><input id="channel-address" type="text" name="address" placeholder="proxy.example.org:1080" required></td></tr>
-<tr><th>Класс</th><td><label><input type="radio" name="klass" value="wired" checked> проводной — {{ next_run.wired }}</label><br>
-<label><input type="radio" name="klass" value="mobile"> мобильный (трафик SIM) — {{ next_run.mobile }}</label></td></tr>
-<tr><th><label for="channel-expect">Ожидаемый выход</label></th><td><input id="channel-expect" type="text" name="expect" placeholder="ip:192.0.2.10 или asn:AS64496; пусто — определить через этот socks">
-<div class="muted">Пусто — выход проверяется сразу (до 30 с): у проводного канала запоминается адрес, у мобильного — AS оператора. Не удалось — канал не заводится.</div></td></tr>
-</table>
-<button class="primary">Добавить канал</button>
-</form>
+{% if msg %}<p class="msg" role="status">{{ msg }}</p>{% endif %}
+{% for ch in chans %}
+{% set values = draft if editing == ch.name else ch %}
+{% set configured, grace, pending, last = notices[ch.name] %}
+<article class="panel" id="channel-{{ ch.name }}">
+<div class="toolbar"><h2>{{ ch.title }} <code>{{ ch.name }}</code></h2>
+<span class="pill{{ ' off' if not ch.enabled else '' }}">{{ "Включён" if ch.enabled else "Выключен" }}</span></div>
+<p>{{ ch.kind }} · {{ ch.address or "без прокси" }} · выход {{ ch.expect or "не задан" }}
+ · {{ "мобильный" if ch.klass == "mobile" else "проводной" }}</p>
+{% if ch.note %}<p class="muted">{{ ch.note }}</p>{% endif %}
+<p>{{ runs.get(ch.name, "ещё не проверялся") }} · {{ reaches[ch.name] }}</p>
+<div class="form-actions"><form method="post" action="{{ P }}/checks/channels/{{ ch.name }}/reach"><button>Проверить адреса</button></form></div>
+<button type="button" data-open-dialog="edit-channel-{{ ch.name }}">Изменить {{ ch.title }}</button>
+<dialog class="editor-sheet" id="edit-channel-{{ ch.name }}" aria-labelledby="edit-channel-title-{{ ch.name }}"
+        {% if editing == ch.name %}data-open-on-load{% endif %}>
+<h2 id="edit-channel-title-{{ ch.name }}">Изменить {{ ch.title }}</h2>
+{% if editing == ch.name and error %}<p class="err" role="alert">{{ error }}</p>{% endif %}
+<form method="post" action="{{ P }}/checks/channels/{{ ch.name }}/edit">
+<div class="field-grid">
+<label>Название<input name="title" type="text" value="{{ values.title }}" required></label>
+<label>Вид <select name="kind">{% for kind in ['direct','socks','bind'] %}<option{% if values.kind == kind %} selected{% endif %}>{{ kind }}</option>{% endfor %}</select></label>
+<label>Адрес<input name="address" type="text" value="{{ values.address }}"></label>
+<label>Ожидаемый выход<input name="expect" type="text" value="{{ values.expect }}"></label>
+<label>Класс <select name="klass"><option value="wired"{% if values.klass == 'wired' %} selected{% endif %}>Проводной</option><option value="mobile"{% if values.klass == 'mobile' %} selected{% endif %}>Мобильный</option></select></label>
+<label>Заметка<input name="note" type="text" value="{{ values.note }}"></label>
 </div>
+<label><input type="checkbox" name="enabled" value="true"{% if values.enabled %} checked{% endif %}> Включён</label>
+<p><button class="primary">Сохранить</button></p></form>
+<form method="dialog"><button>Закрыть</button></form></dialog>
+<details><summary>Уведомления</summary>
+<p>{% if ch.alerts_off %}Письма запрещены{% elif not mail %}Получатель не настроен{% elif grace %}Льготный период до {{ grace }}
+{% elif not ch.alerts_on and not ch.first_run_at %}Льготный период начнётся после первой проверки{% elif configured %}Письма включены{% endif %}
+ · ожидают {{ pending }} · последняя доставка {{ last or "отсутствует" }}</p>
+<form method="post" action="{{ P }}/checks/channels/{{ ch.name }}/alerts">
+<button name="state" value="{{ 'on' if ch.alerts_off else 'off' }}">{{ 'Включить письма' if ch.alerts_off else 'Выключить письма' }}</button></form>
+<a href="{{ P }}/settings?preview_mail=1#mail">Предпросмотр сводки</a>
+</details>
+{% if ch.kind == "socks" %}<details><summary>Удаление канала</summary>
+<form method="post" action="{{ P }}/checks/channels/{{ ch.name }}/delete">
+<label><input type="checkbox" name="confirm" value="1" required>Удалить {{ ch.title }} с измерениями и отметками</label>
+<button class="danger">Удалить</button></form></details>{% endif %}
+</article>
+{% endfor %}
+<div class="form-panel" id="add-channel"><h2>Новый SOCKS-канал</h2>
+{% if error and not editing %}<p class="err" role="alert">{{ error }}</p>{% endif %}
+<form method="post" action="{{ P }}/checks/channels">
+<div class="field-grid">
+<label>Название<input type="text" name="title" value="{{ new.title if new else '' }}" required></label>
+<label>Имя<input type="text" name="name" value="{{ new.name if new else '' }}" pattern="[a-z0-9_\-]{1,20}" required></label>
+<label>Адрес SOCKS<input type="text" name="address" value="{{ new.address if new else '' }}" placeholder="proxy.example.org:1080" required></label>
+<label>Класс <select name="klass"><option value="wired">Проводной</option><option value="mobile"{% if new and new.klass == 'mobile' %} selected{% endif %}>Мобильный</option></select></label>
+<label>Ожидаемый выход<input type="text" name="expect" value="{{ new.expect if new else '' }}" placeholder="ip:192.0.2.10 или asn:AS64496"></label>
+</div>
+<p class="muted">Если выход пуст, Subshelf проверит его через этот SOCKS. Для мобильного канала он сохранит AS, для проводного — IP.</p>
+<button class="primary">Добавить канал</button>
+</form></div>
 {% endblock %}

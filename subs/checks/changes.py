@@ -6,10 +6,10 @@ import json
 from .. import db as sdb
 from . import db as cdb
 from . import jobs, settings
-from .parse import LinkSpec, identify, parse_vless
+from .parse import LinkSpec, domain_index, identify, parse_vless
 
 
-def _index(lines: list[str], domains: dict[str, str]) -> dict[tuple[str, str], LinkSpec]:
+def link_index(lines: list[str], domains: dict[str, str]) -> dict[tuple[str, str], LinkSpec]:
     out = {}
     for line in lines:
         try:
@@ -24,7 +24,7 @@ def _index(lines: list[str], domains: dict[str, str]) -> dict[tuple[str, str], L
 
 def diff_links(old: list[str], new: list[str], domains: dict[str, str]) -> list[tuple[str, str, str]]:
     """(сервер, транспорт, что изменилось) для новых и изменённых ссылок; имя профиля не в счёт."""
-    before, after = _index(old, domains), _index(new, domains)
+    before, after = link_index(old, domains), link_index(new, domains)
     out = []
     for ident, spec in after.items():
         prev = before.get(ident)
@@ -38,6 +38,7 @@ def diff_links(old: list[str], new: list[str], domains: dict[str, str]) -> list[
             if (prev.host, prev.port) != (spec.host, spec.port):
                 what.append(f"адрес {prev.host}:{prev.port} → {spec.host}:{spec.port}")
             out.append((*ident, ", ".join(what)))
+    out.extend((*ident, "ссылка исчезла") for ident in before.keys() - after.keys())
     return out
 
 
@@ -49,7 +50,13 @@ def after_sync(cfg, sconn, published: dict[str, tuple[list[str], str]], now: str
     if status != "published":        # неполный сбор — не повод считать ссылки новыми
         return None
     old = json.loads(sdb.get_setting(sconn, "check_prev_links", "null"))
-    changed = diff_links(old, links, {s.domain: s.name for s in sdb.list_servers(sconn)}) if old is not None else []
+    group = sdb.get_group(sconn, slug)
+    if group is None:
+        return None
+    active = set(jobs.enabled_servers(sconn, group))
+    domains = domain_index(s for s in sdb.list_servers(sconn) if s.name in active)
+    changed = ([(srv, tr, why) for srv, tr, why in diff_links(old, links, domains)
+                if srv in active and tr in group.transports] if old is not None else [])
     out = None
     if changed:
         desc = "после изменения: " + "; ".join(f"{srv} {tr}: {what}" for srv, tr, what in changed[:3])

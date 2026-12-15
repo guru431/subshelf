@@ -1,4 +1,4 @@
-"""Проверка имён для Reality (spec 2026-10-07-reality-name-check-design.md): ввод, части target и dpi,
+"""Проверка имён Reality: ввод, проверка цели через туннель и измерение по адресу сервера,
 сведения об имени, вердикт. Сеть и процессы — через переданные функции: в тестах они подменяются."""
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ def normalize_names(text: str) -> list[str]:
 
 
 def scope_servers(servers, scope: str) -> list[str]:
-    """Набор Reality-имён по servers.country: RU — российский, остальные — зарубежный (runbook 4.1b)."""
+    """Набор имён по стране сервера: RU — российский, остальные — зарубежный."""
     if scope not in SCOPES:
         raise ValueError(f"набор серверов: {', '.join(SCOPES)}")
     return [s.name for s in servers
@@ -99,7 +99,7 @@ def pair_cost(channels) -> dict[str, float]:
             "mobile_mb": DPI_MB * sum(ch.klass == "mobile" for ch in channels)}
 
 
-VOLUME_BYTES = 48 * 1024        # заморозка ТСПУ — на 5–35 КБ (runbook 4.1b): объём с запасом
+VOLUME_BYTES = 48 * 1024        # контрольный объём одного соединения
 # Apache серверов отдаёт ~330 Б и рвёт keep-alive после 101 запроса (замер 2026-10-07): одно соединение HTTP/1.1
 # несёт ≤ 33 КБ. Сервер сам закрыл соединение позже этого порога — объём считается проверенным
 MIN_CONN_BYTES = 30 * 1024
@@ -175,6 +175,8 @@ def classify_volume(rc: int, out: str, err: str, n: int, secs: float) -> NameRes
     done = [r for r in rows if r[0] != "000"]
     got = sum(_num(r[1]) for r in done)
     conns = sum(_num(r[2]) for r in rows)
+    if rc == 0 and len(done) == n and got < VOLUME_BYTES:
+        return NameResult("skipped", f"Недостаточно данных: все {n} ответов получены, всего {got} байт", t)
     if len(done) < n or got < VOLUME_BYTES:
         return NameResult("frozen", f"объём оборвался: ответов {len(done)} из {n}, {got // 1024} КБ, "
                                     f"curl rc={rc}: {err.strip()}", t)
@@ -198,6 +200,9 @@ def run_dpi(curl, kind: str, address: str, name: str, ip: str) -> NameResult:
         return NameResult("skipped", f"ответ пустой ({size} байт) — объём не измерить",
                           {"handshake": round(secs, 2)})
     n = min(MAX_REQUESTS, math.ceil(VOLUME_BYTES / size) + 1)
+    if n * size < VOLUME_BYTES:
+        return NameResult("skipped", f"Недостаточно данных: {size} байт × {n} запросов ниже порога",
+                          {"handshake": round(secs, 2)})
     # потолок процесса — по числу запросов: 150 подряд по мобильному каналу идут десятки секунд
     rc2, out2, err2, secs2 = curl(volume_args(route), 30 + n * 0.5, volume_config(name, ip, n))
     res = classify_volume(rc2, out2, err2, n, secs2)

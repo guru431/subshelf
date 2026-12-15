@@ -16,10 +16,10 @@ def ep(key, **kw):
 
 R = dict(pbk="PBK", sid="19411945")
 GOLDEN = {  # формат vps/_vps-install.sh gen-clients-3x-ui.sh; fp=firefox — замер 2026-10-02 (runbook 4.1a)
-    "tcp-reality": (ep("tcp-reality", sni="www.kernel.org", **R),
-                    f"vless://{U}@vtr.{D}:443/?type=tcp&flow=xtls-rprx-vision&security=reality&pbk=PBK&sni=www.kernel.org&sid=19411945&fp=firefox#n"),
-    "xhttp-reality": (ep("xhttp-reality", sni="github.com", path="/vless-xhttp-vpn", **R),
-                      f"vless://{U}@vxr.{D}:443/?type=xhttp&security=reality&pbk=PBK&sni=github.com&sid=19411945&fp=firefox&path=%2Fvless-xhttp-vpn#n"),
+    "tcp-reality": (ep("tcp-reality", sni="tcp.example.org", **R),
+                    f"vless://{U}@vtr.{D}:443/?type=tcp&flow=xtls-rprx-vision&security=reality&pbk=PBK&sni=tcp.example.org&sid=19411945&fp=firefox#n"),
+    "xhttp-reality": (ep("xhttp-reality", sni="xhttp.example.org", path="/vless-xhttp-vpn", **R),
+                      f"vless://{U}@vxr.{D}:443/?type=xhttp&security=reality&pbk=PBK&sni=xhttp.example.org&sid=19411945&fp=firefox&path=%2Fvless-xhttp-vpn#n"),
     "grpc-reality": (ep("grpc-reality", sni="python.org", path="vless-grpc-vpn", **R),
                      f"vless://{U}@vgr.{D}:443/?type=grpc&security=reality&pbk=PBK&sni=python.org&sid=19411945&fp=firefox&serviceName=vless-grpc-vpn#n"),
     "tcp-tls": (ep("tcp-tls"),
@@ -49,7 +49,7 @@ def test_every_link_carries_firefox_fingerprint():
 
 @pytest.mark.parametrize("missing", ["pbk", "sni", "sid"])
 def test_reality_without_param_is_not_built(missing):
-    kw = dict(sni="www.kernel.org", pbk="PBK", sid="19411945")
+    kw = dict(sni="tcp.example.org", pbk="PBK", sid="19411945")
     kw[missing] = ""
     assert build_link(D, ep("tcp-reality", **kw), U, "n") is None
 

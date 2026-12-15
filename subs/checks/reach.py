@@ -1,10 +1,4 @@
-"""Быстрая проверка: проходит ли TCP до наших серверов через канал. Без ядер, подписки и объёма.
-
-Полный прогон канала — это ядро на ячейку и минуты на каждую; в зоне «белых списков» он весь красный,
-хотя ответ известен после первого соединения: адрес назначения не пропускают. Здесь только
-TCP-рукопожатие до каждого сервера плюс два контроля, десяток секунд на канал. Чем отличается от
-`names`: там проверяются имена в ClientHello, здесь — сам адрес, до всякого TLS.
-"""
+"""Проверка TCP и ответа на TLS ClientHello без запуска ядра и скачивания подписки."""
 from __future__ import annotations
 
 import ipaddress
@@ -18,7 +12,9 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from ..publish import write_atomic
-from .channels import SocksError, socks5_connect
+from ..model import snapshot_from_json
+from ..transports import BY_KEY
+from .channels import SocksError, socks5_connect, socks_address
 from .runner import Stage
 
 PORT = 443          # у всех наших серверов на 443 стоит SSLH, он же точка входа всех транспортов
@@ -42,6 +38,7 @@ class Reach:
     ok: bool
     seconds: float
     detail: str = ""
+    issue: str = ""
 
 
 # Контроли. open — в белых списках у всех операторов: не прошёл, значит канал лежит и про серверы
@@ -54,9 +51,10 @@ CONTROLS = (
 )
 
 VERDICTS = {
-    "dead": "канал недоступен: не прошёл даже контроль, который в белых списках",
-    "zone": "зона «белых списков» включена",
-    "open": "зоны нет, фильтр по адресу не применяется",
+    "dead": "ни одна цель не ответила, проверьте канал",
+    "zone": "ответы контролей различаются, возможна фильтрация",
+    "open": "оба контрольных адреса ответили",
+    "unknown": "недостаточно данных для вывода о канале",
 }
 
 
@@ -67,10 +65,18 @@ def targets(server_domains: Iterable[tuple[str, str]], port: int = PORT,
     return out + list(controls)
 
 
+def published_host(server, transports: list[str]) -> str:
+    if not server.domain:
+        return ""
+    available = snapshot_from_json(server.snapshot) if server.snapshot else {}
+    key = next((key for key in transports if key in available), transports[0] if transports else None)
+    return f"{BY_KEY[key].host}.{server.domain}" if key else ""
+
+
 def _connect(kind: str, address: str, host: str, port: int, timeout: float) -> socket.socket:
     if kind == "socks":
-        phost, _, pport = address.rpartition(":")
-        s = socket.create_connection((phost, int(pport)), timeout)
+        phost, pport = socks_address(address)
+        s = socket.create_connection((phost, pport), timeout)
         try:
             s.settimeout(timeout)
             socks5_connect(s, host, port)
@@ -104,21 +110,23 @@ def tls_probe(kind: str, address: str, host: str, port: int, timeout: float = TI
     try:
         sock = _connect(kind, address, host, port, timeout)
     except socket.gaierror as e:
-        return Stage(False, time.monotonic() - t0, f"имя {host} не резолвится: {e}")
+        return Stage(False, time.monotonic() - t0, f"имя {host} не резолвится: {e}", "dns")
     except (OSError, SocksError) as e:
-        return Stage(False, time.monotonic() - t0, f"соединение до {host}:{port} не открылось: {e}")
+        return Stage(False, time.monotonic() - t0, f"соединение до {host}:{port} не открылось: {e}", "connect")
     try:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False                       # проверяем путь, а не сертификат
         ctx.verify_mode = ssl.CERT_NONE
         with ctx.wrap_socket(sock, server_hostname=None if _is_ip(host) else host):
             pass
-    except (socket.timeout, TimeoutError):               # тишина — так выглядит фильтр по адресу
-        return Stage(False, time.monotonic() - t0, "ответа на ClientHello нет: адрес не пропускают")
-    except ssl.SSLError as e:                            # алерт, отказ, обрыв — ответ пришёл, путь есть
-        return Stage(True, time.monotonic() - t0, f"TLS: {e.reason or e}")
+    except TimeoutError:
+        return Stage(False, time.monotonic() - t0, "таймаут ответа на ClientHello", "timeout")
+    except ssl.SSLError as e:
+        if not (e.reason and "ALERT" in e.reason):
+            return Stage(False, time.monotonic() - t0, f"рукопожатие не завершилось: {e.reason or e}", "tls")
+        return Stage(True, time.monotonic() - t0, f"TLS: {e.reason}")
     except OSError as e:
-        return Stage(True, time.monotonic() - t0, f"ответ есть, но соединение оборвано: {e}")
+        return Stage(False, time.monotonic() - t0, f"соединение оборвалось: {e}", "closed")
     finally:
         sock.close()
     return Stage(True, time.monotonic() - t0)
@@ -128,7 +136,7 @@ def probe_all(probe: Probe, kind: str, address: str, items: list[Target],
               timeout: float = TIMEOUT, workers: int = WORKERS) -> list[Reach]:
     def one(t: Target) -> Reach:
         s = probe(kind, address, t.host, t.port, timeout)
-        return Reach(t, s.ok, s.seconds, s.detail)
+        return Reach(t, s.ok, s.seconds, s.detail, s.issue)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         return list(pool.map(one, items))
@@ -136,13 +144,14 @@ def probe_all(probe: Probe, kind: str, address: str, items: list[Target],
 
 def verdict(results: list[Reach]) -> str:
     by_role = {r.target.role: r for r in results if r.target.role in ("open", "closed")}
-    opened = by_role.get("open")
-    if opened is not None and not opened.ok:
-        return "dead"
-    closed = by_role.get("closed")
-    if closed is not None and closed.ok:
+    opened, closed = by_role.get("open"), by_role.get("closed")
+    if opened is None or closed is None or "dns" in (opened.issue, closed.issue):
+        return "unknown"
+    if opened.ok and closed.ok:
         return "open"
-    return "zone"
+    if opened.ok and not closed.ok:
+        return "zone"
+    return "unknown" if any(result.ok for result in results) else "dead"
 
 
 def summary(channel: str, results: list[Reach], at: str) -> dict:
@@ -156,6 +165,8 @@ def summary(channel: str, results: list[Reach], at: str) -> dict:
         "servers_passed": len(passed),
         "passed": sorted(passed),
         "failed": sorted(r.target.name for r in servers if not r.ok),
+        "controls": [{"host": r.target.host, "ok": r.ok, "issue": r.issue, "detail": r.detail}
+                     for r in results if r.target.role in ("open", "closed")],
     }
 
 
@@ -167,18 +178,36 @@ def write_status(status_dir: Path, data: dict) -> Path:
     return path
 
 
-def read_status(status_dir: Path, channel: str) -> dict | None:
+def read_status(status_dir: Path, channel: str, generation: str | None = None) -> dict | None:
     """Последняя сводка канала. Нет файла или он испорчен — считаем, что проверки не было."""
     try:
-        return json.loads((status_dir / f"reach-{channel}.json").read_text(encoding="utf-8"))
+        data = json.loads((status_dir / f"reach-{channel}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if (isinstance(data, dict) and isinstance(data.get("verdict"), str) and data["verdict"] in VERDICTS
+            and all(type(data.get(k)) is int for k in ("servers_total", "servers_passed"))
+            and 0 <= data["servers_passed"] <= data["servers_total"] and isinstance(data.get("at"), str)
+            and (generation is None or generation == data.get("generation", ""))):
+        return data
+    return None
+
+
+def save_current_status(conn, status_dir: Path, channel, data: dict) -> bool:
+    from .db import get_channel
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = get_channel(conn, channel.name)
+        if current is None or (current.kind, current.address, current.generation) != (
+                channel.kind, channel.address, channel.generation):
+            return False
+        write_status(status_dir, dict(data, generation=channel.generation))
+    return True
 
 
 def status_text(data: dict | None) -> str:
     if not data:
-        return "адреса не проверялись"
-    head = {"dead": "канал не отвечает", "zone": "зона", "open": "фильтра нет"}[data["verdict"]]
+        return "Нет корректной сводки проверки адресов"
+    head = VERDICTS[data["verdict"]]
     return f"{head}: {data['servers_passed']} из {data['servers_total']} · {data['at'][:16].replace('T', ' ')}"
 
 

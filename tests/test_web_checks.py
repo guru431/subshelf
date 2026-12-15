@@ -38,7 +38,7 @@ def web(tmp_path, web_auth):
 
 def state(c, cell, status, stage="", params=None):
     res = SimpleNamespace(status=status, stage=stage, timings={"reply": 0.4}, detail="журнал",
-                          params=params or {"fp": "", "sni": "www.kernel.org"}, core_version="xray-t")
+                          params=params or {"fp": "", "sni": "tcp.example.org"}, core_version="xray-t")
     rid = cdb.save_result(c, None, "schedule", cell, res, T0)
     cdb.put_state(c, cell, status=status, since=T0, last_at=T0, last_result=rid)
 
@@ -47,7 +47,8 @@ def post(client, path, /, **data):     # «/»: поле формы client= не
     """POST без перехода по редиректу: Apache снимает префикс /subs, в приложении его нет."""
     r = client.post(path, data=data, follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"].startswith("/subs/checks")
-    return unquote(r.headers["location"].partition("msg=")[2])
+    url = r.headers["location"]
+    return unquote(url.partition("msg=")[2] or url.partition("error=")[2])
 
 
 def test_matrix_page_shows_channels_and_cells(web):
@@ -57,9 +58,9 @@ def test_matrix_page_shows_channels_and_cells(web):
     r = client.get("/checks")
     assert r.status_code == 200 and "МТС" in r.text and "Проводной" in r.text and "backup" not in r.text
     assert "c bad" in r.text and "c ok" in r.text
-    assert "не работает 1" in r.text and "Стартовый отчёт" in r.text
-    assert 'title="проверить строку"' in r.text and "Проверить показанное" in r.text
-    assert "04:30 и 16:30" in r.text
+    assert "Не работает <b>1</b>" in r.text and "Стартовая разметка" in r.text
+    assert 'aria-label="Проверить pl01' in r.text and "Проверить показанное" in r.text
+    assert "Расписание задаётся вне Subshelf" in r.text
 
 
 def test_problems_filter_and_collapsed_view(web):
@@ -76,6 +77,15 @@ def test_run_button_enqueues_scope(web):
     assert "ячеек 16" in post(client, "/checks/run", channel="mts", server="pl01")   # 8 транспортов × 2 клиента
     assert cdb.channels_with_work(c) == ["mts"]
     assert "уже стоят в очереди" in post(client, "/checks/run", channel="mts", server="pl01")
+
+
+def test_visible_slice_queues_only_shown_row_and_rejects_empty_filter(web):
+    client, _, c = web
+    state(c, ("mts", "happ", "pl01", "tcp-tls"), "fail", "reply")
+    assert "ячеек 1" in post(client, "/checks/run", visible="1", channel="mts", client="happ", problems="1")
+    assert "нет ячеек" in post(client, "/checks/run", visible="1", channel="home", client="happ", problems="1")
+    assert [row.cell for row in cdb.take_cells(c, "mts")] == [("mts", "happ", "pl01", "tcp-tls")]
+    assert not cdb.take_cells(c, "home")
 
 
 def test_back_to_cannot_leave_dashboard(web):
@@ -107,16 +117,18 @@ def test_startup_report_lists_failures_and_marks_selected_at_once(web):
     state(c, ("mts", "happ", "uk01", "ws"), "fail", "net")           # с МТС TCP не проходит, с «Дома» работает
     state(c, ("home", "happ", "uk01", "ws"), "ok")
     state(c, ("site2", "happ", "pl01", "ws"), "degraded", "volume")     # просто поломка
+    for channel in ("mts", "home", "site2"):
+        cdb.save_channel_run(c, channel, True, "192.0.2.1", "", "", "", {}, T0)
     r = client.get("/checks").text
-    report = r.split("Стартовый отчёт")[1].split("</form>")[0]
+    report = r.split("Стартовая разметка")[1].split("</form>")[0]
     assert "uk01" in report and "похоже на блокировку провайдером" in report
-    assert "pl01" in report and "похоже на поломку" in report and "обрыв на объёме" in report
+    assert "pl01" in report and "Недостаточно сопоставимых свежих данных" in report
     assert 'value="mts|uk01" checked' in report and 'value="site2|pl01">' in report
     text = post(client, "/checks/marks/bulk", pick=["mts|uk01", "site2|pl01"], comment="стартовый отчёт")
     assert text == "отметок «блокирует провайдер»: 2"
     assert {(m.kind, m.channel, m.server) for m in cdb.list_marks(c)} == {("block", "mts", "uk01"),
                                                                           ("block", "site2", "pl01")}
-    assert "uk01" not in client.get("/checks").text.split("Стартовый отчёт")[1].split("</form>")[0]
+    assert "uk01" not in client.get("/checks").text.split("Стартовая разметка")[1].split("</form>")[0]
     assert post(client, "/checks/marks/bulk", comment="x") == "ничего не выбрано"
 
 
@@ -137,20 +149,20 @@ def test_alerts_on_button(web):
 def test_channel_with_alerts_off_stays_out_of_startup_report(web):
     client, s, c = web
     state(c, ("mts", "happ", "uk01", "ws"), "fail", "reply")
-    assert "алерты ещё нет" in client.get("/checks/channels").text.split("<code>mts</code>")[1].split("</tr>")[0]
+    assert "Получатель не настроен" in client.get("/checks/channels").text.split("<code>mts</code>")[1].split("</article>")[0]
     cdb.set_channel(c, "mts", alerts_off=True)
-    start = client.get("/checks").text.split("Стартовый отчёт")[1].split("</div>")[0]
+    start = client.get("/checks").text.split("Стартовая разметка")[1].split("</details>")[0]
     assert "МТС" not in start and "mts|uk01" not in start and "Проводной" in start
-    assert "алерты выключены" in client.get("/checks/channels").text.split("<code>mts</code>")[1].split("</tr>")[0]
+    assert "Письма запрещены" in client.get("/checks/channels").text.split("<code>mts</code>")[1].split("</article>")[0]
 
 
 def test_cell_card_shows_params_from_subscription(web):
     client, s, c = web
     state(c, ("mts", "nekobox", "pl01", "tcp-reality"), "degraded", "parallel",
-          {"fp": "", "sni": "www.kernel.org", "pbk": "ABCDEFGH…"})
+          {"fp": "", "sni": "tcp.example.org", "pbk": "ABCDEFGH…"})
     r = client.get("/checks/cell", params={"channel": "mts", "client": "nekobox", "server": "pl01",
                                            "transport": "tcp-reality"})
-    assert r.status_code == 200 and "www.kernel.org" in r.text and "(нет)" in r.text
+    assert r.status_code == 200 and "tcp.example.org" in r.text and "(нет)" in r.text
     assert "обрыв при параллельных соединениях" in r.text and "журнал" in r.text
 
 
@@ -173,7 +185,7 @@ def test_group_badge_and_groups_page(web):
     chans = [cdb.get_channel(c, "mts")]
     badge = group_badge(cdb.states(c), cdb.list_marks(c), chans, ["pl01", "uk01"], ["tcp-tls", "ws"], T0)
     assert badge == "МТС 2/4 (1 — блокирует провайдер, 1 без свежих данных)"
-    assert "проверка:" in client.get("/").text
+    assert "Контрольная группа:" in client.get("/").text
 
 
 def test_group_badge_requires_fresh_results_for_each_applicable_client(web):
@@ -213,7 +225,11 @@ class EgressCurl:
 def add(client, **form):
     data = dict(title="Дача", name="dacha", address="10.0.0.1:1080", klass="wired", expect="")
     data.update(form)
-    return post(client, "/checks/channels", **data)
+    response = client.post("/checks/channels", data=data, follow_redirects=False)
+    if response.status_code == 400:
+        return response.text
+    assert response.status_code == 303
+    return unquote(response.headers["location"].partition("msg=")[2])
 
 
 def test_channels_page_lists_all_channels(web):
@@ -221,7 +237,7 @@ def test_channels_page_lists_all_channels(web):
     cdb.save_channel_run(c, "mts", True, "198.51.100.151", "AS64496", "AS64496 MTS PJSC", "", {}, T0)
     r = client.get("/checks/channels")
     assert r.status_code == 200 and "192.0.2.20:43132" in r.text and "asn:AS64496" in r.text
-    assert "backup" in r.text and "выключен" in r.text and "198.51.100.151 · AS64496" in r.text
+    assert "backup" in r.text and "Выключен" in r.text and "198.51.100.151 · AS64496" in r.text
     assert 'action="/subs/checks/channels/mts/delete"' in r.text
     assert 'action="/subs/checks/channels/home/delete"' not in r.text      # direct не удаляется
     assert 'href="/subs/checks/channels"' in client.get("/checks").text
@@ -283,7 +299,7 @@ def test_add_channel_with_given_expect_skips_egress(web, monkeypatch):
 def test_add_channel_validation(web, monkeypatch, form, error):
     client, s, c = web
     monkeypatch.setattr(web_checks, "egress_curl", EgressCurl())
-    assert error in add(client, **form)
+    assert error in add(client, **form).lower()
     assert cdb.get_channel(c, "dacha") is None
 
 
@@ -324,7 +340,7 @@ def test_channel_details_live_above_matrix_not_in_its_header(web):
     r = client.get("/checks")
     matrix = r.text.split('<table class="mx">')[1].split("</table>")[0]
     assert "198.51.100.151" not in matrix and "по расписанию" not in matrix   # длинный текст растягивал колонки
-    assert "198.51.100.151 · AS64496" in r.text and 'title="проверить канал"' in r.text
+    assert "198.51.100.151 · AS64496" in r.text and "Проверить канал МТС" in r.text
 
 
 def test_reach_button_runs_and_shows_result(web, monkeypatch):
@@ -332,16 +348,16 @@ def test_reach_button_runs_and_shows_result(web, monkeypatch):
     from subs.checks import reach
 
     def probe(kind, address, host, port, timeout=6.0):
-        ok = host != "uk01.nodes.example.org"                 # один сервер не проходит, остальное да
+        ok = host != "vtt.uk01.nodes.example.org"
         return reach.Stage(ok, 0.1, "" if ok else "ответа на ClientHello нет: адрес не пропускают")
 
     client, s, c = web
     monkeypatch.setattr(reach, "tls_probe", probe)
     msg = post(client, "/checks/channels/mts/reach")
     assert "адреса прошли 1 из 2" in msg and "не проходят: uk01" in msg
-    assert "фильтра нет" in client.get("/checks/channels").text      # контроли прошли оба
+    assert "оба контрольных адреса ответили" in client.get("/checks/channels").text
     assert "нет канала" in post(client, "/checks/channels/dacha/reach")
 
 
 def test_reach_column_before_first_run(web):
-    assert "адреса не проверялись" in web[0].get("/checks/channels").text
+    assert "Нет корректной сводки проверки адресов" in web[0].get("/checks/channels").text

@@ -3,7 +3,7 @@
 Контракт: в конфиг идёт только то, что есть в ссылке (стандарт ссылок VLESS, XTLS/Xray-core
 discussion #716). Нет `fp` в ссылке — нет его и в конфиге: ядро поступает так же, как у человека.
 Исключения — то, без чего ядро не работает и что клиент подставляет сам (подтверждается
-калибровкой, spec §5): `encryption=none` у VLESS и uTLS у REALITY в sing-box."""
+калибровкой 2026-10-02): `encryption=none` у VLESS и uTLS у REALITY в sing-box."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -20,12 +20,12 @@ class Client:
 
 CLIENTS: tuple[Client, ...] = (Client("happ", "H", "xray"), Client("nekobox", "N", "sing-box"))
 BY_CLIENT = {c.key: c for c in CLIENTS}
-# NekoBox (NB4A) не знает xhttp: у StandardV2RayBean нет такого транспорта (см. generate_nekobox.py)
+# В калибровке NekoBox 1.4.2 не поддерживал XHTTP.
 UNSUPPORTED = frozenset({("sing-box", "xhttp")})
 # sing-box без uTLS не поднимает REALITY («uTLS is required by reality client»); что подставляет
-# NekoBox при пустом fp — подтверждается калибровкой (план 2026-09-30, Task 4)
+# NekoBox при пустом fp — параметр исторической калибровки.
 SINGBOX_REALITY_FP = "chrome"
-# Окружение процесса ядра, без которого ClientHello не совпадает с клиентом (калибровка 2026-10-02 на es02):
+# Окружение процесса для воспроизведения ClientHello исторической калибровки 2026-10-02:
 # NekoBox 1.4.2 на телефоне для tcp-tls без fp шлёт X25519MLKEM768 и ставит ChaCha20 первым (Go не видит
 # AES-ускорения), а sing-box 1.12.19 на debian без этого MLKEM не шлёт и на x86 с AES-NI ставит AES первым
 CORE_ENV: dict[str, dict[str, str]] = {"sing-box": {"GODEBUG": "tlsmlkem=1,cpu.aes=off"}}

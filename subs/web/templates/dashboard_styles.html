@@ -1,0 +1,107 @@
+:root {
+  --muted:#586379; --accent:#4f46c7; --green:#17664d; --red:#9f2939;
+  --shade:#f8f9fc; --focus:#665ce9; --on-accent:#fff;
+  --error-bg:#fff0f1; --success-bg:#eef8f3; --focus-bg:#efedff;
+}
+:root[data-theme=dark] {
+  color-scheme:dark; --bg:#181b25; --surface:#232735; --shade:#2d3243; --ink:#f4f4fa;
+  --muted:#b9c3d6; --line:#424a62; --accent:#b9b1ff; --soft:#343052;
+  --green:#91e7c2; --red:#ffabb7; --focus:#c0b8ff; --on-accent:#241955;
+  --error-bg:#442631; --success-bg:#1d3d35; --focus-bg:#343052;
+}
+@media(prefers-color-scheme:dark) {
+  :root:not([data-theme=light]) {
+    color-scheme:dark; --bg:#181b25; --surface:#232735; --shade:#2d3243; --ink:#f4f4fa;
+    --muted:#b9c3d6; --line:#424a62; --accent:#b9b1ff; --soft:#343052;
+    --green:#91e7c2; --red:#ffabb7; --focus:#c0b8ff; --on-accent:#241955;
+    --error-bg:#442631; --success-bg:#1d3d35; --focus-bg:#343052;
+  }
+}
+.sidebar {overflow-y:auto; overscroll-behavior:contain}
+.sidebar .brand {padding-bottom:18px}
+.nav-label,.nav-item,.card-label,.stat-label,.stat-detail,.pill,th,code {color:var(--muted); font-size:12px}
+.nav-item:hover,.button:hover,button:hover {background:var(--shade); border-color:var(--focus)}
+.nav-item.active {color:var(--accent)}
+.page-description:empty,.mobile-nav {display:none}
+.page-heading {margin-bottom:20px}
+.group-card,.panel,.form-panel,table,.table-scroll,.mxwrap,.stat,form[method=get],.button,button,
+.empty-state,.card-menu[open]>div,.action-menu[open]>div,dialog,.skip-link {background:var(--surface)}
+button,.button,dialog {color:var(--ink)}
+button:disabled {opacity:.55; cursor:default}
+.submitting {opacity:.65;cursor:progress}
+.primary,.primary:hover {background:var(--accent); color:var(--on-accent)}
+.danger {color:var(--red)}
+.pill {font-size:12px; color:var(--green); background:var(--success-bg)}
+.pill.off,th,input[readonly],pre {color:var(--muted); background:var(--shade)}
+.err,.pill.error {background:var(--error-bg); color:var(--red)}
+.msg {background:var(--success-bg); color:var(--green)}
+.notice {background:var(--focus-bg); color:var(--ink)}
+.err,.msg,.notice {border-color:var(--line)}
+:is(input[type=text],input[type=password],input[type=search],input[type=number],select,textarea) {
+  font:inherit; border:1px solid var(--line); border-radius:9px; background:var(--surface);
+  min-height:40px; padding:9px 12px; color:var(--ink); max-width:100%;
+}
+:is(input[type=password],textarea) {width:100%}
+textarea {resize:vertical}
+:is(button,a,input,select,summary,textarea):focus-visible {outline:3px solid var(--focus); outline-offset:3px}
+input::placeholder {color:var(--muted)}
+label.cb:has(input:checked) {background:var(--focus-bg); border-color:var(--line)}
+th,td {overflow-wrap:normal}
+td :is(code,.muted,.technical) {overflow-wrap:anywhere}
+td button {white-space:nowrap}
+.action-menu {position:relative}
+.action-menu summary {list-style:none}
+.action-menu summary::-webkit-details-marker {display:none}
+.action-menu[open]>div {position:absolute; z-index:4; inset:calc(100% + 4px) 0 auto auto; min-width:190px;
+  border:1px solid var(--line); border-radius:10px; padding:8px; box-shadow:0 12px 30px #1114}
+.action-menu[open]>div>* {display:block; margin-bottom:4px}
+.action-menu a.button {display:flex}
+dialog {border:1px solid var(--line); border-radius:14px; padding:20px; width:min(440px, 94vw)}
+dialog::backdrop {background:#15152585}
+dialog img {display:block; width:220px; max-width:100%; margin:12px auto; background:white}
+dialog form {margin-top:12px}
+.group-card .card-top {margin-bottom:4px}
+.group-card .card-status {margin-top:8px; flex:1}
+.group-card .card-bottom,.group-filters {justify-content:flex-start; flex-wrap:wrap}
+.group-grid.group-list {grid-template-columns:1fr}
+.group-list .group-card {padding:12px 16px}
+.group-list .card-top {margin:0}
+.group-list .card-status {padding:5px 0; border:0}
+.group-list .card-bottom {padding-top:8px}
+.mxwrap {max-height:70vh; overflow:auto}
+table.mx thead {position:sticky; top:0; z-index:2}
+table.mx tr>:first-child {position:sticky; left:0; background:var(--surface); z-index:1}
+table.mx tr:hover td {background-color:var(--shade)}
+table.mx td.c a {color:#21232e;font-size:16px;font-weight:700}
+.na a::after {content:none}
+table.mx .stale a {opacity:1;border:2px solid currentColor;background:var(--shade);color:var(--muted);line-height:23px}
+.matrix-counts {display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+.mobile-problems {display:none;margin:12px 0}
+.nm-warn {color:var(--red);font-weight:600}
+table.nm td.c button {margin:0;min-width:32px;min-height:32px;font-size:16px}
+.history-list details {padding:8px 0;border-bottom:1px solid var(--line)}
+.history-axis {position:relative;margin:12px 12px 0;height:22px;border-bottom:2px solid var(--line)}
+.history-axis a {position:absolute;left:var(--point);transform:translateX(-50%);border-radius:50%;
+  bottom:-7px;width:13px;height:13px;background:var(--muted);border:1px solid var(--surface)}
+.history-axis a.ok {background:var(--green)}
+.history-axis a.bad,.history-axis a.deg {background:var(--red)}
+.editor-sheet {margin:0 0 0 auto;max-height:100dvh;height:100dvh;width:min(560px,100%);border-radius:0}
+[data-density=compact] :is(th,td) {padding:5px 8px}
+@media(max-width:800px) {
+  .sidebar {position:sticky; top:0; z-index:3; overflow:visible; padding:6px 12px}
+  .sidebar .brand,.desktop-nav {display:none}
+  .sidebar nav {display:block; overflow:visible}
+  .mobile-nav {display:flex; align-items:center; gap:4px; justify-content:space-between}
+  .mobile-nav .nav-item {min-height:40px}
+  .table-scroll table {min-width:0}
+  .table-scroll th,.table-scroll td {padding:8px}
+  .mobile-problems {display:block}
+}
+@media(max-width:450px) {
+  main {padding:16px 12px 24px}
+  .page-heading {flex-direction:row; align-items:center; gap:8px}
+  .heading-actions {width:auto}
+  .group-filters {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin-bottom:12px}
+  .group-filters select {min-width:0; width:100%}
+  .group-filters .search {grid-column:span 2}
+}

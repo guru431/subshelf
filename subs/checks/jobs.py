@@ -1,14 +1,13 @@
 """Постановка проверок в очередь: группа проверок × включённые каналы × клиенты, с учётом отметок."""
 from __future__ import annotations
 
+from math import ceil
+
 from .. import db as sdb
 from ..transports import TRANSPORTS
 from . import db as cdb
 from . import settings
 from .cores import CLIENTS
-
-MB_PER_CELL = 0.32  # 128 КБ объёма + 6 × 32 КБ параллели + накладные расходы
-
 
 def enabled_servers(sconn, group) -> list[str]:
     if not group.enabled:
@@ -25,6 +24,8 @@ def cells_for(cconn, sconn, now: str, *, channels=None, klass=None, clients=None
         raise ValueError(f"группа для проверок «{slug}» не найдена")
     if not group.enabled:
         raise ValueError(f"группа для проверок «{slug}» выключена")
+    if group.source_url is not None:
+        raise ValueError(f"для проверок выберите управляемую группу вместо «{slug}»")
     chans = [c for c in cdb.list_channels(cconn, enabled_only=True)
              if (not channels or c.name in channels) and (not klass or c.klass == klass)]
     srvs = [s for s in enabled_servers(sconn, group) if not servers or s in servers]
@@ -43,5 +44,8 @@ def enqueue(cconn, sconn, reason: str, description: str, now: str, **scope) -> t
     return cdb.create_job(cconn, reason, description, cells, now) if cells else (None, 0)
 
 
-def estimate_mb(cells: int) -> int:
-    return round(cells * MB_PER_CELL)
+def estimate_mb(cells: int, probe=None) -> int:
+    payload = (probe.volume_bytes + probe.parallel_n * probe.parallel_bytes
+               if probe else int(settings.DEFAULTS["check_volume_bytes"]) +
+               int(settings.DEFAULTS["check_parallel_n"]) * int(settings.DEFAULTS["check_parallel_bytes"]))
+    return ceil(cells * payload / 1_000_000)

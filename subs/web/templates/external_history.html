@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Импорты {{ group.title }}{% endblock %}
+{% block heading %}Импорты · {{ group.title }}{% endblock %}
+{% block actions %}<a class="button" href="{{ P }}/">К подпискам</a>{% endblock %}
+{% block body %}
+{% for entry in rows %}
+{% set previous = rows[loop.index0 + 1] if not loop.last else none %}
+<details class="panel"{% if loop.first %} open{% endif %}><summary>{{ entry.imported_at }} · {{ entry.unique_count }} уникальных узлов</summary>
+<p>Строк в выдаче {{ entry.lines }} · неподходящих ссылок {{ entry.rejected }}</p>
+<p>{% for scheme, count in entry.formats.items() %}{{ scheme }} · {{ count }}{% if not loop.last %}, {% endif %}{% endfor %}</p>
+{% if entry.rejections %}<ul>{% for reason, count in entry.rejections.items() %}<li>{{ reason }} · {{ count }}</li>{% endfor %}</ul>{% endif %}
+{% if previous %}<p>Сравнение с {{ previous.imported_at }} · {{ previous.unique_count }} → {{ entry.unique_count }} узлов.
+Добавилось {{ entry.added }}, исчезло {{ entry.removed }}, осталось {{ entry.retained }}.</p>
+{% if entry.unique_count * 2 < previous.unique_count %}<p class="err">Количество узлов сократилось больше чем наполовину.</p>{% endif %}{% endif %}
+</details>{% else %}<p>История импортов пока пуста.</p>{% endfor %}
+{% endblock %}

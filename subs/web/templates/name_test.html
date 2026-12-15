@@ -2,11 +2,12 @@
 {% block title %}Проверка имён #{{ t.id }}{% endblock %}
 {% block heading %}Проверка имён #{{ t.id }}{% endblock %}
 {% block description %}{{ t.created_at[:16]|replace("T", " ") }} · {{ scope_ru[t.scope] }} ({{ servers|length }}) · {{ done }} из {{ total }}{% endblock %}
-{% block actions %}<a class="button" href="{{ P }}/checks/names">← Имена Reality</a>
+{% block actions %}<a class="button" href="{{ P }}/checks/names">К именам Reality</a>
+{% if running %}<a class="button" href="{{ P }}/checks/names/{{ t.id }}">Обновить</a>{% endif %}
 <form class="inline" method="post" action="{{ P }}/checks/names/{{ t.id }}/repeat"><button>Повторить</button></form>{% endblock %}
-{% block head %}{% if running %}<meta http-equiv="refresh" content="20">{% endif %}
-<style>.nm-warn{color:#a47715;font-weight:600}.mx.nm td.c a{color:#fff;font-weight:700;text-decoration:none}</style>{% endblock %}
 {% block body %}
+<p class="muted" data-poll-status data-active="{{ 1 if running else 0 }}" aria-live="polite">{{ done }} из {{ total }} · {{ 'Идёт проверка' if running else 'Проверка завершена' if total else 'Нет данных' }}</p>
+{% if not total %}<p class="notice">Нет данных. Для теста не было доступных ячеек.</p>{% endif %}
 <div class="table-scroll"><table>
 <tr><th>Имя</th><th>Итог</th><th>ASN</th><th>Белый список</th><th>Занято у нас</th><th>RPZ</th></tr>
 {% for r in summary %}<tr><td><b>{{ r.name }}</b></td>
@@ -19,8 +20,12 @@
 <div class="mxwrap"><table class="mx nm">
 <tr><th>сервер</th>{% for col in columns %}<th>{{ col.title }}</th>{% endfor %}</tr>
 {% for row in m.rows %}<tr><td><b>{{ row.server }}</b></td>
-{% for x in row.cells %}<td class="c {{ x.cls }}"><a title="{{ x.title }}" aria-label="{{ x.title }}">{{ x.sym }}</a></td>{% endfor %}</tr>{% endfor %}
+{% for x in row.cells %}<td class="c {{ x.cls }}">
+{% set dialog_id = 'name-detail-' ~ m.name ~ '-' ~ row.server ~ '-' ~ loop.index %}
+{% if x.sym %}<button type="button" data-open-dialog="{{ dialog_id }}" aria-label="{{ row.server }} · {{ columns[loop.index0].title }} · {{ x.title }}">{{ x.sym }}</button>
+<dialog id="{{ dialog_id }}"><h3>{{ row.server }} · {{ columns[loop.index0].title }}</h3><p>{{ x.title }}</p>
+<form method="dialog"><button>Закрыть</button></form></dialog>{% endif %}</td>{% endfor %}</tr>{% endfor %}
 </table></div></details>
 {% endfor %}
-<p class="muted">✓ прошло · ✗ срезано на рукопожатии / цель не годится · ↯ рукопожатие оборвано · ❄ замерзает на объёме · — не выполнено · · в очереди. Подробности — в подсказке ячейки. Сведения на вердикт не влияют; жёлтым — для российского набора не AS13238 или не .ru.</p>
+<p class="muted">✓ прошло · ✗ отказ · ↯ соединение оборвано · ❄ прервалась передача · — пропуск · · в очереди. Нажмите на ячейку, чтобы открыть подробности.</p>
 {% endblock %}

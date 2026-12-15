@@ -37,7 +37,7 @@ def test_verdict_three_outcomes():
     assert verdict(res(False, False)) == "dead"      # не прошёл даже белый контроль
     assert verdict(res(True, True)) == "open"        # прошёл заведомо «чёрный» — фильтра нет
     assert verdict(res(True, False)) == "zone"       # белый прошёл, чёрный нет — зона
-    assert verdict(res(False, True)) == "dead"       # мёртвый канал важнее: про зону говорить нечего
+    assert verdict(res(False, True)) == "unknown"
 
 
 def test_probe_all_passes_channel_and_collects():
@@ -67,22 +67,21 @@ def test_tls_probe_needs_an_answer_not_just_a_connect():
     host, port, srv = _server(silent)
     try:
         s = tls_probe("direct", "", host, port, timeout=0.4)
-        assert not s.ok and "ответа на ClientHello нет" in s.detail
+        assert not s.ok and s.issue == "timeout"
     finally:
         srv.close()
 
 
-def test_tls_probe_counts_any_reply_as_reachable():
-    """Ответ не по правилам TLS всё равно доказывает, что путь есть."""
+def test_tls_probe_rejects_early_eof():
     def rude(srv):
         conn, _ = srv.accept()
-        conn.sendall(b"nope\r\n")
+        conn.recv(4096)
         conn.close()
 
     host, port, srv = _server(rude)
     try:
         s = tls_probe("direct", "", host, port, timeout=0.4)
-        assert s.ok and s.detail          # причина указана, но адрес считается достижимым
+        assert not s.ok and s.issue == "tls"
     finally:
         srv.close()
 
@@ -123,8 +122,9 @@ def socks_server(reply=0, answer=b"", hang=False):
 def test_tls_probe_does_not_trust_socks_reply():
     """Модем в зоне «белых списков»: SOCKS ответил «успех», а сервер молчит — на этом стадия net была слепа."""
     s = tls_probe("socks", socks_server(), "vtt.es02.nodes.example.org", 443, timeout=0.4)
-    assert not s.ok and "ответа на ClientHello нет" in s.detail
-    assert tls_probe("socks", socks_server(answer=b"nope\r\n"), "vtt.es02.nodes.example.org", 443, timeout=0.4).ok
+    assert not s.ok and s.issue == "timeout"
+    alert = b"\x15\x03\x03\x00\x02\x02\x28"
+    assert tls_probe("socks", socks_server(answer=alert), "vtt.es02.nodes.example.org", 443, timeout=0.4).ok
 
 
 def test_tls_probe_reports_socks_refusal_and_hung_proxy():
@@ -153,5 +153,5 @@ def test_write_status_one_file_per_channel(tmp_path):
 def test_report_shows_verdict_and_reason():
     out = probe_all(Probe({"ya.ru"}), "socks", "x:1", targets(SERVERS))
     text = report(summary("backup", out, "2026-10-12T21:30:00"), out)
-    assert "зона «белых списков» включена" in text and "прошло 0 из 2" in text
+    assert "возможна фильтрация" in text and "прошло 0 из 2" in text
     assert "- ru01" in text and "не проходит" in text and "+ контроль ya.ru" in text

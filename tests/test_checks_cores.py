@@ -42,10 +42,10 @@ def test_xray_tcp_tls_direct_exact():
 
 
 def test_xray_reality_via_socks_channel_has_no_fingerprint():
-    cfg = xr(spec("tcp-reality", sni="www.kernel.org", sid="19411945", pbk="PBK"), "socks", "192.0.2.20:43132")
+    cfg = xr(spec("tcp-reality", sni="tcp.example.org", sid="19411945", pbk="PBK"), "socks", "192.0.2.20:43132")
     proxy, channel = cfg["outbounds"]
     ss = proxy["streamSettings"]
-    assert ss["realitySettings"] == {"serverName": "www.kernel.org", "publicKey": "PBK", "shortId": "19411945"}
+    assert ss["realitySettings"] == {"serverName": "tcp.example.org", "publicKey": "PBK", "shortId": "19411945"}
     assert ss["sockopt"] == {"dialerProxy": "channel"}
     assert channel == {"tag": "channel", "protocol": "socks",
                        "settings": {"servers": [{"address": "192.0.2.20", "port": 43132}]}}
@@ -100,7 +100,7 @@ def test_singbox_fp_from_link_wins_and_bind():
 
 
 def test_nekobox_does_not_support_xhttp():
-    s = spec("xhttp-reality", sni="github.com", sid="1", pbk="P", path="/x")
+    s = spec("xhttp-reality", sni="xhttp.example.org", sid="1", pbk="P", path="/x")
     assert not supports(BY_CLIENT["nekobox"], s) and supports(BY_CLIENT["happ"], s)
     with pytest.raises(ValueError):
         sb(s)
@@ -115,7 +115,7 @@ def test_build_config_dispatches_by_core():
 def test_subscription_fingerprint_reaches_both_cores():
     # ссылки подписки несут fp=firefox (subs.links.FINGERPRINT) — ядра проверки должны слать тот же ClientHello
     for transport in ("tcp-tls", "tcp-reality"):
-        s = parse_vless(build_link(D, Endpoint(transport, 1, sni="www.kernel.org", pbk="P", sid="1"), U, "n"))
+        s = parse_vless(build_link(D, Endpoint(transport, 1, sni="tcp.example.org", pbk="P", sid="1"), U, "n"))
         stream = xr(s)["outbounds"][0]["streamSettings"]
         assert (stream.get("tlsSettings") or stream.get("realitySettings"))["fingerprint"] == "firefox"
         assert sb(s)["outbounds"][0]["tls"]["utls"] == {"enabled": True, "fingerprint": "firefox"}

@@ -4,13 +4,13 @@ Subshelf is a self-hosted subscription manager for VPN setups using 3x-ui. Share
 
 - Synchronize managed VLESS clients and revoke access by group.
 - Serve subscriptions for Happ and other Base64 clients, with a NekoBox variant selected by User-Agent.
-- Attach external subscription sources to a group. Subshelf imports supported node links and discards provider routing directives.
-- Keep the last published subscription if synchronization fails, and export group URLs and QR codes for operators.
+- Import external subscriptions into separate groups. Subshelf imports supported node links and discards provider routing directives.
+- Preserve a complete previous publication during qualifying temporary failures and export active URLs and QR codes. The [publication rules](docs/deployment.md#publication-results) describe when old files are removed.
 - Check subscriptions from direct, SOCKS or source-bound connections using Xray and sing-box.
 
 ## Quick start
 
-Use Python 3.11 or newer. The dashboard and tests also run on Windows. Use Linux for synchronization and the check worker. The application reads settings from its environment.
+Use Python 3.11 or newer. The dashboard and tests also run on Windows. On Windows the dashboard can save settings and preview synchronization from local data. Run synchronization and the check worker on Linux. The application reads settings from its environment.
 
 ```bash
 python -m venv .venv
@@ -34,3 +34,4 @@ python -m pytest -q
 ```
 
 `subs` is also available for existing deployments. The fast suite uses local fixtures and loopback sockets. The optional 3x-ui integration test makes a read-only API call using `SUBS_LIVE_PANEL_URL` and `SUBS_LIVE_PANEL_TOKEN` from the environment.
+Use `SUBS_LIVE_PANEL_TRANSPORTS` to require an exact comma-separated transport profile on a specific installation.

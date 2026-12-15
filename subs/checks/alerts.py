@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import subprocess
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.message import EmailMessage
 
 from ..transports import BY_KEY
@@ -29,6 +29,7 @@ class Done:
     reason: str
     description: str
     old: str          # статус до этой проверки; "new" — первая проверка
+    observed_at: str = ""
 
 
 def update_state(conn, cell, res, result_id, reason: str, description: str, now: str) -> str | None:
@@ -79,9 +80,10 @@ def _what(cell) -> str:
     return f"{server} {BY_KEY[transport].label} ({BY_CLIENT[client].label})"
 
 
-def evaluate_run(conn, ch, egress_ok: bool, egress_detail: str, done: list[Done], now: str) -> None:
+def evaluate_run(conn, ch, egress_ok: bool, egress_detail: str, done: list[Done], now: str,
+                 *, configured: bool = True) -> None:
     ch = cdb.get_channel(conn, ch.name)
-    if ch is None or not alerts_active(conn, ch, now):
+    if ch is None or not alerts_active(conn, ch, now) or not configured:
         return
     if not egress_ok:
         if not ch.broken:
@@ -133,10 +135,12 @@ def _cell_note(conn, ch, d: Done, marks, now: str) -> None:
     lines = (d.res.detail or "").strip().splitlines()
     if lines:
         text += f" ({lines[0][:200]})"
+    if d.observed_at:
+        text += f" · впервые замечено {d.observed_at}"
     kind = "cell"
     if regression:
         kind, text = "regress", f"регресс после изменения [{d.description}]: {text}"
-    elif d.res.stage == "net" and cdb.works_elsewhere(conn, d.cell):
+    elif d.res.stage == "net" and cdb.works_elsewhere(conn, d.cell, now):
         if st["suggested_block"]:
             return
         kind = "suggest_block"
@@ -171,17 +175,27 @@ def render_digest(notes: list[cdb.Note], down: set[str], titles: dict[str, str])
     return f"subs: проверки — {len(notes)} событий", "\n".join(lines)
 
 
+def pending_digest(conn, now: str) -> tuple[list[cdb.Note], str, str]:
+    deadline = (datetime.fromisoformat(now) - timedelta(days=2)).isoformat()
+    notes = [note for note in cdb.pending_notes(conn) if note.at >= deadline]
+    titles = {ch.name: ch.title for ch in cdb.list_channels(conn)}
+    subject, body = render_digest(notes, set(), titles)
+    if notes:
+        body += "\n\nПериод событий: " + min(n.at for n in notes) + " — " + max(n.at for n in notes)
+    return notes, subject, body
+
+
 def flush(conn, send, mail_to: str, dashboard_url: str, now: str) -> int:
-    if not mail_to:
+    deadline = (datetime.fromisoformat(now) - timedelta(days=2)).isoformat()
+    cdb.expire_pending_notes(conn, deadline if mail_to.strip() else now)
+    if not mail_to.strip():
         return 0
     with conn:
         # Выключение рассылки и отправка уже собранного письма сериализованы.
         conn.execute("BEGIN IMMEDIATE")
-        notes = cdb.pending_notes(conn)
+        notes, subject, body = pending_digest(conn, now)
         if not notes:
             return 0
-        titles = {ch.name: ch.title for ch in cdb.list_channels(conn)}
-        subject, body = render_digest(notes, cdb.servers_down(conn), titles)
         if dashboard_url:
             body += f"\n\nДашборд: {dashboard_url}\n"
         send(subject, body, mail_to)

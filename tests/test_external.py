@@ -28,6 +28,15 @@ def test_no_publishable_links(body):
         external.extract_links(body)
 
 
+@pytest.mark.parametrize("encode", [lambda raw: raw, base64.b64encode])
+def test_extract_discards_truncated_link_and_reports_invalid_only_body(encode):
+    with pytest.raises(external.SourceError):
+        external.extract_links(encode(b"vless://oops"))
+    links = external.extract_links(encode(f"vless://oops\n{NODE}".encode()))
+    assert links == [NODE]
+    assert links.rejected == 1
+
+
 def test_redirect_fetches_links_and_drops_provider_headers(monkeypatch):
     requests = []
 

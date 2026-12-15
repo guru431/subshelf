@@ -1,10 +1,8 @@
-"""Папка подписок: на каждую раздаваемую группу — QR (PNG) и текст с адресом, плюс общий список.
-
-Пересобирается каждым `subs sync`; лежит в каталоге данных (0700) — в адресах токены. В проект на work-ai
-её копирует `sync_client_configs.sh --subs` (в `_client_config_vpn_proxy/_subs/`)."""
+"""Приватный экспорт адресов подписок в виде TXT, QR и общего индекса."""
 from __future__ import annotations
 
 import io
+import re
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -31,7 +29,7 @@ def export_path(cfg) -> Path:
     return out
 
 
-def _read_previous(path: Path) -> dict[str, tuple[str, str]] | None:
+def _read_previous(path: Path) -> dict[str, tuple[str, str, str | None]] | None:
     if path.is_symlink() or not path.is_file():
         return None
     result = {}
@@ -40,21 +38,22 @@ def _read_previous(path: Path) -> dict[str, tuple[str, str]] | None:
             if not row:
                 continue
             slug, sep, rest = row.partition("\t")
+            digest = None
             if path.name == INDEX:
                 rest, digest_sep, digest = rest.rpartition("\t")
-                if not digest_sep or len(digest) != 64:
+                if not digest_sep or not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
                     return None
             title, last_sep, url = rest.rpartition("\t")
             if (not sep or not last_sep or not SLUG_RE.fullmatch(slug) or slug in result
                     or not TOKEN_RE.fullmatch(urlsplit(url).path.rsplit("/", 1)[-1])):
                 return None
-            result[slug] = title, url
+            result[slug] = title, url, digest.lower() if digest else None
     except (UnicodeError, ValueError):
         return None
     return result
 
 
-def _qr_png(data: str) -> bytes:
+def qr_png(data: str) -> bytes:
     buf = io.BytesIO()
     qrcode.make(data, image_factory=qrcode.image.pure.PyPNGImage, box_size=10).save(buf)
     return buf.getvalue()
@@ -69,33 +68,40 @@ def export_groups(out: Path, groups: list[tuple[str, str, str]], public_base: st
             raise ValueError("Недопустимый или повторный идентификатор группы при экспорте")
         title = " ".join(title.splitlines()).replace("\t", " ")
         url = f"{public_base}/{token}"
-        png = _qr_png(url)
+        png = qr_png(url)
         files[f"{slug}.png"] = png
         files[f"{slug}.txt"] = f"{title}\n{url}\n".encode()
         index.append(f"{slug}\t{title}\t{url}\t{sha256(png).hexdigest()}")
-    legacy = _read_previous(out / LEGACY_INDEX) if not (out / INDEX).exists() else None
-    previous = _read_previous(out / INDEX) if legacy is None else legacy
-    owned = {f"{slug}.{suffix}" for slug in (previous or {})
-             for suffix in ("txt", "png")}
+    current_index = out / INDEX
+    legacy = (_read_previous(out / LEGACY_INDEX)
+              if not (current_index.exists() or current_index.is_symlink()) else None)
+    previous = _read_previous(current_index) if legacy is None else legacy
+    owned = set()
     if legacy is not None:
         owned.add(LEGACY_INDEX)
-    if previous is not None:
+    if previous is not None and legacy is None:
         owned.add(INDEX)
+    conflicts = []
+    for slug, (title, url, digest) in (previous or {}).items():
+        expected = {f"{slug}.txt": sha256(f"{title}\n{url}\n".encode()).hexdigest(),
+                    f"{slug}.png": digest or sha256(qr_png(url)).hexdigest()}
+        for name, checksum in expected.items():
+            if legacy is not None and name == LEGACY_INDEX:
+                continue
+            path = out / name
+            if not (path.exists() or path.is_symlink()):
+                continue
+            if path.is_symlink() or not path.is_file() or sha256(path.read_bytes()).hexdigest() != checksum:
+                conflicts.append(name)
+                continue
+            owned.add(name)
+            files.setdefault(name, None)
     for name in (*files, INDEX):
-        if (out / name).exists() and name not in owned:
-            raise ValueError(f"Файл не принадлежит предыдущему экспорту: {name}")
-    for slug, (title, url) in (previous or {}).items():
-        txt, png = out / f"{slug}.txt", out / f"{slug}.png"
-        if txt.name in files or txt.is_symlink() or png.is_symlink():
-            continue
-        if slug == "index" and legacy is not None:
-            # У старого экспорта сводка перезаписывала персональный TXT.
-            if png.is_file():
-                files[png.name] = None
-        elif txt.is_file() and txt.read_bytes() == f"{title}\n{url}\n".encode():
-            files[txt.name] = None
-            if png.is_file():
-                files[png.name] = None
+        path = out / name
+        if (path.exists() or path.is_symlink()) and name not in owned and name not in conflicts:
+            conflicts.append(name)
+    if conflicts:
+        raise ValueError("Конфликт экспорта, сохранены все файлы: " + ", ".join(sorted(conflicts)))
     if legacy is not None and LEGACY_INDEX not in files:
         files[LEGACY_INDEX] = None
     files[INDEX] = ("\n".join(index) + "\n").encode()
