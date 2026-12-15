@@ -24,7 +24,7 @@ def add_parser(sub) -> None:
     for opt in ("channel", "client", "server", "transport"):
         r.add_argument(f"--{opt}", action="append", default=None)
     cs.add_parser("worker", help="исполнитель очереди (служба subs-checks)")
-    rc = cs.add_parser("reach", help="быстро: проходит ли TCP до наших серверов через канал")
+    rc = cs.add_parser("reach", help="проверка адресов", description="Код 1 — недоступно, 3 — недостаточно данных, 0 — проверено.")
     rc.add_argument("--channel", action="append", default=None, help="по умолчанию — все включённые")
     rc.add_argument("--port", type=int, default=reach.PORT)
     rc.add_argument("--json", action="store_true", help="только сводка JSON, без таблицы")
@@ -69,6 +69,12 @@ def run(args, cfg, sconn, now) -> int:
         print(install.install_core(args.core, args.version, cfg.cores_dir))
         return 0
     if args.check_cmd == "set":
+        if args.key in ("check_core_xray", "check_core_sing-box"):
+            name = args.key.removeprefix("check_core_")
+            installed = sorted(p.name for p in cfg.cores_dir.glob(name + "-*") if p.is_file())
+            if f"{name}-{args.value}" not in installed:
+                print("Файл отсутствует. Установлены: " + (", ".join(installed) or "нет"), file=sys.stderr)
+                return 2
         try:
             settings.put(sconn, args.key, args.value)
         except ValueError as e:
@@ -99,7 +105,7 @@ def run(args, cfg, sconn, now) -> int:
                           "уже в очереди" if any(p[1] for p in plan.values()) else "нет подходящих ячеек")
             except ValueError as error:
                 if not args.dry_run:
-                    _schedule_attempt(cconn, t, args, 0, str(error))
+                    _schedule_attempt(cconn, t, args, 0, str(error), success=False)
                 raise
             _schedule_attempt(cconn, t, args, n, reason)
             print(f"{t} schedule {args.klass}: {reason}, ячеек {n}")
@@ -107,6 +113,10 @@ def run(args, cfg, sconn, now) -> int:
         probe = settings.probe(sconn)
         cells = jobs.cells_for(cconn, sconn, t, channels=args.channel, clients=args.client,
                                servers=args.server, transports=args.transport)
+        missing = [f"{key}={value}" for i, key in enumerate(("channel", "client", "server", "transport"))
+                   for value in getattr(args, key) or [] if not any(cell[i] == value for cell in cells)]
+        if missing:
+            raise ValueError("Нет ячеек для: " + ", ".join(missing))
         if not cells:
             print("Нет ячеек. Проверьте включённые каналы, серверы и параметры фильтра.", file=sys.stderr)
             return 1
@@ -121,10 +131,10 @@ def run(args, cfg, sconn, now) -> int:
         cconn.close()
 
 
-def _schedule_attempt(conn, stamp, args, count, reason):
+def _schedule_attempt(conn, stamp, args, count, reason, success=True):
     with conn:
-        conn.execute("INSERT INTO schedules(at, klass, with_blocked, added, reason) VALUES (?,?,?,?,?)",
-                     (stamp, args.klass, args.with_blocked, count, reason))
+        conn.execute("INSERT INTO schedules(at, klass, with_blocked, added, reason, success) VALUES (?,?,?,?,?,?)",
+                     (stamp, args.klass, args.with_blocked, count, reason, success))
 
 
 def _alert_status(ch):
@@ -194,25 +204,32 @@ def _reach(cconn, sconn, cfg, args, now) -> int:
         print(f"группа для проверок «{slug}» не найдена", file=sys.stderr)
         return 1
     active = set(jobs.enabled_servers(sconn, group))
-    items = reach.targets([(srv.name, reach.published_host(srv, group.transports))
+    items = reach.targets([(srv.name, reach.published_host(srv, [k for n, k in group.pairs if n == srv.name]))
                            for srv in sdb.list_servers(sconn) if srv.name in active], args.port)
     if not any(item.role == "server" for item in items):
         print("Нет активных серверов контрольной группы. Сводка сохранена без изменений.", file=sys.stderr)
         return 1
-    dead = 0
+    dead = unknown = 0
     for ch in chans:
         results = reach.probe_all(reach.tls_probe, ch.kind, ch.address, items)
         data = reach.summary(ch.name, results, now())
+        data["group"] = group.slug
+        unknown |= data["verdict"] == "unknown"
         if not reach.save_current_status(cconn, cfg.status_dir, ch, data):
             print(f"{ch.name}: канал изменился во время проверки", file=sys.stderr)
             dead = 1
             continue
         print(json.dumps(data, ensure_ascii=False) if args.json else reach.report(data, results))
         dead |= data["verdict"] == "dead"
-    return int(dead)
+    return 3 if unknown else int(dead)
 
 
 def _worker(cfg, now) -> int:
+    from ..config import public_base_error
+    error = public_base_error(cfg.public_base)
+    if error:
+        print(error, file=sys.stderr)
+        return 2
     s = sdb.connect(cfg.db)
     try:
         versions = settings.core_versions(s)   # смена версии ядра — перезапуск службы subs-checks

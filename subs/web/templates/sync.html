@@ -3,6 +3,9 @@
 {% block heading %}Синхронизация{% endblock %}
 {% block actions %}<a class="button" href="{{ P }}/sync?preview=1">Предпросмотр</a>{% endblock %}
 {% block body %}
+<a class="button" href="">Обновить</a>
+{% if local_sync and not polling %}<form method="post" action="{{ P }}/sync/retry"><button>Запустить синхронизацию</button></form>
+{% elif not local_sync %}<p>Для запуска нужен Linux. Здесь доступен предпросмотр по снимкам.</p>{% endif %}
 {% if show_preview %}
 <section class="panel"><h2>Прогноз по снимкам</h2>
 <p>Сетевые запросы, изменения реестра, очереди и публикации не выполняются.</p>
@@ -17,14 +20,15 @@
 </details>{% endif %}
 <h2>История запусков</h2>
 {% for run in runs %}<details class="panel"{% if loop.first %} open{% endif %}>
-<summary>{{ run.started_at }} · {{ run.origin }} · {{ 'идёт' if run.status == 'running' else 'ожидает блокировки' if run.status == 'waiting' else run.status }}
+<summary>{{ run.started_at }} · {{ run.origin }} · {{ run.label }}
 {% if run.retry_of %} · повтор запуска {{ run.retry_of }}{% endif %}</summary>
 <p>Панели</p><ul>{% for name, state in run.detail.get('servers', {}).items() %}
 <li><a href="{{ P }}/servers#server-{{ name }}">{{ name }}</a> · {{ state }}</li>{% endfor %}</ul>
 <p>Сборка</p><ul>{% for slug, state in run.detail.get('groups', {}).items() %}
-<li><a href="{{ P }}/groups/{{ slug }}">{{ slug }}</a> · {{ state }}</li>{% endfor %}</ul>
+<li id="run-{{ run.id }}-{{ slug }}"><a href="{{ P }}/groups/{{ slug }}">{{ slug }}</a> · {{ state }}</li>{% endfor %}</ul>
 {% for slug, change in run.detail.get('changes', {}).items() %}
 <p>{{ slug }}{% if change.kept %} · сохранена предыдущая выдача{% endif %}</p>
+{% for change_text in change.addresses %}<p>Смена адреса · {{ change_text }}</p>{% endfor %}
 {% for field, label in [('added','Добавлены'),('removed','Исчезли'),('excluded','Исключены настройками'),('missing','Не вошли в выдачу')] %}
 {% if change[field] %}<p>{{ label }} · {% for server, transport in change[field] %}{{ server }} {{ transport }}{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
 {% endfor %}{% endfor %}

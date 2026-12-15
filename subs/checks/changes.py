@@ -42,6 +42,14 @@ def diff_links(old: list[str], new: list[str], domains: dict[str, str]) -> list[
     return out
 
 
+def automatic_channels(sconn, channels):
+    raw = sdb.get_setting(sconn, "check_auto_channels", "")
+    if not raw:
+        return [ch.name for ch in channels]
+    allowed = json.loads(raw)
+    return [ch.name for ch in channels if allowed.get(ch.name) == ch.generation]
+
+
 def after_sync(cfg, sconn, published: dict[str, tuple[list[str], str]], now: str) -> str | None:
     slug = settings.get(sconn, "check_group")
     if slug not in published:
@@ -57,7 +65,7 @@ def after_sync(cfg, sconn, published: dict[str, tuple[list[str], str]], now: str
     active = set(jobs.enabled_servers(sconn, group))
     domains = domain_index(s for s in sdb.list_servers(sconn) if s.name in active)
     changed = ([(srv, tr, why) for srv, tr, why in diff_links(old, links, domains)
-                if srv in active and tr in group.transports] if old is not None else [])
+                if srv in active and (srv, tr) in group.pairs] if old is not None else [])
     out = None
     if changed:
         desc = "после изменения: " + "; ".join(f"{srv} {tr}: {what}" for srv, tr, what in changed[:3])
@@ -65,7 +73,16 @@ def after_sync(cfg, sconn, published: dict[str, tuple[list[str], str]], now: str
             desc += f" и ещё {len(changed) - 3}"
         cconn = cdb.connect(cfg.checks_db)
         try:
-            job, n = jobs.enqueue(cconn, sconn, "change", desc, now, pairs={(srv, tr) for srv, tr, _ in changed})
+            channels = cdb.list_channels(cconn, True)
+            chosen = automatic_channels(sconn, channels)
+            if not channels:
+                return f"{desc} → нет доступных каналов, проверка отложена"
+            if not chosen:
+                sdb.set_setting(sconn, key, json.dumps(links, ensure_ascii=False))
+                return f"{desc} → проверка отложена до расписания или ручного запуска"
+            job, n = jobs.enqueue(cconn, sconn, "change", desc, now, channels=chosen,
+                                  expected_routes={ch.name: ch.generation for ch in channels},
+                                  pairs={(srv, tr) for srv, tr, _ in changed})
         finally:
             cconn.close()
         if not n:

@@ -26,6 +26,7 @@ class GroupOutput:
     expected: int
     keep_previous: bool = True
     preserve_fingerprint: bool = False
+    allowed_hosts: set[str] | None = None
 
 
 def render_body(links: list[str]) -> str:
@@ -87,6 +88,13 @@ def _previous_complete(pub_dir: Path, group: GroupOutput, headers: str) -> bool:
         links = base64.b64decode(body, validate=True).decode().splitlines()
     except (FileNotFoundError, UnicodeError, ValueError):
         return False
+    if group.allowed_hosts is not None:
+        from urllib.parse import urlsplit
+        try:
+            if any(urlsplit(link).hostname not in group.allowed_hosts for link in links):
+                return False
+        except ValueError:
+            return False
     expected_nb = links if group.preserve_fingerprint else without_fp(links)
     return bool(links) and nb_body == render_body(expected_nb).encode()
 
@@ -137,11 +145,17 @@ def publish(pub_dir: Path, outputs: list[GroupOutput], interval_hours: int,
 
 
 def served_problems(pub_dir: Path, public_base: str, token: str, user_agents: dict[str, str],
-                    get: Callable[[str, str], tuple[int, Mapping[str, str], str]]) -> list[str]:
+                    get: Callable[[str, str], tuple[int, Mapping[str, str], str]], *, strict=False) -> list[str]:
     """Отдаёт ли Apache подписку после записи .htaccess. Ошибка в нём — 500 на весь каталог при файлах на месте:
     2026-10-02 sync отчитался published, а поймано ручным curl. Запрос — с User-Agent каждого клиента: neko
     получает <токен>.nb по правилу из .htaccess."""
     problems = []
+    expected = {}
+    if strict:
+        rules = (pub_dir / ".htaccess").read_text(encoding="utf-8")
+        block = rules.partition(f'<FilesMatch "^{token}(')[2].partition('</FilesMatch>')[0]
+        expected = {key.lower(): value.replace("%%", "%") for key, value in
+                    re.findall(r'Header set ([\w-]+) "([^"]*)"', block)}
     for client, ua in user_agents.items():
         name = token + NB_SUFFIX if "neko" in ua.lower() else token
         try:
@@ -153,7 +167,27 @@ def served_problems(pub_dir: Path, public_base: str, token: str, user_agents: di
         if code != 200:
             problems.append(f"раздача подписки ({client}): HTTP {code}")
         elif text.strip() != want.strip():
-            problems.append(f"раздача подписки ({client}): отдаётся не тот файл")
+            problems.append(f"раздача подписки ({client}): " + ("HTTP 200, " if strict else "") + "отдаётся не тот файл")
         elif "profile-title" not in headers:
-            problems.append(f"раздача подписки ({client}): нет заголовка profile-title (.htaccess)")
+            problems.append(f"раздача подписки ({client}): " + ("HTTP 200, " if strict else "") + "нет заголовка profile-title (.htaccess)")
+        elif strict:
+            wrong = [key for key in ("profile-title", "profile-update-interval", "announce", "support-url")
+                     if headers.get(key) != expected.get(key)]
+            if wrong or "profile-title" not in expected:
+                problems.append(f"раздача подписки ({client}): HTTP 200, проверьте заголовки " + ", ".join(wrong))
     return problems
+
+
+def invalid_variants(cfg, conn, group):
+    from . import db
+
+    errors = []
+    for suffix, label in (("", "Happ"), (NB_SUFFIX, "NekoBox")):
+        try:
+            body = (cfg.pub_dir / (group.token + suffix)).read_bytes()
+            checksum = db.get_setting(conn, f"body:{group.slug}:{suffix}", "")
+            if not base64.b64decode(body, validate=True).strip() or checksum and db.fingerprint(body.decode()) != checksum:
+                errors.append(label)
+        except (OSError, ValueError):
+            errors.append(label)
+    return errors

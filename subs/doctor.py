@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import os
+import shutil
+
+from .config import public_base_error
 import sqlite3
 import sys
 from hashlib import sha256
@@ -16,11 +19,26 @@ from .ownership import RegistryMismatch, check_directories
 from .publish import GroupOutput, NB_SUFFIX, TOKEN_RE, _previous_complete, render_htaccess
 
 
+def worker_status(cfg, now):
+    try:
+        heartbeat = (cfg.status_dir / "worker.stamp").read_text(encoding="utf-8").strip()
+        if 0 <= (datetime.fromisoformat(now) - datetime.fromisoformat(heartbeat)).total_seconds() <= 120:
+            return True, "Последний отклик " + heartbeat
+        reason = "Нет отклика с " + heartbeat
+    except (OSError, ValueError, TypeError):
+        reason = "Ожидается первый отклик"
+    return False, reason + ". Запустите subshelf-checks.service: systemctl start subshelf-checks.service"
+
+
 def readiness(cfg, conn, now: str) -> list[tuple[str, bool, str]]:
     group = db.get_group(conn, settings.get(conn, "check_group"))
     group_ok = bool(group and group.source_url is None and jobs.enabled_servers(conn, group))
     out = [("Контрольная группа", group_ok, group.slug if group_ok else
             "Выберите включённую управляемую группу с активным сервером.")]
+    error = public_base_error(cfg.public_base)
+    out.append(("Публичный адрес", not error, error or "HTTPS-адрес задан"))
+    out.append(("curl", bool(shutil.which("curl")), "Нужен для проверки каналов и загрузки подписки"))
+    out.append(("dig", bool(shutil.which("dig")), "Нужен для проверки имён"))
     for suffix, client in (("", "Happ"), (NB_SUFFIX, "NekoBox")):
         path = cfg.pub_dir / (group.token + suffix) if group_ok else None
         published = bool(path and path.is_file() and path.stat().st_size)
@@ -31,7 +49,7 @@ def readiness(cfg, conn, now: str) -> list[tuple[str, bool, str]]:
                   "для запуска нужен Linux" if not sys.platform.startswith("linux") else
                   "нет права на запуск" if not os.access(path, os.X_OK) else "")
         out.append((core, not reason, f"{path.name} · {reason or 'доступен для запуска'}"))
-    chans, schedule = [], {}
+    chans, schedule, attempts = [], {}, {}
     if cfg.checks_db.is_file():
         uri = cfg.checks_db.resolve().as_uri() + "?mode=ro"
         try:
@@ -42,7 +60,8 @@ def readiness(cfg, conn, now: str) -> list[tuple[str, bool, str]]:
                     raise sqlite3.DatabaseError("migration")
                 chans = checks_db.list_channels(c, enabled_only=True)
                 schedule = checks_db.last_schedule(c)
-                schedule.update({k: r["at"] for k, r in checks_db.last_attempts(c).items()})
+                attempts = checks_db.last_attempts(c)
+                schedule.update(dict(c.execute("SELECT klass, MAX(at) FROM schedules WHERE success=1 GROUP BY klass")))
         except sqlite3.DatabaseError:
             out.append(("Реестр проверок", False, "Не удалось прочитать базу проверок. Проверьте целостность и миграции при запуске исполнителя."))
     if chans:
@@ -61,16 +80,7 @@ def readiness(cfg, conn, now: str) -> list[tuple[str, bool, str]]:
         out.append(("Измерения", False, str(error)))
     else:
         out.append(("Измерения", True, "Параметры измерений корректны."))
-    try:
-        heartbeat = (cfg.status_dir / "worker.stamp").read_text(encoding="utf-8").strip()
-    except OSError:
-        heartbeat = ""
-    try:
-        responsive = 0 <= (datetime.fromisoformat(now) - datetime.fromisoformat(heartbeat)).total_seconds() <= 120
-    except ValueError:
-        responsive = False
-    out.append(("Исполнитель", responsive, f"Последний отклик {heartbeat}" if heartbeat
-                else "Запустите subshelf-checks.service."))
+    out.append(("Исполнитель", *worker_status(cfg, now)))
     for klass in sorted({ch.klass for ch in chans}):
         stamp = schedule.get(klass)
         interval = settings.get(conn, f"check_schedule_{klass}_hours")
@@ -84,6 +94,13 @@ def readiness(cfg, conn, now: str) -> list[tuple[str, bool, str]]:
                     f"интервал {interval} ч" if interval else "интервал не задан, регулярность не подтверждена")
             except (ValueError, TypeError):
                 detail = "Проверьте время вызова и интервал расписания"
+        attempt = attempts.get(klass)
+        if attempt:
+            if not attempt["success"]:
+                good = False
+                detail = f"Ошибка {attempt['at']}: {attempt['reason']}. Последний успех: {stamp or 'нет'}"
+            else:
+                detail += " · " + attempt["reason"]
         out.append((f"Планировщик {klass}", good, detail))
     return out
 
@@ -92,12 +109,14 @@ def readiness(cfg, conn, now: str) -> list[tuple[str, bool, str]]:
 def publication_issues(cfg, conn):
     """Report only group identifiers and file roles, including for unexpected files."""
     pub, export = cfg.pub_dir, cfg.export_dir
-    issues = []
+    issues = list(filter(None, [public_base_error(cfg.public_base)]))
     try:
         check_directories(conn, pub, export)
     except RegistryMismatch as error:
         issues.append(str(error))
     for directory, label in ((pub, "публикация"), (export, "экспорт")):
+        if db.get_setting(conn, "registry_id", "") and not (directory / ".subs-owner").is_file():
+            issues.append(f"{label}: восстановите .subs-owner из резервной копии этого реестра")
         if any(p.is_dir() for p in directory.glob(".subs-*")):
             issues.append(f"{label}: незавершённая замена")
     index = _read_previous(export / INDEX)

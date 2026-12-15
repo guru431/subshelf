@@ -48,12 +48,10 @@ def matrices(t, cells, chans) -> tuple[list[dict], list[dict]]:
     """Столбцы «цель через сервер» + каналы теста; по каждому имени — строки серверов."""
     info = json.loads(t["info"])
     by = {(x["part"], x["channel"], x["server"], x["name"]): x for x in cells}
-    in_test = {x["channel"] for x in cells if x["part"] == "dpi"}
+    in_test = {x["channel"]: x["channel_title"] or x["channel"] for x in cells if x["part"] == "dpi"}
     direct = next((x["channel"] for x in cells if x["part"] == "target"), None)
     columns = ([{"part": "target", "channel": direct, "title": "Цель через сервер"}] if direct else []) + \
-        [{"part": "dpi", "channel": ch.name, "title": ch.title} for ch in chans if ch.name in in_test]
-    for name in sorted(in_test - {ch.name for ch in chans}):
-        columns.append({"part": "dpi", "channel": name, "title": f"{name} (канал удалён)"})
+        [{"part": "dpi", "channel": name, "title": title} for name, title in in_test.items()]
     out = []
     for n in json.loads(t["names"]):
         used_on = {u.split(":")[0] for u in info.get(n, {}).get("used", [])}
@@ -93,6 +91,12 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
         by_name = {x.name: x for x in sdb.list_servers(s)}
         return [by_name[n] for n in jobs.enabled_servers(s, group)] if group else []
 
+    def selection(s, chans):
+        group = sdb.get_group(s, settings.get(s, "check_group"))
+        return sdb.fingerprint(json.dumps([group.version if group else "",
+                                           [(x.name, x.revision) for x in group_servers(s)],
+                                           [(ch.name, ch.generation) for ch in chans]]))
+
     def form(request: Request, c, s, error="", names_text="", scope="ru", picked=None):
         servers = group_servers(s)
         chans = cdb.list_channels(c, enabled_only=True)
@@ -100,12 +104,14 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
             picked = names.scope_servers(servers, scope if scope in names.SCOPES else "ru")
         # без автообновления: оно стирало бы имена, которые набирают, пока идёт прошлый тест
         return page(request, "names.html", error=error, names_text=names_text, scope=scope, servers=servers,
-                    picked=set(picked), chans=chans, cost=names.pair_cost(chans), scope_ru=SCOPE_RU,
+                    picked=set(picked), selection=selection(s, chans), chans=chans, cost=names.pair_cost(chans), scope_ru=SCOPE_RU,
                     needs_direct=names.direct_channel(chans) is None,
                     tests=[list_row(t) for t in cdb.list_name_tests(c)])
 
-    def create(c, s, lst: list[str], picked: list[str], scope: str) -> int:
+    def create(c, s, lst: list[str], picked: list[str], scope: str, expected) -> int:
         chans = cdb.list_channels(c, enabled_only=True)
+        if expected != selection(s, chans):
+            raise ValueError("Состав группы или каналы изменились. Проверьте обновлённую оценку перед запуском.")
         planned = names.plan_cells(lst, picked, chans)
         if not planned:
             raise ValueError("Нет ячеек для проверки. Включите канал и выберите доступный сервер.")
@@ -113,7 +119,8 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
         country = {x.name: x.country.upper() for x in all_servers}
         info = names.gather_info(lst, all_servers, lookup, ru_rule=all(country.get(p) == "RU" for p in picked))
         cdb.purge_name_tests(c)
-        return cdb.create_name_test(c, lst, picked, scope, info, planned, now())
+        return cdb.create_name_test(c, lst, picked, scope, info, planned, now(), selection=expected,
+                                    routes={ch.name: ch.generation for ch in chans})
 
     @app.get("/checks/names", response_class=HTMLResponse)
     def names_page(request: Request):
@@ -122,7 +129,7 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
 
     @app.post("/checks/names", response_class=HTMLResponse)
     def names_create(request: Request, names_text: str = Form(""), scope: str = Form("ru"),
-                     server: list[str] = Form([])):
+                     server: list[str] = Form([]), plan: str = Form("")):
         with cconn() as c, sconn() as s:
             servers = group_servers(s)
             picked = [x.name for x in servers if x.name in server]       # порядок группы, чужие отброшены
@@ -131,7 +138,7 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
                     raise ValueError("отметьте хотя бы один сервер")
                 lst = names.normalize_names(names_text)
                 label = scope if scope in names.SCOPES and picked == names.scope_servers(servers, scope) else "custom"
-                tid = create(c, s, lst, picked, label)
+                tid = create(c, s, lst, picked, label, plan)
             except ValueError as e:
                 return form(request, c, s, error=str(e), names_text=names_text, scope=scope, picked=server)
         return back(f"checks/names/{tid}")
@@ -144,13 +151,16 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
                 return back("checks/names")
             cells = [dict(r) for r in cdb.name_cells(c, test_id)]
             chans = cdb.list_channels(c)
+            pauses = list(c.execute("SELECT DISTINCT p.channel, p.until FROM pauses p JOIN name_cells n "
+                                    "USING(channel,server) WHERE n.test_id=? AND n.state='queued' AND p.until>?",
+                                    (test_id, now())))
         columns, mats = matrices(t, cells, chans)
-        summary = summary_rows(t, cells, {ch.name: ch.title for ch in chans})
+        summary = summary_rows(t, cells, {x["channel"]: x["channel_title"] or x["channel"] for x in cells})
         bad = {r["name"] for r in summary if r["kind"] == "bad"}
         for m in mats:
             m["open"] = m["name"] in bad or len(mats) == 1
         return page(request, "name_test.html", t=dict(t), servers=json.loads(t["servers"]), summary=summary,
-                    columns=columns, matrices=mats, done=sum(x["state"] == "done" for x in cells),
+                    columns=columns, matrices=mats, pauses=pauses, done=sum(x["state"] == "done" for x in cells),
                     total=len(cells), running=bool(cells) and t["finished_at"] is None, scope_ru=SCOPE_RU)
 
     @app.post("/checks/names/{test_id}/repeat")
@@ -167,7 +177,7 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
                 return form(request, c, s, "Исключены недоступные серверы: " + ", ".join(excluded)
                             + ". Проверьте обновлённую оценку перед запуском.", "\n".join(lst), t["scope"], picked)
             try:
-                tid = create(c, s, lst, picked, t["scope"] if not excluded else "custom")
+                tid = create(c, s, lst, picked, t["scope"] if not excluded else "custom", t["selection"])
             except ValueError as e:
                 return form(request, c, s, str(e), "\n".join(lst), t["scope"], picked)
         return back(f"checks/names/{tid}")

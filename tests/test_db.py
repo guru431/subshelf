@@ -213,3 +213,26 @@ def test_group_follows_registry_and_transport_order(conn):
     de02.position = -1
     db.upsert_server(conn, de02)
     assert [x.servers for x in db.list_groups(conn)] == [["de02", "pl01"]]
+
+
+def test_stale_group_does_not_unpublish_or_queue_deletes(conn):
+    g = make(conn, servers=["pl01", "de02"])
+    db.update_group(conn, g.slug, "Новое", g.servers, g.transports, "", labels="ab")
+    with pytest.raises(db.EditConflict):
+        db.update_group(conn, g.slug, g.title, ["pl01"], g.transports, "text",
+                        version=g.version, unpublish=lambda _: pytest.fail("unpublished"))
+    assert not db.pending_deletes(conn)
+    assert db.get_group(conn, g.slug).labels == "ab"
+
+
+def test_external_history_survives_switch(conn):
+    g = make(conn, servers=[], transports=[], upstream="https://first.example/test")
+    with conn:
+        db.record_external_import(conn, g.slug, {"a"}, NOW)
+    db.update_group(conn, g.slug, g.title, [], [], "", upstream="https://second.example/test")
+    assert len(db.external_import_history(conn, g.slug)) == 1
+    with conn:
+        db.record_external_import(conn, g.slug, {"b"}, NOW)
+    latest, older = db.external_import_history(conn, g.slug)
+    assert latest["series"] != older["series"]
+    assert latest["removed"] == 0

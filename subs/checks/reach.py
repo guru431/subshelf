@@ -161,6 +161,7 @@ def summary(channel: str, results: list[Reach], at: str) -> dict:
         "channel": channel,
         "at": at,
         "verdict": verdict(results),
+        "targets": sorted([[r.target.name, r.target.host, r.target.port] for r in servers]),
         "servers_total": len(servers),
         "servers_passed": len(passed),
         "passed": sorted(passed),

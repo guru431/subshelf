@@ -168,7 +168,7 @@ def test_cancel_job_preserves_started_and_moved_cells(conn):
     assert cdb.cancel_job(conn, original) == 1
     assert not cdb.start_cell(conn, batch[1])
     assert not cdb.start_cell(conn, batch[2])
-    assert cdb.retryable_cells(conn, original) == {d}
+    assert not cdb.retryable_cells(conn, original)
     [next_cell] = cdb.take_cells(conn, "home")
     assert next_cell.cell == b and next_cell.job_id == replacement
     assert cdb.get_channel(conn, "home").title == "Дом"
@@ -367,3 +367,25 @@ def test_settings_defaults_override_and_probe(tmp_path):
     with pytest.raises(ValueError):
         settings.put(s, "check_nonsense", "1")
     s.close()
+
+
+def test_cancel_immediately_finalizes_and_never_retries(conn):
+    cell = ("home", "happ", "node01", "ws")
+    job, _ = cdb.create_job(conn, "manual", "", [cell], T0)
+    assert cdb.cancel_job(conn, job, T0) == 1
+    assert not cdb.active_jobs(conn) and not cdb.retryable_cells(conn, job)
+    [detail] = cdb.job_details(conn, T0)
+    assert detail["cancelled"] == 1 and detail["skipped"] == 0 and detail["finished_at"] == T0
+
+
+def test_route_change_retires_mark_and_requires_new_traffic_estimate(conn):
+    cell = ("home", "happ", "node01", "ws")
+    cdb.add_mark(conn, "block", "home", "node01", "", "", "провайдер", T0)
+    versions = {cell[2:]: "my:v1"}
+    job, _ = cdb.create_job(conn, "manual", "", [cell], T0, versions=versions)
+    [taken] = cdb.take_cells(conn, "home")
+    cdb.finish_cell(conn, taken.id, skipped=True)
+    cdb.set_channel(conn, "home", klass="mobile")
+    routes = {"home": cdb.get_channel(conn, "home").generation}
+    assert not cdb.list_marks(conn) and cdb.list_marks(conn, obsolete=True)
+    assert cdb.retry_plan(conn, job, versions, routes) == ([], [cell])

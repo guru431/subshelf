@@ -165,3 +165,39 @@ def test_invalid_group_and_empty_reach_preserve_settings_and_status(home, seed_a
     path.write_text("before")
     assert cli.main(["check", "reach", "--channel", "home"]) == 1
     assert path.read_text() == "before"
+
+
+def test_partial_filter_does_not_queue_and_failed_schedule_is_not_healthy(home, seed_args, capsys, monkeypatch):
+    from subs.doctor import readiness
+    monkeypatch.setattr(cli, "now_iso", lambda: T0)
+    assert cli.main(seed_args) == 0
+    assert cli.main(["check", "run", "--server", "pl01", "--server", "missing"]) == 2
+    assert "missing" in capsys.readouterr().err
+    with closing(cdb.connect(home.checks_db)) as c:
+        assert not cdb.active_jobs(c)
+    with closing(sdb.connect(home.db)) as s:
+        settings.put(s, "check_schedule_wired_hours", "2")
+        sdb.set_group_enabled(s, "my", False)
+        assert cli.main(["check", "schedule", "wired"]) == 2
+        sdb.set_group_enabled(s, "my", True)
+        result = {k: (ok, text) for k, ok, text in readiness(home, s, T0)}
+        ok, text = result["Планировщик wired"]
+        assert not ok and "выключена" in text
+
+
+def test_reach_unknown_across_multiple_channels(home, seed_args, monkeypatch):
+    from subs.checks import reach
+    assert cli.main(seed_args) == 0
+    monkeypatch.setattr(reach, "tls_probe", lambda kind, *args: reach.Stage(
+        kind == "direct", 0.1, "", "" if kind == "direct" else "dns"))
+    assert cli.main(["check", "reach", "--channel", "home", "--channel", "mts"]) == 3
+
+
+def test_core_choice_must_be_installed(home, capsys):
+    home.cores_dir.mkdir()
+    (home.cores_dir / "xray-local").write_bytes(b"test")
+    assert cli.main(["check", "set", "check_core_xray", "local"]) == 0
+    assert cli.main(["check", "set", "check_core_xray", "missing"]) == 2
+    assert "xray-local" in capsys.readouterr().err
+    with closing(sdb.connect(home.db)) as s:
+        assert settings.core_versions(s)["xray"] == "local"

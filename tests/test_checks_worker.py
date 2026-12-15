@@ -588,3 +588,53 @@ def test_names_batch_yields_channel_slot(env):
          resolve=lambda host: "1.2.3.4").run_channel("home")
     left = {r["server"] for r in cdb.name_cells(env.checks(), tid) if r["state"] == "queued"}
     assert left == {"uk01"}                       # поток отдал слот: остальное — со следующего tick
+
+
+def test_disable_after_first_cell_skips_rest_of_batch(env):
+    c = env.checks()
+    job, count = enqueue(env, servers=["pl01"], transports=["ws"], channels=["home"])
+    assert count == 2
+    calls = []
+
+    def measure(*args):
+        calls.append(1)
+        cdb.set_channel(c, "home", enabled=False)
+        return CellResult("ok")
+
+    make(env, Ex(sub=body(["pl01"])), measure).run_channel("home")
+    assert len(calls) == 1
+    [totals] = cdb.job_details(c, T0)
+    assert totals["id"] == job and totals["skipped"] == 1 and totals["reasons"] == ["канал выключен"]
+
+
+def test_name_test_route_is_fixed_at_creation(env):
+    tid = name_test(env, ["test.example.org"], ["pl01"], channels=("mts",))
+    c = env.checks()
+    ch = cdb.get_channel(c, "mts")
+    ch.address = "192.0.2.31:1080"
+    ch.title = "Другой"
+    cdb.upsert_channel(c, ch)
+    make(env, Ex(), Runner(), resolve=lambda _: pytest.fail("unexpected DNS")).run_channel("mts")
+    [cell] = cdb.name_cells(c, tid)
+    assert cell["status"] == "skipped" and "маршрут" in cell["detail"]
+    assert cell["channel_title"] == "МТС"
+
+
+def test_failed_mail_records_retry_and_success_clears_error(env):
+    c = env.checks()
+    cdb.add_note(c, "channel", "mts", "отказ", T0)
+    worker = make(env, Ex(), Runner())
+
+    def unavailable(*args):
+        raise FileNotFoundError("missing")
+
+    worker.send = unavailable
+    worker._flush(c)
+    status = c.execute("SELECT * FROM mail_status").fetchone()
+    assert status["failed_at"] == T0 and status["retry_at"] == "2026-10-01T12:05:00"
+    assert cdb.pending_notes(c)
+    worker.send = lambda *args: None
+    worker.sleep(301)
+    worker._flush(c)
+    assert not cdb.pending_notes(c)
+    assert c.execute("SELECT failed_at FROM mail_status").fetchone()[0] is None

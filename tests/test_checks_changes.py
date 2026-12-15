@@ -95,3 +95,16 @@ def test_no_channels_preserves_change_and_group_switch_sets_baseline(env):
     sdb.create_group(s, "other", "Other", ["pl01"], ["ws"], "", T0)
     sdb.set_setting(s, "check_group", "other")
     assert changes.after_sync(cfg, s, {"other": (first, "published")}, T0) is None
+
+
+def test_automatic_channel_selection_is_bound_to_route(env):
+    import json
+    cfg, s = env
+    with closing(cdb.connect(cfg.checks_db)) as c:
+        home = cdb.get_channel(c, "home")
+        sdb.set_setting(s, "check_auto_channels", json.dumps({"home": home.generation}))
+        for path in ("/one", "/two"):
+            changes.after_sync(cfg, s, {"my": ([link("pl01", "ws", path=path)], "published")}, T0)
+        assert cdb.channels_with_work(c) == ["home"]
+        cdb.set_channel(c, "home", klass="mobile")
+        assert not changes.automatic_channels(s, cdb.list_channels(c, True))

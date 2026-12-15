@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS pauses (
     until TEXT NOT NULL,
     PRIMARY KEY (channel, server)
 );
+CREATE TABLE IF NOT EXISTS mass_scope (channel TEXT PRIMARY KEY, scope TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mail_status (
+    id INTEGER PRIMARY KEY, failed_at TEXT, reason TEXT, retry_at TEXT, expired INTEGER DEFAULT 0
+);
+INSERT OR IGNORE INTO mail_status(id) VALUES(1);
 CREATE TABLE IF NOT EXISTS worker_errors (
     channel TEXT PRIMARY KEY,
     at TEXT NOT NULL,
@@ -182,9 +187,15 @@ MARK_KINDS = ("block", "mute")
 CHANNEL_FIELDS = {"title", "kind", "address", "expect", "klass", "note", "enabled", "position",
                   "alerts_on", "alerts_off", "first_run_at", "broken", "mass"}
 # колонки, появившиеся после первой установки: CREATE TABLE IF NOT EXISTS их в готовую базу не добавит
-ADDED_COLUMNS = (("job_cells", "version", "TEXT NOT NULL DEFAULT ''"),
+ADDED_COLUMNS = (("schedules", "success", "INTEGER NOT NULL DEFAULT 0"),
+                 ("marks", "obsolete", "INTEGER NOT NULL DEFAULT 0"),
+                 ("name_cells", "generation", "TEXT NOT NULL DEFAULT ''"),
+                 ("name_cells", "channel_title", "TEXT NOT NULL DEFAULT ''"),
+                 ("name_tests", "selection", "TEXT NOT NULL DEFAULT ''"),
+                 ("job_cells", "version", "TEXT NOT NULL DEFAULT ''"),
                  ("job_cells", "generation", "TEXT NOT NULL DEFAULT ''"),
                  ("cell_state", "version", "TEXT NOT NULL DEFAULT ''"),
+                 ("channel_runs", "release", "TEXT NOT NULL DEFAULT ''"),
                  ("channel_runs", "generation", "TEXT NOT NULL DEFAULT ''"),
                  ("jobs", "totals", "TEXT"),
                  ("channels", "alerts_off", "INTEGER NOT NULL DEFAULT 0"),
@@ -224,6 +235,7 @@ class Mark:
     comment: str
     created_at: str
     until: str | None = None
+    obsolete: bool = False
 
 
 @dataclass
@@ -257,6 +269,7 @@ class NameCell:
     channel: str
     server: str
     name: str
+    generation: str = ""
 
 
 def connect(path: Path | str, *, read_copy=False) -> sqlite3.Connection:
@@ -280,6 +293,11 @@ def connect(path: Path | str, *, read_copy=False) -> sqlite3.Connection:
                     if "duplicate column" not in str(e):  # колонку уже добавил другой — не ошибка
                         raise
         conn.executescript("""
+            CREATE TRIGGER IF NOT EXISTS retire_route_marks AFTER UPDATE OF generation ON channels
+            WHEN NEW.generation != OLD.generation
+            BEGIN
+                UPDATE marks SET obsolete=1 WHERE channel=NEW.name;
+            END;
             CREATE TRIGGER IF NOT EXISTS change_route AFTER UPDATE OF kind, address, expect, klass ON channels
             WHEN NEW.kind != OLD.kind OR NEW.address != OLD.address OR NEW.expect != OLD.expect OR NEW.klass != OLD.klass
             BEGIN
@@ -431,7 +449,7 @@ def queued_cells(conn):
             for r in conn.execute("SELECT * FROM job_cells WHERE state='queued'")}
 
 
-def create_job(conn, reason: str, description: str, cells: list[Cell], now: str, *, versions=None) -> tuple[int | None, int]:
+def create_job(conn, reason: str, description: str, cells: list[Cell], now: str, *, versions=None, expected_routes=None) -> tuple[int | None, int]:
     """Новое задание. Ячейка, уже стоящая в очереди, второй раз не ставится; выполняющаяся —
     ставится: проверка после изменения должна пройти по новой ссылке. Задание «после изменения»
     забирает стоящие ячейки себе: иначе они пройдут с причиной расписания и регресс не даст письма сразу."""
@@ -439,6 +457,8 @@ def create_job(conn, reason: str, description: str, cells: list[Cell], now: str,
     with conn:
         conn.execute("BEGIN IMMEDIATE")          # чтение очереди и запись — без окна для второго create_job
         routes = {ch.name: ch.generation for ch in list_channels(conn)}
+        if expected_routes is not None and expected_routes != {ch.name: ch.generation for ch in list_channels(conn, True)}:
+            raise ValueError("Состав каналов изменился. Подтвердите новый расчёт.")
         wanted = [(*c, (versions or {}).get(c[2:], ""), routes.get(c[0], "")) for c in wanted]
         queued = queued_cells(conn)
         fresh = [c for c in wanted if c not in queued]
@@ -479,6 +499,14 @@ def take_cells(conn, channel: str, now: str | None = None, *, claim: bool = True
 
 def start_cell(conn, item: TakenCell) -> bool:
     with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        channel = get_channel(conn, item.cell[0])
+        if channel and (not channel.enabled or item.generation != channel.generation):
+            if conn.execute("UPDATE job_cells SET state='done' WHERE id=? AND job_id=? AND state='queued'",
+                            (item.id, item.job_id)).rowcount:
+                conn.execute("INSERT OR REPLACE INTO job_outcomes VALUES (?,?)",
+                             (item.id, "маршрут изменился" if channel.enabled else "канал выключен"))
+            return False
         return bool(conn.execute("UPDATE job_cells SET state='running' "
                                  "WHERE id=? AND job_id=? AND state='queued'", (item.id, item.job_id)).rowcount)
 
@@ -532,7 +560,7 @@ def _merge_queued(conn, channel=None, server=None) -> None:
 def abandon(conn, channel: str) -> None:
     """Выключенный канал снимается с очереди."""
     with conn:
-        conn.execute("INSERT OR REPLACE INTO job_outcomes SELECT id, 'skipped' FROM job_cells "
+        conn.execute("INSERT OR REPLACE INTO job_outcomes SELECT id, 'канал выключен' FROM job_cells "
                      "WHERE channel=? AND state IN ('queued', 'running')", (channel,))
         conn.execute("UPDATE job_cells SET state='done' WHERE channel=? AND state IN ('queued', 'running')",
                      (channel,))
@@ -578,7 +606,8 @@ def channels_with_work(conn, now: str | None = None) -> list[str]:
 def _save_totals(conn):
     conn.execute("""UPDATE jobs SET totals=(
         SELECT json_object('total', COUNT(*), 'done', COUNT(*),
-                           'skipped', COUNT(o.cell_id))
+                           'skipped', COUNT(CASE WHEN o.reason!='cancelled' THEN 1 END),
+                           'cancelled', COUNT(CASE WHEN o.reason='cancelled' THEN 1 END))
         FROM job_cells c LEFT JOIN job_outcomes o ON c.id=o.cell_id WHERE c.job_id=jobs.id)
         WHERE totals IS NULL AND EXISTS (SELECT 1 FROM job_cells WHERE job_id=jobs.id)
         AND NOT EXISTS (SELECT 1 FROM job_cells WHERE job_id=jobs.id AND state!='done')""")
@@ -610,7 +639,9 @@ def job_details(conn, now: str, limit: int = 20) -> list[dict]:
                LEFT JOIN job_outcomes AS o ON o.cell_id=jc.id WHERE jc.job_id=?""", (job["id"],)))
         job.update(total=len(rows), done=sum(r["state"] == "done" for r in rows),
                    running=sum(r["state"] == "running" for r in rows),
-                   skipped=sum(r["outcome"] in ("skipped", "cancelled") for r in rows))
+                   cancelled=sum(r["outcome"] == "cancelled" for r in rows),
+                   skipped=sum(r["outcome"] not in (None, "cancelled") for r in rows),
+                   reasons=sorted({r["outcome"] for r in rows if r["outcome"] not in (None, "skipped", "cancelled")}))
         totals = json.loads(job["totals"] or "{}")
         job["expired"] = bool(job["finished_at"] and (not rows or len(rows) < totals.get("total", 0)))
         if job["expired"]:
@@ -623,19 +654,34 @@ def job_details(conn, now: str, limit: int = 20) -> list[dict]:
     return jobs
 
 
-def cancel_job(conn, job_id: int) -> int:
+def cancel_job(conn, job_id: int, now=None) -> int:
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         n = conn.execute("INSERT OR REPLACE INTO job_outcomes SELECT id, 'cancelled' FROM job_cells "
                          "WHERE job_id=? AND state='queued'", (job_id,)).rowcount
         conn.execute("UPDATE job_cells SET state='done' WHERE job_id=? AND state='queued'", (job_id,))
+        _save_totals(conn)
+        conn.execute("UPDATE jobs SET finished_at=COALESCE(?,created_at) WHERE id=? AND finished_at IS NULL "
+                     "AND NOT EXISTS (SELECT 1 FROM job_cells WHERE job_id=? AND state!='done')", (now, job_id, job_id))
         return n
 
 
 def retryable_cells(conn, job_id: int) -> set[Cell]:
     return {tuple(row) for row in conn.execute(
         """SELECT channel, client, server, transport FROM job_cells AS j
-           JOIN job_outcomes AS o ON o.cell_id=j.id WHERE j.job_id=?""", (job_id,))}
+           JOIN job_outcomes AS o ON o.cell_id=j.id WHERE j.job_id=? AND o.reason!='cancelled'""", (job_id,))}
+
+
+def retry_plan(conn, job_id, versions, routes):
+    rows = conn.execute("""SELECT j.* FROM job_cells j JOIN job_outcomes o ON o.cell_id=j.id
+                           WHERE j.job_id=? AND o.reason!='cancelled'""", (job_id,))
+    same, changed = [], []
+    for row in rows:
+        cell = tuple(row[k] for k in ("channel", "client", "server", "transport"))
+        if cell[0] in routes and cell[2:] in versions:
+            target = same if (row["generation"], row["version"]) == (routes[cell[0]], versions[cell[2:]]) else changed
+            target.append(cell)
+    return same, changed
 
 
 def last_attempts(conn):
@@ -654,13 +700,20 @@ NAME_TESTS_KEEP = 50
 
 
 def create_name_test(conn, names: list[str], servers: list[str], scope: str, info: dict,
-                     cells: list[tuple[str, str, str, str]], now: str) -> int:
+                     cells: list[tuple[str, str, str, str]], now: str, *, selection="", routes=None) -> int:
     with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        channels = {ch.name: ch for ch in list_channels(conn, True)}
+        if routes is not None and routes != {n: ch.generation for n, ch in channels.items()}:
+            raise ValueError("Каналы изменились. Проверьте обновлённый расчёт.")
         tid = conn.execute("INSERT INTO name_tests (created_at, names, servers, scope, info) VALUES (?, ?, ?, ?, ?)",
                            (now, json.dumps(names), json.dumps(servers), scope,
                             json.dumps(info, ensure_ascii=False))).lastrowid
-        conn.executemany("INSERT INTO name_cells (test_id, part, channel, server, name) VALUES (?, ?, ?, ?, ?)",
-                         [(tid, *c) for c in cells])
+        conn.execute("UPDATE name_tests SET selection=? WHERE id=?", (selection, tid))
+        conn.executemany("INSERT INTO name_cells (test_id, part, channel, server, name, generation, channel_title) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                         [(tid, *c, channels[c[1]].generation if c[1] in channels else "",
+                           channels[c[1]].title if c[1] in channels else c[1]) for c in cells])
     return tid
 
 
@@ -676,7 +729,7 @@ def take_name_cells(conn, channel: str, now: str | None = None) -> list[NameCell
         rows = conn.execute("SELECT * FROM name_cells WHERE channel=? AND server=? AND state='queued' ORDER BY id",
                             (channel, first["server"])).fetchall()
         conn.executemany("UPDATE name_cells SET state='running' WHERE id=?", [(r["id"],) for r in rows])
-    return [NameCell(r["id"], r["test_id"], r["part"], r["channel"], r["server"], r["name"]) for r in rows]
+    return [NameCell(r["id"], r["test_id"], r["part"], r["channel"], r["server"], r["name"], r["generation"]) for r in rows]
 
 
 def finish_name_cell(conn, cell_id: int, status: str, detail: str, timings: dict, now: str) -> None:
@@ -751,9 +804,14 @@ def history(conn, cell: Cell, limit: int = 48, *, since="", offset=0) -> list:
                         (*cell, since, limit, offset)).fetchall()
 
 
-def last_success(conn, cell):
-    return conn.execute(f"SELECT * FROM results WHERE {_WHERE_CELL} AND status='ok' ORDER BY id DESC LIMIT 1",
-                        cell).fetchone()
+def last_success(conn, cell, group, generation, before=None):
+    rows = conn.execute(f"SELECT * FROM results WHERE {_WHERE_CELL} AND status='ok' AND (? IS NULL OR id<?) "
+                        "ORDER BY id DESC", (*cell, before, before))
+    for row in rows:
+        meta = observation(conn, row["id"])
+        if meta.get("group") == group and meta.get("generation") == generation:
+            return row
+    return None
 
 
 def get_state(conn, cell: Cell):
@@ -838,15 +896,15 @@ def bad_cells(conn) -> list:
 # --- прогоны каналов ----------------------------------------------------------
 
 def save_channel_run(conn, channel: str, ok: bool, ip: str, asn: str, org: str, detail: str, subs: dict,
-                     now: str, *, generation=None) -> int:
+                     now: str, *, generation=None, release="") -> int:
     with conn:
         if generation is None:
             ch = get_channel(conn, channel)
             generation = ch.generation if ch else ""
         return conn.execute(
-            """INSERT INTO channel_runs (channel, at, egress_ok, ip, asn, org, detail, subs, generation)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (channel, now, int(ok), ip, asn, org, detail, json.dumps(subs, ensure_ascii=False), generation)).lastrowid
+            """INSERT INTO channel_runs (channel, at, egress_ok, ip, asn, org, detail, subs, generation, release)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (channel, now, int(ok), ip, asn, org, detail, json.dumps(subs, ensure_ascii=False), generation, release)).lastrowid
 
 
 def last_channel_runs(conn) -> dict:
@@ -876,6 +934,13 @@ def add_mark(conn, kind: str, channel: str, server: str, transport: str, client:
         if until <= now:
             raise ValueError("Срок заглушения уже истёк")
     with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        applied = Mark(0, kind, channel, server, transport, client, comment, now)
+        for note in pending_notes(conn):
+            cell = (note.channel, note.client, note.server, note.transport)
+            if note.client and covers(applied, cell):
+                conn.execute("DELETE FROM notes WHERE id=?", (note.id,))
+                conn.execute(f"UPDATE cell_state SET alerted=0, suggested_block=0, suggested_unblock=0 WHERE {_WHERE_CELL}", cell)
         if kind == "block":
             conn.execute("""UPDATE cell_state SET ok_streak=0, suggested_unblock=0 WHERE channel=?
                             AND (?='' OR server=?) AND (?='' OR transport=?) AND (?='' OR client=?)""",
@@ -891,8 +956,8 @@ def delete_mark(conn, mark_id: int) -> None:
         conn.execute("DELETE FROM marks WHERE id=?", (mark_id,))
 
 
-def list_marks(conn) -> list[Mark]:
-    return [Mark(**dict(r)) for r in conn.execute("SELECT * FROM marks ORDER BY id")]
+def list_marks(conn, *, obsolete=False) -> list[Mark]:
+    return [Mark(**dict(r)) for r in conn.execute("SELECT * FROM marks WHERE obsolete=? ORDER BY id", (obsolete,))]
 
 
 def covers(m: Mark, cell: Cell) -> bool:
@@ -942,6 +1007,8 @@ def expire_pending_notes(conn, before: str) -> None:
                 conn.execute("UPDATE cell_state SET alerted=0, suggested_block=0, suggested_unblock=0 "
                              "WHERE channel=? AND client=? AND server=? AND transport=?",
                              tuple(row[key] for key in ("channel", "client", "server", "transport")))
+        if rows:
+            conn.execute("UPDATE mail_status SET expired=expired+?", (len(rows),))
         conn.executemany("DELETE FROM notes WHERE id=?", [(r["id"],) for r in rows])
 
 

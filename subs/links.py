@@ -24,9 +24,19 @@ def remark(server: str, country: str, key: str) -> str:
     return f"{f} {text}" if f else text
 
 
+def missing_parameters(ep: Endpoint) -> list[str]:
+    t = BY_KEY[ep.transport]
+    missing = []
+    if t.network in ("xhttp", "grpc", "ws") and not ep.path:
+        missing.append("serviceName" if t.network == "grpc" else "path")
+    if t.security == "reality":
+        missing.extend(key for key in ("pbk", "sni", "sid") if not getattr(ep, key))
+    return missing
+
+
 def build_link(domain: str, ep: Endpoint, uuid: str, name: str) -> str | None:
     t = BY_KEY[ep.transport]
-    if t.network in ("xhttp", "grpc", "ws") and not ep.path:
+    if missing_parameters(ep):
         return None
     params: list[tuple[str, str]] = [("type", t.network)]
     if ep.transport in VISION:
@@ -34,8 +44,6 @@ def build_link(domain: str, ep: Endpoint, uuid: str, name: str) -> str | None:
     if t.network == "ws":
         params.append(("path", ep.path))
     if t.security == "reality":
-        if not (ep.pbk and ep.sni and ep.sid):
-            return None
         params += [("security", "reality"), ("pbk", ep.pbk), ("sni", ep.sni), ("sid", ep.sid)]
     else:
         params.append(("security", "tls"))  # ws без TLS снаружи закрыт TLS входа tcp-tls
@@ -57,16 +65,19 @@ class ServerView:
 
 
 def group_links(slug: str, uuid: str, servers: list[ServerView],
-                transports: list[str]) -> tuple[list[str], list[str], int]:
+                transports: list[str], pairs=None) -> tuple[list[str], list[str], int]:
     wanted = set(transports)
     selected = [t.key for t in TRANSPORTS if t.key in wanted]
     links: list[str] = []
     problems: list[str] = []
+    expected = 0
     for s in servers:
+        keys = [key for key in selected if pairs is None or (s.name, key) in pairs]
+        expected += len(keys)
         if s.snapshot is None:
             problems.append(f"{s.name}: нет данных с панели")
             continue
-        for key in selected:
+        for key in keys:
             ep = s.snapshot.get(key)
             if ep is None:
                 problems.append(f"{s.name} {key}: нет такого входа")
@@ -83,4 +94,4 @@ def group_links(slug: str, uuid: str, servers: list[ServerView],
                 problems.append(f"{s.name} {key}: неполные параметры входа")
                 continue
             links.append(link)
-    return links, problems, len(servers) * len(selected)
+    return links, problems, expected

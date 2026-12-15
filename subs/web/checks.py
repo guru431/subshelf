@@ -12,6 +12,7 @@ from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse
 
 from .. import db as sdb
+from ..publish import invalid_variants
 from ..checks import channels as chan
 from ..checks import db as cdb
 from ..checks import alerts, jobs, parse, reach, settings
@@ -52,11 +53,13 @@ def cell_class(state, klass: str, blocked: bool, muted: bool, now: str) -> str:
     return cls
 
 
-def summary(states, marks, chans, servers, transports, now, broken=frozenset(), missing=frozenset()) -> dict[str, int]:
+def summary(states, marks, chans, servers, transports, now, broken=frozenset(), missing=frozenset(), pairs=None) -> dict[str, int]:
     out = dict.fromkeys((*SUMMARY_CLASS.values(), "stale"), 0)
     for ch in chans:
         for s in servers:
             for t in transports:
+                if pairs is not None and (s, t) not in pairs:
+                    continue
                 for cl in CLIENTS:
                     cell = (ch.name, cl.key, s, t)
                     if (s, t) in missing:
@@ -69,7 +72,8 @@ def summary(states, marks, chans, servers, transports, now, broken=frozenset(), 
     return out
 
 
-def group_badge(states, marks, chans, servers, transports, now, broken=frozenset(), missing=frozenset()) -> str:
+def group_badge(states, marks, chans, servers, transports, now, broken=frozenset(), missing=frozenset(),
+                pairs=None, runs=None) -> str:
     """По каждому каналу считаем пары со свежим «ok» у всех поддерживающих транспорт клиентов."""
     parts, all_ok = [], []
     measured = False
@@ -79,15 +83,35 @@ def group_badge(states, marks, chans, servers, transports, now, broken=frozenset
             measured = True
             continue
         total = ok = blocked = unknown = 0
+        limits = []
+        run = (runs or {}).get(ch.name)
+        downloads = json.loads(run["subs"] or "{}") if run else {}
+        def unsupported(cell):
+            return (cell in states and states[cell]["status"] == "unsupported"
+                    and not _stale(states[cell], ch.klass, bool(cdb.active_mark(marks, cell, "block", now)), now))
+
+        for cl in CLIENTS:
+            app = "Happ" if cl.key == "happ" else "NekoBox"
+            scoped = [(ch.name, cl.key, s, t) for s in servers for t in transports
+                      if pairs is None or (s, t) in pairs]
+            if scoped and all(unsupported(c) for c in scoped):
+                limits.append(f"{app}: нет поддерживаемых подключений")
+            if scoped and downloads.get(cl.key, "ok") != "ok":
+                fallback = " · резервная загрузка напрямую" if "получен напрямую" in downloads[cl.key] else ""
+                limits.append(f"{app}: подписка через канал недоступна{fallback}")
+        if limits:
+            parts.append(f"{ch.title}: " + "; ".join(limits))
+            measured = True
         for s in servers:
             for t in transports:
+                if pairs is not None and (s, t) not in pairs:
+                    continue
                 if (s, t) in missing:
                     total += 1
                     measured = True
                     continue
                 cells = [(ch.name, cl.key, s, t) for cl in CLIENTS]
-                applicable = [c for c in cells if c not in states or states[c]["status"] != "unsupported"
-                              or _stale(states[c], ch.klass, False, now)]
+                applicable = [c for c in cells if not unsupported(c)]
                 if not applicable:
                     continue
                 total += 1
@@ -96,7 +120,7 @@ def group_badge(states, marks, chans, servers, transports, now, broken=frozenset
                 classes = []
                 for c in applicable:
                     st = states.get(c)
-                    marked = bool(st is not None and st["status"] in ("fail", "degraded")
+                    marked = bool(st is not None
                                   and cdb.active_mark(marks, c, "block", now))
                     cls = cell_class(st, ch.klass, marked, False, now)
                     classes.append("none" if "stale" in cls.split() else cls)
@@ -108,7 +132,7 @@ def group_badge(states, marks, chans, servers, transports, now, broken=frozenset
                     unknown += 1
         if not total:
             continue
-        if ok == total:
+        if ok == total and not limits:
             all_ok.append(ch.title)
         else:
             details = []
@@ -120,17 +144,19 @@ def group_badge(states, marks, chans, servers, transports, now, broken=frozenset
     if not measured:
         return "ещё не проверялась"
     if all_ok:
-        parts.append(("остальные каналы" if parts else "все каналы") + ": всё работает")
+        parts.append(", ".join(all_ok) + ": подключения исправны" if parts else "все каналы: всё работает")
     return " · ".join(parts)
 
 
 def matrix_rows(states, marks, chans, clients, servers, transports, now, P, problems, collapsed,
-                broken=frozenset(), matrix_back="checks", missing=frozenset()) -> list[dict]:
+                broken=frozenset(), matrix_back="checks", missing=frozenset(), pairs=None) -> list[dict]:
     """broken — каналы, у которых последний прогон не прошёл самопроверку выхода: их колонка серая."""
     rows = []
     for s in servers:
         srows = []
         for t in transports:
+            if pairs is not None and (s, t) not in pairs:
+                continue
             cells = []
             for ch in chans:
                 for cl in clients:
@@ -180,15 +206,20 @@ def _run_text(row) -> str:
     return f"{row['ip']} · {row['asn']} · {when}" + (f" · подписка: {got}" if got else "")
 
 
-def _unblock(states, marks, titles, now) -> list[dict]:
-    out: dict[int, str] = {}
-    for cell, st in states.items():
-        m = cdb.active_mark(marks, cell, "block", now) if st["ok_streak"] >= 3 else None
-        if m is not None and m.id not in out:
-            ch, cl, srv, tr = cell
-            out[m.id] = (f"{srv} {BY_KEY[tr].label} ({BY_CLIENT[cl].label}) на канале {titles.get(ch, ch)} "
-                         "работает 3 проверки подряд — снять отметку «блокирует провайдер»?")
-    return [{"mark_id": k, "text": v} for k, v in out.items()]
+def _unblock(states, marks, titles, now, versions=None):
+    out = []
+    for mark in marks:
+        if mark.kind != "block":
+            continue
+        good, total = alerts.recovery(mark, states, versions)
+        if not good:
+            continue
+        title = f"{titles.get(mark.channel, mark.channel)} · {mark.server or 'все серверы'}"
+        text = f"{title}: работают 3 проверки подряд {good}/{total}."
+        if good != total:
+            text += " Восстановление частичное. Оставьте отметку только на проблемных ячейках."
+        out.append(dict(mark_id=mark.id, text=text, complete=good == total))
+    return out
 
 
 def startup_report(bad, candidates, down: set[str], marks, startup, now) -> list[dict]:
@@ -196,14 +227,16 @@ def startup_report(bad, candidates, down: set[str], marks, startup, now) -> list
     с подсказкой «блокировка провайдером» или «поломка». Отмеченное и заглушенное не показывается."""
     titles = {ch.name: ch.title for ch in startup}
     likely_block = {(ch, srv) for ch, srv, _ in candidates}
+    confirmed = {item[2] for item in candidates if isinstance(item[2], tuple)}
     rows: dict[tuple[str, str], dict] = {}
     for r in bad:
         cell = (r["channel"], r["client"], r["server"], r["transport"])
         if r["channel"] not in titles or cdb.active_mark(marks, cell, "block", now) \
                 or cdb.active_mark(marks, cell, "mute", now):
             continue
-        row = rows.setdefault((r["channel"], r["server"]), {"cells": [], "stages": set()})
+        row = rows.setdefault((r["channel"], r["server"]), {"cells": [], "stages": set(), "choices": []})
         row["cells"].append(f"{BY_KEY[r['transport']].label} ({BY_CLIENT[r['client']].label})")
+        row["choices"].append(("|".join((cell[0], cell[2], cell[3], cell[1])), row["cells"][-1], cell in confirmed))
         row["stages"].add(STAGE_RU.get(r["stage"], r["stage"]) or "—")
     out = []
     for (ch, srv), row in rows.items():
@@ -214,7 +247,7 @@ def startup_report(bad, candidates, down: set[str], marks, startup, now) -> list
         else:
             verdict = "Недостаточно сопоставимых свежих данных"
         out.append(dict(channel=ch, title=titles[ch], server=srv, block=(ch, srv) in likely_block, verdict=verdict,
-                        n=len(row["cells"]), stages=", ".join(sorted(row["stages"])), cells=", ".join(row["cells"])))
+                        n=len(row["cells"]), choices=row["choices"], stages=", ".join(sorted(row["stages"])), cells=", ".join(row["cells"])))
     return out
 
 
@@ -227,7 +260,8 @@ def current_diagnostics(states, marks, channels, servers, transports, runs, now,
                and not cdb.active_mark(marks, cell, "mute", now)
                and not cdb.active_mark(marks, cell, "block", now)}
     problems = [r for r in bad if (r["channel"], r["client"], r["server"], r["transport"]) in current]
-    comparable = [(r["channel"], r["server"], 1) for r in problems if r["stage"] == "net"
+    comparable = [(r["channel"], r["server"], (r["channel"], r["client"], r["server"], r["transport"]))
+                  for r in problems if r["stage"] == "net"
                   and any(current.get((channel, r["client"], r["server"], r["transport"])) == "ok"
                           for channel in eligible if channel != r["channel"])]
     down = set()
@@ -246,7 +280,10 @@ def current_diagnostics(states, marks, channels, servers, transports, runs, now,
 
 def egress_curl(args: list[str], timeout: float, stdin: str = ""):
     """curl для сверки выхода нового канала (в тестах подменяется)."""
-    return SubprocessExec({}).curl(args, timeout, stdin)
+    try:
+        return SubprocessExec({}).curl(args, timeout, stdin)
+    except OSError as error:
+        raise ValueError("Не удалось запустить curl. Установите curl или задайте ожидаемый выход вручную.") from error
 
 
 def new_socks_channel(curl, title: str, name: str, address: str, klass: str, expect: str) -> cdb.Channel:
@@ -287,13 +324,15 @@ def missing_links(cfg, s, group, servers, tkeys):
         published = link_index(parse.split_subscription(body), domains)
     except (OSError, ValueError):
         published = {}
-    return {(srv, tr) for srv in servers for tr in tkeys} - published.keys()
+    if invalid_variants(cfg, s, group):
+        published = {}
+    return {(srv, tr) for srv, tr in group.pairs if srv in servers and tr in tkeys} - published.keys()
 
 
-def slice_id(c, s, cells, probe):
-    routes = {ch.name: ch.generation for ch in cdb.list_channels(c, True)}
-    versions = jobs.versions(s)
-    scope = [(*cell, routes[cell[0]], versions.get(cell[2:])) for cell in sorted(cells)]
+def slice_id(routes, versions, cells, probe):
+    if not probe:
+        return ""
+    scope = [(*cell, routes.get(cell[0]), versions.get(cell[2:])) for cell in sorted(cells)]
     return sdb.fingerprint(json.dumps([scope, probe.volume_bytes, probe.parallel_n, probe.parallel_bytes]))
 
 
@@ -312,17 +351,24 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
             return None, [], []
         return group, jobs.enabled_servers(s, group), [t.key for t in TRANSPORTS if t.key in group.transports]
 
+    def current_states(c, s, group):
+        if group and not group.published_at and s.execute(
+                "SELECT 1 FROM withdrawal_epochs WHERE slug=?", (group.slug,)).fetchone():
+            return {}
+        return cdb.states(c, jobs.versions(s))
+
     def selected_rows(c, s, t, channel, client, server, problems, view):
         group, servers, tkeys = group_scope(s)
         chans = [ch for ch in cdb.list_channels(c, enabled_only=True) if not channel or ch.name == channel]
         clients = [cl for cl in CLIENTS if not client or cl.key == client]
-        states, marks = cdb.states(c, jobs.versions(s)), cdb.list_marks(c)
+        states, marks = current_states(c, s, group), cdb.list_marks(c)
         broken = {name for name, run in cdb.last_channel_runs(c).items() if not run["egress_ok"]}
         matrix_back = "checks?" + urlencode(dict(channel=channel, client=client, server=server,
                                                  problems=problems, view=view))
         missing = missing_links(cfg, s, group, servers, tkeys)
         rows = matrix_rows(states, marks, chans, clients, [n for n in servers if not server or n == server],
-                           tkeys, t, P, bool(problems), view == "servers", broken, matrix_back, missing)
+                           tkeys, t, P, bool(problems), view == "servers", broken, matrix_back, missing,
+                           set(group.pairs) if group else set())
         return rows
 
     @app.get("/checks", response_class=HTMLResponse)
@@ -334,10 +380,15 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
             all_chans = cdb.list_channels(c, enabled_only=True)
             chans = [ch for ch in all_chans if not channel or ch.name == channel]
             clients = [cl for cl in CLIENTS if not client or cl.key == client]
-            states, marks = cdb.states(c, jobs.versions(s)), cdb.list_marks(c)
+            states, marks = current_states(c, s, group), cdb.list_marks(c)
             titles = {ch.name: ch.title for ch in all_chans}
+            withdrawn = bool(group and not group.published_at and s.execute(
+                "SELECT 1 FROM withdrawal_epochs WHERE slug=?", (group.slug,)).fetchone())
             startup = [ch for ch in all_chans if not ch.alerts_on and not ch.alerts_off]
-            per_channel = len(servers) * len(tkeys) * len(CLIENTS)
+            versions = jobs.versions(s)
+            routes = {ch.name: ch.generation for ch in all_chans}
+            full = [(name, cl.key, *pair) for name in routes for pair in versions for cl in CLIENTS]
+            per_channel = len(versions) * len(CLIENTS)
             active = cdb.active_jobs(c)
             last_runs = cdb.last_channel_runs(c)
             broken = {name for name, run in last_runs.items() if not run["egress_ok"]}
@@ -348,19 +399,37 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
                 probe, probe_error = settings.probe(s), ""
             except ValueError as error:
                 probe, probe_error = None, str(error)
+            details = cdb.job_details(c, t)
+            for job in details:
+                job["plans"] = []
+                if job["skipped"] and not job["expired"]:
+                    for changed, scope in enumerate(cdb.retry_plan(c, job["id"], versions, routes)):
+                        if scope:
+                            mb = jobs.estimate_mb(sum(cell[0] in mobile for cell in scope), probe)
+                            job["plans"].append((changed, len(scope), mb, slice_id(routes, versions, scope, probe)))
+            report = startup_report(*current_diagnostics(states, marks, all_chans, servers, tkeys,
+                                                         last_runs, t, cdb.bad_cells(c)), marks, startup, t)
+            for item in report:
+                scope = [cell for cell in full if cell[0] == item["channel"] and cell[2] == item["server"]]
+                item.update(total=len(scope), working=sum(cell in states and states[cell]["status"] == "ok"
+                                                          for cell in scope))
             for row in rows:
+                row["selection"] = slice_id(routes, versions, row["scope"], probe)
                 row["mobile_mb"] = jobs.estimate_mb(sum(cell[0] in mobile for cell in row["scope"]), probe)
             ctx = dict(
-                msg=msg, group=group, chans=chans, clients=clients, all_clients=CLIENTS, all_chans=all_chans,
+                msg=msg, withdrawn=withdrawn, group=group, chans=chans, clients=clients, all_clients=CLIENTS, all_chans=all_chans,
                 servers=servers, filt=dict(problems=problems, channel=channel, client=client, server=server,
                                            view=view),
                 rows=rows, shown=len(shown), probe_error=probe_error, worker_errors=cdb.worker_errors(c),
-                slice_id=slice_id(c, s, shown, probe) if probe else "",
+                slice_id=slice_id(routes, versions, shown, probe),
+                full_id=slice_id(routes, versions, full, probe),
+                channel_ids={n: slice_id(routes, versions, [cell for cell in full if cell[0] == n], probe)
+                             for n in routes}, obsolete=cdb.list_marks(c, obsolete=True),
                 shown_mb=jobs.estimate_mb(sum(cell[0] in mobile for cell in shown), probe),
                 counts=summary(states, marks, all_chans, servers, tkeys, t, broken,
-                               missing_links(cfg, s, group, servers, tkeys)),
+                               missing_links(cfg, s, group, servers, tkeys), set(versions)),
                 runs={name: _run_text(r) for name, r in last_runs.items()}, next_run=NEXT_RUN,
-                jobs=cdb.job_details(c, t), refresh=bool(active), marks=marks, active_jobs=active,
+                jobs=details, refresh=bool(active), marks=marks, active_jobs=active,
                 expired={mark.id for mark in marks if mark.until and mark.until <= t},
                 last_schedule=cdb.last_schedule(c), attempts=cdb.last_attempts(c),
                 matrix_back="checks?" + urlencode(dict(channel=channel, client=client, server=server,
@@ -368,10 +437,7 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
                 est={ch.name: jobs.estimate_mb(per_channel, probe) for ch in all_chans},
                 est_mobile=jobs.estimate_mb(per_channel * len(mobile), probe),
                 startup=startup,
-                report=startup_report(*current_diagnostics(states, marks, all_chans, servers, tkeys,
-                                                          last_runs, t, cdb.bad_cells(c)), marks,
-                                      startup, t),
-                unblock=_unblock(states, marks, titles, t),
+                report=report, unblock=_unblock(states, marks, titles, t, versions),
                 calibration=settings.get(s, "check_calibration"))
         draft = getattr(request.state, "mark_error", None)
         return page(request, "checks.html", 400 if draft else 200, draft=draft, **ctx)
@@ -384,10 +450,10 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
             ch = cdb.get_channel(c, channel)
             if ch is None or client not in BY_CLIENT or transport not in BY_KEY:
                 return back("checks")
-            st = cdb.states(c, jobs.versions(s)).get(cell)
+            group, servers, transports = group_scope(s)
+            st = current_states(c, s, group).get(cell)
             res = cdb.get_result(c, st["last_result"]) if st and st["last_result"] else None
             observed = cdb.observation(c, res["id"]) if res else {}
-            group, servers, transports = group_scope(s)
             run = cdb.last_channel_runs(c).get(channel)
             missing = (server, transport) in missing_links(cfg, s, group, servers, transports)
             stamp = now()
@@ -397,25 +463,32 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
             since = (datetime.fromisoformat(stamp) - timedelta(hours=period)).isoformat() if period else ""
             records = cdb.history(c, cell, 101, since=since, offset=offset)
             samples = [dict(h) | {"cls": CLS.get(h["status"], "none")} for h in reversed(records[:100])]
-            last_ok = cdb.last_success(c, cell)
+            current_scope = (group.slug if group else "", ch.generation)
+            last_ok = cdb.last_success(c, cell, *current_scope)
             if samples:
                 start = datetime.fromisoformat(samples[0]["at"])
                 end = datetime.fromisoformat(samples[-1]["at"])
                 span = max(1, (end - start).total_seconds())
-                healthy = c.execute(
-                    "SELECT * FROM results WHERE channel=? AND client=? AND server=? AND transport=? "
-                    "AND status='ok' AND id<? ORDER BY id DESC LIMIT 1", (*cell, samples[0]["id"])).fetchone()
-                if healthy:
-                    healthy = dict(healthy) | {"shown_params": json.loads(healthy["params"] or "{}")}
+                baselines = {}
                 for sample in samples:
                     sample["position"] = (datetime.fromisoformat(sample["at"]) - start).total_seconds() * 100 / span
-                    sample["baseline"] = healthy
-                    sample["observation"] = cdb.observation(c, sample["id"])
+                    meta = sample["observation"] = cdb.observation(c, sample["id"])
+                    identity = (meta.get("group"), meta.get("generation"))
+                    sample["previous_scope"] = identity != current_scope
+                    if identity not in baselines:
+                        prior = cdb.last_success(c, cell, *identity, before=sample["id"])
+                        baselines[identity] = dict(prior, shown_params=json.loads(prior["params"])) if prior else None
+                    sample["baseline"] = baselines[identity]
                     sample["shown_params"] = json.loads(sample["params"] or "{}")
                     if sample["status"] == "ok":
-                        healthy = sample
+                        baselines[identity] = sample
             age = _hours(st["since"], stamp) if st else 0
-            ctx = dict(msg=msg, chan=ch, client=BY_CLIENT[client], server=server, transport=transport,
+            try:
+                probe = settings.probe(s)
+            except ValueError:
+                probe = None
+            ctx = dict(msg=msg, chan=ch, selection=slice_id({channel: ch.generation}, jobs.versions(s), [cell], probe),
+                       cell_mb=jobs.estimate_mb(1, probe) if ch.klass == "mobile" else 0, client=BY_CLIENT[client], server=server, transport=transport,
                        label=BY_KEY[transport].label, state=st, result=res,
                        state_class=cell_class(None if run and not run["egress_ok"] else st, ch.klass,
                                               bool(cdb.active_mark(marks, cell, "block", stamp)),
@@ -444,6 +517,8 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
             try:
                 stamp = now()
                 probe = settings.probe(s)
+                routes = {ch.name: ch.generation for ch in cdb.list_channels(c, True)}
+                versions = jobs.versions(s)
                 cells = jobs.cells_for(c, s, stamp, channels=[channel] if channel else None,
                                       clients=[client] if client else None, servers=[server] if server else None,
                                       transports=[transport] if transport else None)
@@ -452,13 +527,13 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
                 if visible:
                     rows = selected_rows(c, s, stamp, channel, client, server, problems, view)
                     shown = {cell for row in rows for cell in row["scope"]}
-                    if (shown_pairs or (not selection and not (channel and client))
-                            or (selection and selection != slice_id(c, s, shown, probe))):
-                        raise ValueError("Состав или объём проверки изменился. Подтвердите новый расчёт.")
                     cells = [cell for cell in cells if cell in shown]
                 if not cells:
                     raise ValueError("В выбранном срезе нет ячеек для проверки")
-                job, n = cdb.create_job(c, "manual", f"вручную: {what}", cells, stamp, versions=jobs.versions(s))
+                if shown_pairs or selection != slice_id(routes, versions, cells, probe):
+                    raise ValueError("Состав или объём проверки изменился. Подтвердите новый расчёт.")
+                job, n = cdb.create_job(c, "manual", f"вручную: {what}", cells, stamp,
+                                        versions=versions, expected_routes=routes)
                 text = (f"задание {job}: ячеек {n}, данные ~{jobs.estimate_mb(n, probe)} МБ" if job
                         else "эти ячейки уже стоят в очереди")
             except ValueError as e:
@@ -468,17 +543,22 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
     @app.post("/checks/jobs/{job_id}/cancel")
     def cancel_job(job_id: int, back_to: str = Form("checks")):
         with cconn() as c:
-            count = cdb.cancel_job(c, job_id)
+            count = cdb.cancel_job(c, job_id, now())
         return back(_with_msg(_safe(back_to), f"Отменено ожидающих ячеек: {count}"))
 
     @app.post("/checks/jobs/{job_id}/retry")
-    def retry_job(job_id: int, back_to: str = Form("checks")):
+    def retry_job(job_id: int, back_to: str = Form("checks"), selection: str = Form(""),
+                  changed: bool = Form(False)):
         with cconn() as c, sconn() as s:
             try:
                 stamp = now()
-                retry = cdb.retryable_cells(c, job_id)
-                eligible = [cell for cell in jobs.cells_for(c, s, stamp) if cell in retry]
-                job, count = cdb.create_job(c, "manual", f"повтор пропущенных из задания {job_id}", eligible, stamp, versions=jobs.versions(s))
+                versions = jobs.versions(s)
+                routes = {ch.name: ch.generation for ch in cdb.list_channels(c, True)}
+                eligible = cdb.retry_plan(c, job_id, versions, routes)[int(changed)]
+                if selection != slice_id(routes, versions, eligible, settings.probe(s)):
+                    raise ValueError("Маршрут, состав или объём изменился. Подтвердите новый расчёт в заданиях.")
+                job, count = cdb.create_job(c, "manual", f"повтор пропущенных из задания {job_id}",
+                                            eligible, stamp, versions=versions, expected_routes=routes)
             except ValueError as error:
                 return back(_with_msg(_safe(back_to), str(error), error=True))
         return back(_with_msg(_safe(back_to), f"Задание {job}: {count} ячеек" if job else "Нет доступных ячеек для повтора"))
@@ -506,18 +586,48 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
     @app.post("/checks/marks/bulk")
     def add_marks_bulk(request: Request, pick: list[str] = Form([]), comment: str = Form("")):
         """Стартовый отчёт: «блокирует провайдер» на выбранные пары «канал|сервер» разом."""
-        pairs = [(ch, srv) for ch, _, srv in (p.partition("|") for p in pick) if ch and srv]
+        pairs = [p.split("|") for p in pick if p.count("|") in (1, 3)]
+        whole = {tuple(p) for p in pairs if len(p) == 2}
+        pairs = [p for p in pairs if len(p) == 2 or tuple(p[:2]) not in whole]
         with cconn() as c:
             try:
                 if not pairs:
                     raise ValueError("ничего не выбрано")
-                for ch, srv in pairs:                 # комментарий общий: без него откажет уже первая
-                    cdb.add_mark(c, "block", ch, srv, "", "", comment, now())
+                for ch, srv, *scope in pairs:
+                    tr, client = scope or ("", "")
+                    cdb.add_mark(c, "block", ch, srv, tr, client, comment, now())
                 text = f"отметок «блокирует провайдер»: {len(pairs)}"
             except ValueError as e:
                 request.state.mark_error = dict(error=str(e), pick=pick, comment=comment)
                 return checks_page(request)
         return back(_with_msg("checks", text))
+
+    @app.post("/checks/marks/{mark_id}/narrow")
+    def narrow_mark(mark_id: int):
+        with cconn() as c, sconn() as s, c:
+            c.execute("BEGIN IMMEDIATE")
+            mark = next((m for m in cdb.list_marks(c) if m.id == mark_id and m.kind == "block"), None)
+            versions = jobs.versions(s)
+            states = current_states(c, s, group_scope(s)[0])
+            if not mark:
+                return back("checks")
+            keep = []
+            recovered = False
+            for pair in versions:
+                for client in CLIENTS:
+                    cell = (mark.channel, client.key, *pair)
+                    if cdb.covers(mark, cell):
+                        state = states.get(cell)
+                        if state and state["ok_streak"] >= 3:
+                            recovered = True
+                        elif not state or state["status"] != "unsupported":
+                            keep.append(cell)
+            if not recovered or not keep:
+                return back(_with_msg("checks", "Состав изменился. Проверьте отметку.", error=True))
+            c.execute("DELETE FROM marks WHERE id=?", (mark_id,))
+            c.executemany("INSERT INTO marks(kind, channel, client, server, transport, comment, created_at) "
+                          "VALUES ('block',?,?,?,?,?,?)", [(*cell, mark.comment, mark.created_at) for cell in keep])
+        return back(_with_msg("checks", f"Сохранены точечные отметки: {len(keep)}"))
 
     @app.post("/checks/marks/{mark_id}/delete")
     def delete_mark(mark_id: int, back_to: str = Form("checks")):
@@ -544,8 +654,16 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
                     "SELECT SUM(sent_at IS NULL), MAX(sent_at) FROM notes WHERE channel=?", (ch.name,)).fetchone()
                 notices[ch.name] = (configured, None if ch.alerts_on or (end and end <= now_stamp) else end,
                                     pending or 0, last)
-        reaches = {ch.name: reach.status_text(reach.read_status(cfg.status_dir, ch.name, ch.generation))
-                   for ch in chans}
+            group, servers, _ = group_scope(s)
+            targets = sorted([[srv.name, reach.published_host(srv, [k for n, k in group.pairs if n == srv.name]),
+                               reach.PORT] for srv in sdb.list_servers(s) if srv.name in servers])
+        reaches = {}
+        for ch in chans:
+            data = reach.read_status(cfg.status_dir, ch.name, ch.generation)
+            if data and (not group or data.get("group") != group.slug or data.get("targets") != targets):
+                reaches[ch.name] = "Сводка для прежней конфигурации. Проверьте адреса заново."
+            else:
+                reaches[ch.name] = reach.status_text(data)
         return page(request, "check_channels.html", 400 if error else 200, msg=msg, error=error,
                     new=new, editing=editing, draft=draft, chans=chans, runs=runs, reaches=reaches,
                     notices=notices, mail=mail)
@@ -561,7 +679,7 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
         with sconn() as s:
             group = sdb.get_group(s, settings.get(s, "check_group"))
             active = set(jobs.enabled_servers(s, group)) if group else set()
-            targets = [(x.name, reach.published_host(x, group.transports)) for x in sdb.list_servers(s)
+            targets = [(x.name, reach.published_host(x, [k for n, k in group.pairs if n == x.name])) for x in sdb.list_servers(s)
                        if x.name in active]
         if group is None:
             return back(_with_msg("checks/channels", "группа для проверок не найдена", error=True))
@@ -573,6 +691,7 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
         except ValueError as error:
             return back(_with_msg("checks/channels", str(error), error=True))
         data = reach.summary(ch.name, results, now())
+        data["group"] = group.slug
         with cconn() as c:
             if not reach.save_current_status(c, cfg.status_dir, ch, data):
                 return back(_with_msg("checks/channels", "Канал изменился во время проверки", error=True))

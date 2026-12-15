@@ -9,7 +9,10 @@
 <p>Строк в выдаче {{ entry.lines }} · неподходящих ссылок {{ entry.rejected }}</p>
 <p>{% for scheme, count in entry.formats.items() %}{{ scheme }} · {{ count }}{% if not loop.last %}, {% endif %}{% endfor %}</p>
 {% if entry.rejections %}<ul>{% for reason, count in entry.rejections.items() %}<li>{{ reason }} · {{ count }}</li>{% endfor %}</ul>{% endif %}
-{% if previous %}<p>Сравнение с {{ previous.imported_at }} · {{ previous.unique_count }} → {{ entry.unique_count }} узлов.
+{% if loop.first and entry.series != group.series %}<p>Новый источник ещё не импортирован.</p>{% endif %}
+<p>Источник №{{ entry.series }}</p>
+{% if previous and previous.series != entry.series %}<p>Начало новой серии после смены источника.</p>
+{% elif previous %}<p>Сравнение с {{ previous.imported_at }} · {{ previous.unique_count }} → {{ entry.unique_count }} узлов.
 Добавилось {{ entry.added }}, исчезло {{ entry.removed }}, осталось {{ entry.retained }}.</p>
 {% if entry.unique_count * 2 < previous.unique_count %}<p class="err">Количество узлов сократилось больше чем наполовину.</p>{% endif %}{% endif %}
 </details>{% else %}<p>История импортов пока пуста.</p>{% endfor %}

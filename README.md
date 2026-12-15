@@ -22,7 +22,14 @@ subshelf set-web-password
 python -m uvicorn subs.web.app:app --host 127.0.0.1 --port 8000
 ```
 
-Open `http://127.0.0.1:8000` and sign in as `admin`. For a 3x-ui panel you administer, add its URL, API token and public connection domain. Create a group in **Подписки** and select its servers and transports. The [deployment guide](docs/deployment.md) describes the required public endpoints, HTTPS subscription serving and periodic sync.
+Open `http://127.0.0.1:8000` and sign in as `admin`. This setup is for local preview. The example subscription origin disables sharing, QR downloads, URL exports and worker startup.
+
+1. Add a panel you administer under **Серверы**. Provide its API token and public connection domain. Check the saved settings and review which inbounds can produce links.
+2. Create a group from that server. Choose common transports or individual server and transport pairs. Review the projected publication count.
+3. Set `SUBS_PUBLIC_BASE` to your own HTTPS subscription origin in the service environment. Apply it to the dashboard, synchronization and worker processes.
+4. On Linux, run `subshelf sync`. Open **Поделиться** and check both client variants before distributing the URL.
+
+The [deployment guide](docs/deployment.md) describes the required public endpoints, HTTPS subscription serving and periodic sync.
 
 ## CLI and tests
 

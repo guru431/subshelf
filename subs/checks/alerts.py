@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import json
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -88,7 +89,7 @@ def _what(cell) -> str:
 
 
 def evaluate_run(conn, ch, egress_ok: bool, egress_detail: str, done: list[Done], now: str,
-                 *, configured: bool = True, initial=False) -> None:
+                 *, configured: bool = True, initial=False, versions=None) -> None:
     generation = ch.generation
     ch = cdb.get_channel(conn, ch.name)
     if ch is None or ch.generation != generation or not alerts_active(conn, ch, now) or not configured:
@@ -100,6 +101,14 @@ def evaluate_run(conn, ch, egress_ok: bool, egress_detail: str, done: list[Done]
         return
     if ch.broken:
         cdb.set_channel(conn, ch.name, broken=0)
+    scope = json.dumps(sorted((s, t, v.partition(":")[0]) for (s, t), v in (versions or {}).items()))
+    if ch.mass and versions is not None:
+        previous = conn.execute("SELECT scope FROM mass_scope WHERE channel=?", (ch.name,)).fetchone()
+        if not previous or scope != previous[0]:
+            with conn:
+                conn.execute("DELETE FROM notes WHERE kind='mass' AND channel=? AND sent_at IS NULL", (ch.name,))
+            cdb.set_channel(conn, ch.name, mass=0)
+            ch.mass = False
     marks = cdb.list_marks(conn)
     counted = [d for d in done if d.res.status in ("ok", "fail", "degraded")
                and not cdb.active_mark(marks, d.cell, "block", now)
@@ -113,15 +122,25 @@ def evaluate_run(conn, ch, egress_ok: bool, egress_detail: str, done: list[Done]
             cdb.add_note(conn, "mass", ch.name,
                          f"канал {ch.title}: массовый отказ — {len(bad)} из {len(counted)} ячеек; "
                          "вероятно, сам канал или контрольные URL, а не серверы", now)
+            with conn:
+                conn.execute("INSERT OR REPLACE INTO mass_scope VALUES (?,?)", (ch.name, scope))
             cdb.set_channel(conn, ch.name, mass=1)
         return
     elif ch.mass:
         cdb.set_channel(conn, ch.name, mass=0)
     for d in done:
-        _cell_note(conn, ch, d, marks, now)
+        _cell_note(conn, ch, d, marks, now, versions)
 
 
-def _cell_note(conn, ch, d: Done, marks, now: str) -> None:
+def recovery(mark, states, versions=None):
+    cells = (states.keys() if versions is None else
+             [(mark.channel, client, s, t) for s, t in versions for client in BY_CLIENT])
+    affected = [states.get(c) for c in cells if cdb.covers(mark, c)]
+    supported = [st for st in affected if st is None or st["status"] != "unsupported"]
+    return sum(bool(st and st["ok_streak"] >= 3) for st in supported), len(supported)
+
+
+def _cell_note(conn, ch, d: Done, marks, now: str, versions) -> None:
     st = cdb.get_state(conn, d.cell)
     if st is None:
         return
@@ -129,6 +148,11 @@ def _cell_note(conn, ch, d: Done, marks, now: str) -> None:
     blocked = cdb.active_mark(marks, d.cell, "block", now)
     if d.res.status == "ok":
         if blocked and st["ok_streak"] >= 3 and not st["suggested_unblock"]:
+            states = cdb.states(conn, versions)
+            good, total = recovery(blocked, states, versions)
+            if good != total or not total or any(st["suggested_unblock"] for cell, st in states.items()
+                                                if cdb.covers(blocked, cell)):
+                return
             cdb.add_note(conn, "unblock", ch.name,
                          f"{_what(d.cell)} на канале {ch.title} работает 3 проверки подряд — "
                          "отметку «блокирует провайдер» можно снять", now, client, server, transport)
@@ -185,7 +209,23 @@ def render_digest(notes: list[cdb.Note], down: set[str], titles: dict[str, str])
 
 def pending_digest(conn, now: str) -> tuple[list[cdb.Note], str, str]:
     deadline = (datetime.fromisoformat(now) - timedelta(days=2)).isoformat()
-    notes = [note for note in cdb.pending_notes(conn) if note.at >= deadline]
+    marks = cdb.list_marks(conn)
+    notes = []
+    for note in cdb.pending_notes(conn):
+        cell = (note.channel, note.client, note.server, note.transport)
+        if note.at < deadline or note.client and cdb.active_mark(marks, cell, "mute", now):
+            continue
+        if note.client:
+            block = cdb.active_mark(marks, cell, "block", now)
+            if note.kind == "unblock":
+                if not block:
+                    continue
+                good, total = recovery(block, cdb.states(conn))
+                if not total or good != total:
+                    continue
+            elif block:
+                continue
+        notes.append(note)
     titles = {ch.name: ch.title for ch in cdb.list_channels(conn)}
     subject, body = render_digest(notes, set(), titles)
     if notes:
@@ -207,6 +247,7 @@ def flush(conn, send, mail_to: str, dashboard_url: str, now: str) -> int:
         if dashboard_url:
             body += f"\n\nДашборд: {dashboard_url}\n"
         send(subject, body, mail_to)
+        conn.execute("UPDATE mail_status SET failed_at=NULL, reason=NULL, retry_at=NULL")
         cdb.mark_sent(conn, [n.id for n in notes], now)
         return len(notes)
 

@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from subs import db
 from subs.checks import db as cdb
-from subs.checks import jobs
+from subs.checks import jobs, settings
 from factory import check_channels
 from subs.config import Config
 from subs.transports import TRANSPORTS
@@ -20,7 +20,7 @@ T0 = "2026-10-01T12:00:00"
 
 @pytest.fixture
 def web(tmp_path, web_auth):
-    cfg = Config(db=tmp_path / "s.sqlite", pub_dir=tmp_path / "pub", public_base="https://subscriptions.example.org",
+    cfg = Config(db=tmp_path / "s.sqlite", pub_dir=tmp_path / "pub", public_base="https://192.0.2.10",
                  root_path="/subs", lock=tmp_path / "l", log=tmp_path / "log", checks_db=tmp_path / "c.sqlite",
                  web_auth=web_auth[0], status_dir=tmp_path / "status")
     s = db.connect(cfg.db)
@@ -39,7 +39,8 @@ def web(tmp_path, web_auth):
 def state(c, cell, status, stage="", params=None):
     res = SimpleNamespace(status=status, stage=stage, timings={"reply": 0.4}, detail="журнал",
                           params=params or {"fp": "", "sni": "tcp.example.org"}, core_version="xray-t")
-    rid = cdb.save_result(c, None, "schedule", cell, res, T0)
+    rid = cdb.save_result(c, None, "schedule", cell, res, T0,
+                          observation=dict(group="my", generation=cdb.get_channel(c, cell[0]).generation))
     cdb.put_state(c, cell, status=status, since=T0, last_at=T0, last_result=rid)
 
 
@@ -74,15 +75,20 @@ def test_problems_filter_and_collapsed_view(web):
 
 def test_run_button_enqueues_scope(web):
     client, s, c = web
-    assert "ячеек 16" in post(client, "/checks/run", channel="mts", server="pl01")   # 8 транспортов × 2 клиента
+    cells = jobs.cells_for(c, s, T0, channels=["mts"], servers=["pl01"])
+    selection = web_checks.slice_id({ch.name: ch.generation for ch in cdb.list_channels(c, True)},
+                                    jobs.versions(s), cells, settings.probe(s))
+    assert "ячеек 16" in post(client, "/checks/run", channel="mts", server="pl01", selection=selection)   # 8 транспортов × 2 клиента
     assert cdb.channels_with_work(c) == ["mts"]
-    assert "уже стоят в очереди" in post(client, "/checks/run", channel="mts", server="pl01")
+    assert "уже стоят в очереди" in post(client, "/checks/run", channel="mts", server="pl01", selection=selection)
 
 
 def test_visible_slice_queues_only_shown_row_and_rejects_empty_filter(web):
     client, _, c = web
     state(c, ("mts", "happ", "pl01", "tcp-tls"), "fail", "reply")
-    assert "ячеек 1" in post(client, "/checks/run", visible="1", channel="mts", client="happ", problems="1")
+    html = client.get("/checks?problems=1&channel=mts&client=happ").text
+    selection = html.split('name="selection" value="')[1].split('"')[0]
+    assert "ячеек 1" in post(client, "/checks/run", visible="1", selection=selection, channel="mts", client="happ", problems="1")
     assert "нет ячеек" in post(client, "/checks/run", visible="1", channel="home", client="happ", problems="1")
     assert [row.cell for row in cdb.take_cells(c, "mts")] == [("mts", "happ", "pl01", "tcp-tls")]
     assert not cdb.take_cells(c, "home")
@@ -123,7 +129,7 @@ def test_startup_report_lists_failures_and_marks_selected_at_once(web):
     report = r.split("Стартовая разметка")[1].split("</form>")[0]
     assert "uk01" in report and "похоже на блокировку провайдером" in report
     assert "pl01" in report and "Недостаточно сопоставимых свежих данных" in report
-    assert 'value="mts|uk01" checked' in report and 'value="site2|pl01">' in report
+    assert 'value="mts|uk01|ws|happ" checked' in report and 'value="site2|pl01">' in report
     text = post(client, "/checks/marks/bulk", pick=["mts|uk01", "site2|pl01"], comment="стартовый отчёт")
     assert text == "отметок «блокирует провайдер»: 2"
     assert {(m.kind, m.channel, m.server) for m in cdb.list_marks(c)} == {("block", "mts", "uk01"),
@@ -259,7 +265,7 @@ def test_group_badge_requires_fresh_results_for_each_applicable_client(web):
 
     assert badge(T0) == "МТС 0/1 (1 без свежих данных)"
     state(c, ("mts", "nekobox", "pl01", "xhttp-reality"), "unsupported")
-    assert badge(T0) == "все каналы: всё работает"
+    assert "нет поддерживаемых подключений" in badge(T0) and "всё работает" not in badge(T0)
     assert badge("2026-10-02T15:00:00") == "МТС 0/1 (1 без свежих данных)"
 
 
@@ -382,7 +388,10 @@ def test_delete_channel_from_dashboard(web):
     assert post(client, "/checks/channels/mts/delete", confirm="1") == "канал «МТС» удалён"
     assert cdb.get_channel(c, "mts") is None and cdb.states(c) == {}
     assert "только socks" in post(client, "/checks/channels/home/delete", confirm="1")
-    post(client, "/checks/run", channel="site2")
+    cells = jobs.cells_for(c, s, T0, channels=["site2"])
+    selection = web_checks.slice_id({"site2": cdb.get_channel(c, "site2").generation},
+                                    jobs.versions(s), cells, settings.probe(s))
+    post(client, "/checks/run", channel="site2", selection=selection)
     assert "сейчас проверяется" in post(client, "/checks/channels/site2/delete", confirm="1")
     assert cdb.get_channel(c, "site2") is not None
 
@@ -418,7 +427,95 @@ def test_reach_button_runs_and_shows_result(web, monkeypatch):
     assert "адреса прошли 1 из 2" in msg and "не проходят: uk01" in msg
     assert "оба контрольных адреса ответили" in client.get("/checks/channels").text
     assert "нет канала" in post(client, "/checks/channels/dacha/reach")
+    db.create_group(s, "other", "Other", ["pl01"], ["ws"], "", T0)
+    settings.put(s, "check_group", "other")
+    assert "прежней конфигурации" in client.get("/checks/channels").text
 
 
 def test_reach_column_before_first_run(web):
     assert "Нет корректной сводки проверки адресов" in web[0].get("/checks/channels").text
+
+
+def test_stale_row_rejects_new_mobile_route(web):
+    client, _, c = web
+    row = client.get("/checks").text.split('data-row="pl01-ws"')[1].split("</form>")[0]
+    selection = row.split('name="selection" value="')[1].split('"')[0]
+    cdb.add_channel(c, cdb.Channel("newmobile", "Дополнительный", "socks", "192.0.2.1:1080",
+                                   "asn:AS64496", "mobile"))
+    assert "изменился" in post(client, "/checks/run", server="pl01", transport="ws", selection=selection)
+    assert not cdb.active_jobs(c)
+
+
+def test_failed_download_is_separate_from_working_connections(web):
+    _, _, c = web
+    for client in ("happ", "nekobox"):
+        state(c, ("mts", client, "pl01", "ws"), "ok")
+    cdb.save_channel_run(c, "mts", True, "", "", "", "", {"happ": "ошибка · файл получен напрямую"}, T0)
+    badge = group_badge(cdb.states(c), [], [cdb.get_channel(c, "mts")], ["pl01"], ["ws"], T0,
+                        runs=cdb.last_channel_runs(c))
+    assert "Happ" in badge and "напрямую" in badge and "1/1" in badge and "всё работает" not in badge
+
+
+def test_curl_failure_keeps_channel_draft(web, monkeypatch):
+    client, _, c = web
+
+    def missing(*args):
+        raise FileNotFoundError("curl")
+
+    monkeypatch.setattr(web_checks.SubprocessExec, "curl", missing)
+    response = client.post("/checks/channels", data=dict(title="Новый", name="other", address="192.0.2.3:1080"))
+    assert response.status_code == 400 and "curl" in response.text and 'value="other"' in response.text
+    assert not cdb.get_channel(c, "other")
+
+
+def test_previous_group_is_not_used_as_success_and_history_is_newest_first(web):
+    client, s, c = web
+    cell = ("home", "happ", "pl01", "ws")
+    state(c, cell, "ok")
+    db.create_group(s, "other", "Other", ["pl01"], ["ws"], "", T0)
+    settings.put(s, "check_group", "other")
+    state(c, cell, "fail", "reply")
+    latest = cdb.history(c, cell)[0]
+    with c:
+        c.execute("UPDATE cell_observations SET data=json_set(data,'$.group','other') WHERE result_id=?",
+                  (latest["id"],))
+    text = client.get("/checks/cell?channel=home&client=happ&server=pl01&transport=ws").text
+    assert "Предыдущий успех" not in text and f"Последний успех · {T0}" not in text
+    assert text.index('id="measurement-2"') < text.index('id="measurement-1"')
+
+
+def test_pairs_matrix_and_disabled_control_group(web):
+    client, s, c = web
+    db.update_group(s, "my", "Family", ["pl01", "uk01"], ["tcp-tls", "ws"], "",
+                    selection=["pl01:ws", "uk01:tcp-tls"])
+    html = client.get("/checks").text
+    assert 'id="pair-pl01-ws"' in html and 'id="pair-pl01-tcp-tls"' not in html
+    assert len(jobs.cells_for(c, s, T0, channels=["home"])) == 4
+    for srv in db.list_servers(s):
+        srv.enabled = False
+        db.upsert_server(s, srv)
+    with pytest.raises(ValueError, match="pl01"):
+        settings.put(s, "check_group", "my")
+    assert "Группа не выбрана" in client.get("/settings").text
+    assert "Выбрать группу" in client.get("/checks/names").text
+
+
+def test_partial_recovery_narrows_server_mark(web, tmp_path):
+    from subs.publish import publish, GroupOutput
+    client, s, c = web
+    db.update_group(s, "my", "Family", ["pl01"], ["ws"], "")
+    mark = cdb.add_mark(c, "block", "mts", "pl01", "", "", "провайдер", T0)
+    first, second = [("mts", key, "pl01", "ws") for key in ("happ", "nekobox")]
+    state(c, first, "ok")
+    state(c, second, "fail")
+    cdb.put_state(c, first, ok_streak=3)
+    assert "Сузить отметку" not in client.get("/checks").text
+    group = db.get_group(s, "my")
+    publish(tmp_path / "pub", [GroupOutput(group.token, group.title, "",
+            [f"vless://{group.uuid}@xr.pl01.nodes.example.org:443?security=tls&type=ws&path=/"], 1)], 1, "")
+    with s:
+        db.set_group_status(s, group.slug, "published 1/1", T0)
+    assert "Сузить отметку" in client.get("/checks").text
+    post(client, f"/checks/marks/{mark}/narrow")
+    [remaining] = cdb.list_marks(c)
+    assert cdb.covers(remaining, second) and not cdb.covers(remaining, first)

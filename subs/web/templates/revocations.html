@@ -3,9 +3,14 @@
 {% block heading %}Отзыв доступа{% endblock %}
 {% block description %}Состояние ссылки и старого ключа после удаления или перевыпуска группы.{% endblock %}
 {% block actions %}
-{% if pending_count %}<form method="post" action="{{ P }}/revocations/retry"><button>Повторить общую синхронизацию</button></form>{% endif %}
+{% if local_sync and (pending_count or work) %}<form method="post" action="{{ P }}/revocations/retry"><button>Повторить общую синхронизацию</button></form>{% endif %}
 {% endblock %}
 {% block body %}
+{% if work %}<h2>Ожидающие действия на серверах</h2>
+{% for w in work %}<p><a href="{{ P }}/servers#server-{{ w.name }}">{{ w.name }}</a> · {{ w.reason }}
+{% if w.count %} · проверить удаление, операций {{ w.count }} · найдено в последнем снимке {{ w.known if w.known is not none else 'неизвестно' }}{% endif %}
+{% if w.restart %} · ожидает перезапуска Xray{% endif %}</p>{% endfor %}{% endif %}
+<h2>Отзыв групп</h2>
 {% if retry %}<p class="msg">Синхронизация запущена. Обновите страницу, чтобы увидеть результат.</p>{% endif %}
 {% if unlink_failed %}<p class="err">Сразу снять файлы ссылки не удалось. Синхронизация повторит попытку.</p>{% endif %}
 <form method="get" action="{{ P }}/revocations">
@@ -19,7 +24,7 @@
 {% for op in operations %}
 {% set confirmed = op.servers.values() | selectattr('0') | list | length %}
 <tr>
-<td><b>{{ op.title }}</b> <code>{{ op.slug }}</code><div class="muted">Отпечаток ссылки <code>{{ op.token_hash[:12] }}</code></div></td>
+<td><b>{{ op.title }}</b>{% if op.action == 'rotate' and op.id not in ages %} <a href="{{ P }}/#group-{{ op.slug }}">К актуальной карточке</a>{% endif %} <code>{{ op.slug }}</code><div class="muted">Отпечаток ссылки <code>{{ op.token_hash[:12] }}</code></div></td>
 <td>{{ "Перевыпуск" if op.action == "rotate" else "Удаление" }}<div class="muted">{{ op.created_at }}{% if op.id in ages %} · {{ ages[op.id] }}{% endif %}</div></td>
 <td>{% if published_hashes is none %}Файлы ссылки не удалось проверить{% elif op.token_hash in published_hashes %}Файлы ссылки ещё на диске{% else %}Ссылка погашена <span class="muted">(файлы сняты)</span>{% endif %}</td>
 <td>{% if op.servers %}Подтверждён отзыв на {{ confirmed }}/{{ op.servers|length }} узлах

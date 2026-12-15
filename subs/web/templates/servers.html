@@ -12,11 +12,13 @@
 {% set values = draft if draft and editing == s.name else s %}
 <article class="panel" id="server-{{ s.name }}">
 <div class="toolbar"><h2>{{ s.name }}</h2><span class="pill{{ ' off' if not s.enabled else '' }}">{{ 'Включён' if s.enabled else 'Выключен' }}</span></div>
+{% if msg and not editing and msg.startswith(s.name ~ ":") %}<p class="msg" role="status">{{ msg }}</p>{% endif %}
 <p>{{ s.domain }} · {% if s.snapshot_at %}снимок {{ s.snapshot_at }}{% else %}снимка нет{% endif %}</p>
 {% if s.last_error %}<p class="err">Ошибка {{ s.last_try_at }} · {{ s.last_error }}</p>{% endif %}
 <p>Группы ({{ associated[s.name]|length }}) ·
 {% for g in associated[s.name] %}<a href="{{ P }}/groups/{{ g.slug }}">{{ g.title }}</a>{% if g.servers|length == 1 %} (единственный сервер){% endif %}{% if not loop.last %}, {% endif %}
 {% else %}связей нет{% endfor %}</p>
+{% if s.enabled and s.snapshot and s.snapshot != "{}" %}<a class="button" href="{{ P }}/groups/new?server={{ s.name }}">Создать группу с этим сервером</a>{% elif not s.api_token %}<p>Сервер выключен до ввода API-токена и явного включения.</p>{% endif %}
 <button type="button" data-open-dialog="edit-server-{{ s.name }}">Изменить {{ s.name }}</button>
 <dialog class="editor-sheet" id="edit-server-{{ s.name }}" aria-labelledby="edit-server-title-{{ s.name }}"
         {% if editing == s.name %}data-open-on-load{% endif %}>
@@ -32,6 +34,7 @@
 <label>Домен<input type="text" name="domain" value="{{ values.domain }}" required></label>
 <label>Страна<input type="text" name="country" value="{{ values.country }}" maxlength="2"></label>
 </div>
+<p>После смены домена следующая сборка заменит старые адреса или снимет выдачу, если собрать её не удастся.</p>
 <p><label><input type="checkbox" name="enabled" value="1"{% if values.enabled %} checked{% endif %}>Включён</label></p>
 <div class="form-actions"><button class="primary">Сохранить</button>
 <button formaction="{{ P }}/servers/{{ s.name }}/check" name="preview" value="1">Проверить введённые данные</button></div>
@@ -48,7 +51,6 @@
 {% endif %}
 </article>
 {% endfor %}
-{% if msg and not editing %}<p class="msg" role="status">{{ msg }}</p>{% endif %}
 <div class="form-panel" id="add-server"><h2>Новый сервер</h2>
 {% if editing == "new" and error %}<p class="err" role="alert">{{ error }}</p>{% endif %}
 {% set values = draft if editing == "new" else none %}
@@ -60,7 +62,7 @@
   <label>Внутренний адрес панели<input type="text" name="panel_url" value="{{ values.panel_url or '' }}" placeholder="https://адрес:порт/путь" required></label>
   <label>Домен подключения<input type="text" name="domain" value="{{ values.domain or '' }}" placeholder="node.example.org" required></label>
   </div>
-  <p><label>API-токен панели<input type="password" name="api_token" autocomplete="new-password"></label></p>
+  <p><label>API-токен панели (без него сервер сохранится выключенным)<input type="password" name="api_token" autocomplete="new-password"></label></p>
   <p><button class="primary">Добавить сервер</button></p>
 </form>
 </div>

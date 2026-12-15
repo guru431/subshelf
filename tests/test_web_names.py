@@ -1,4 +1,5 @@
 import json
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,6 +13,10 @@ from subs.transports import TRANSPORTS
 from subs.web.app import create_app
 
 T0 = "2026-10-07T02:00:00"
+
+
+def form_plan(client):
+    return re.search('name="plan" value="([^"]+)"', client.get("/checks/names").text)[1]
 
 
 @pytest.fixture
@@ -47,16 +52,16 @@ def test_form_shows_group_servers_channels_and_nav(web):
 
 def test_create_rejects_bad_input_without_creating(web):
     client, s, c = web
-    r = client.post("/checks/names", data={"names_text": "192.0.2.4", "scope": "ru", "server": ["localnode"]})
+    r = client.post("/checks/names", data={"plan": form_plan(client), "names_text": "192.0.2.4", "scope": "ru", "server": ["localnode"]})
     assert r.status_code == 200 and "не имя хоста: 192.0.2.4" in r.text
-    r = client.post("/checks/names", data={"names_text": "ya.ru", "scope": "ru"})
+    r = client.post("/checks/names", data={"plan": form_plan(client), "names_text": "ya.ru", "scope": "ru"})
     assert "отметьте хотя бы один сервер" in r.text
     assert cdb.list_name_tests(c) == []
 
 
 def test_create_queues_cells_and_info(web):
     client, s, c = web
-    r = client.post("/checks/names", data={"names_text": "https://Strm.Yandex.ru/\nya.ru", "scope": "ru",
+    r = client.post("/checks/names", data={"plan": form_plan(client), "names_text": "https://Strm.Yandex.ru/\nya.ru", "scope": "ru",
                                            "server": ["localnode", "ru01"]}, follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/subs/checks/names/1"
     t = cdb.name_test(c, 1)
@@ -69,13 +74,13 @@ def test_create_queues_cells_and_info(web):
 
 def test_custom_scope_label(web):
     client, s, c = web
-    client.post("/checks/names", data={"names_text": "ya.ru", "scope": "ru", "server": ["ru01"]})
+    client.post("/checks/names", data={"plan": form_plan(client), "names_text": "ya.ru", "scope": "ru", "server": ["ru01"]})
     assert cdb.name_test(c, 1)["scope"] == "custom"
 
 
 def test_test_page_running_then_verdicts(web):
     client, s, c = web
-    client.post("/checks/names", data={"names_text": "yastatic.net\nstrm.yandex.ru", "scope": "ru",
+    client.post("/checks/names", data={"plan": form_plan(client), "names_text": "yastatic.net\nstrm.yandex.ru", "scope": "ru",
                                        "server": ["localnode"]})
     r = client.get("/checks/names/1")
     assert r.status_code == 200 and "… идёт" in r.text and ">Обновить</a>" in r.text
@@ -101,7 +106,7 @@ def test_used_name_is_marked_in_matrix(web):
 
 def test_repeat_and_missing_test(web):
     client, s, c = web
-    client.post("/checks/names", data={"names_text": "ya.ru", "scope": "ru", "server": ["localnode", "ru01"]})
+    client.post("/checks/names", data={"plan": form_plan(client), "names_text": "ya.ru", "scope": "ru", "server": ["localnode", "ru01"]})
     r = client.post("/checks/names/1/repeat", follow_redirects=False)
     assert r.headers["location"] == "/subs/checks/names/2"
     assert json.loads(cdb.name_test(c, 2)["servers"]) == ["localnode", "ru01"]
@@ -110,6 +115,32 @@ def test_repeat_and_missing_test(web):
 
 def test_form_does_not_refresh_away_typed_names(web):
     client, s, c = web
-    client.post("/checks/names", data={"names_text": "ya.ru", "scope": "ru", "server": ["localnode"]})
+    client.post("/checks/names", data={"plan": form_plan(client), "names_text": "ya.ru", "scope": "ru", "server": ["localnode"]})
     r = client.get("/checks/names")
     assert "в очереди" in r.text and 'http-equiv="refresh"' not in r.text
+
+
+def test_repeat_and_stale_form_require_new_estimate(web):
+    client, _, c = web
+    data = {"plan": form_plan(client), "names_text": "ya.ru", "scope": "ru", "server": ["localnode"]}
+    client.post("/checks/names", data=data)
+    cdb.add_channel(c, cdb.Channel("newmobile", "Дополнительный", "socks", "192.0.2.1:1080",
+                                   "asn:AS64496", "mobile"))
+    for path in ("/checks/names", "/checks/names/1/repeat"):
+        page = client.post(path, data=data)
+        assert "обновлённую оценку" in page.text and "Дополнительный" in page.text
+    assert len(cdb.list_name_tests(c)) == 1
+
+
+def test_historical_name_column_keeps_original_channel_title(web):
+    client, _, c = web
+    original = cdb.get_channel(c, "mts")
+    tid = cdb.create_name_test(c, ["test.example.org"], ["localnode"], "custom", {},
+                               [("dpi", "mts", "localnode", "test.example.org")], T0)
+    [cell] = cdb.take_name_cells(c, "mts")
+    cdb.finish_name_cell(c, cell.id, "blocked", "отказ", {}, T0)
+    cdb.close_finished_name_tests(c, T0)
+    cdb.delete_channel(c, "mts")
+    cdb.add_channel(c, cdb.Channel("mts", "Новый канал", "socks", "192.0.2.2:1080", "asn:AS64497", "mobile"))
+    page = client.get(f"/checks/names/{tid}").text
+    assert original.title in page and "Новый канал" not in page

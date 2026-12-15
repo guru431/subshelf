@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
@@ -19,7 +20,7 @@ from .export import export_groups, export_path
 from .checks import cli as checks_cli
 from .checks import settings as check_settings
 from .checks.changes import after_sync
-from .config import Config, from_env, read_inventory
+from .config import public_base_error, Config, from_env, read_inventory
 from .doctor import publication_issues, readiness
 from .ownership import RegistryMismatch, check_directories, ensure_owner
 from .panel import PanelClient, PanelError, create_api_token
@@ -163,15 +164,21 @@ def _sync(cfg: Config, conn, run_id: int | None = None) -> int:
         db.claim_sync_run(conn, run_id, now_iso())
         owner = ensure_owner(conn, cfg.pub_dir, export_path(cfg))
         uas = {c: check_settings.get(conn, f"check_ua_{c}") for c in ("happ", "nekobox")}
+        base_error = public_base_error(cfg.public_base)
         rep = run_sync(conn, lambda s: PanelClient(s.panel_url, s.api_token), cfg.pub_dir, now_iso,
-                       on_published=lambda pub: checks.append(after_sync(cfg, conn, pub, now_iso()) or ""),
-                       check_served=lambda token: served_problems(cfg.pub_dir, cfg.public_base, token, uas,
-                                                                  _http_get))
+                       on_published=None if base_error else lambda pub: checks.append(after_sync(cfg, conn, pub, now_iso()) or ""),
+                       public_base=cfg.public_base,
+                       check_served=None if base_error else lambda token: served_problems(
+                           cfg.pub_dir, cfg.public_base, token, uas, _http_get, strict=True))
+        if base_error:
+            rep.problems.append(base_error)
+            export_failed = True
         try:
             with db.write_transaction(conn):
                 live = [(g.slug, g.title, g.token) for g in db.list_groups(conn, enabled_only=True)
                         if all((cfg.pub_dir / name).is_file() for name in (g.token, g.token + NB_SUFFIX))]
-                export_groups(export_path(cfg), live, cfg.public_base, owner=owner)
+                if not base_error:
+                    export_groups(export_path(cfg), live, cfg.public_base, owner=owner)
         except Exception as e:
             export_failed = True
             rep.problems.append(f"папка подписок: {e}")
@@ -233,13 +240,22 @@ def main(argv=None) -> int:
     p.add_argument("--dry-run", action="store_true", help="показать изменения без запросов и записи")
     p = sub.add_parser("confirm-panel-move", help="подтвердить перенос той же панели для ожидающих действий")
     p.add_argument("name")
-    p = sub.add_parser("set-token", help="задать API-токен панели (читается со stdin)")
+    p = sub.add_parser("set-token", help="записать токен со stdin без изменения состояния сервера, в том числе первый")
+    p.add_argument("--enable", action="store_true", help="включить сервер после записи")
     p.add_argument("name")
     p = sub.add_parser("set-web-password", help="задать пароль дашборда (читается со stdin)")
     p.add_argument("--user", default="admin")
     checks_cli.add_parser(sub)
     args = ap.parse_args(argv)
     cfg = from_env()
+    try:
+        return _dispatch(args, cfg)
+    except sqlite3.DatabaseError:
+        print(f"Не удалось прочитать реестр {cfg.db}. Проверьте путь SUBS_DB и резервную копию.", file=sys.stderr)
+        return 2
+
+
+def _dispatch(args, cfg):
     if args.cmd == "doctor":
         with closing(db.read_copy(cfg.db)) as conn:
             if args.publication:
@@ -260,6 +276,9 @@ def main(argv=None) -> int:
         with closing(db.read_copy(cfg.db)) as conn:
             print(json.dumps(preview_sync(conn, cfg.pub_dir), ensure_ascii=False, indent=2))
         return 0
+    if args.cmd == "sync" and sys.platform != "linux":
+        print("Синхронизация доступна на Linux. Используйте sync --dry-run для предпросмотра.", file=sys.stderr)
+        return 2
     if args.cmd == "sync" and not cfg.db.is_file():
         try:
             with closing(db.read_copy(cfg.db)) as copy:
@@ -312,9 +331,9 @@ def main(argv=None) -> int:
         if not token:
             print("Пустой API-токен", file=sys.stderr)
             return 1
-        s.api_token, s.enabled = token, True
+        s.api_token, s.enabled = token, s.enabled or args.enable
         db.upsert_server(conn, s)
-        print(f"{args.name}: токен записан, сервер включён")
+        print(f"{args.name}: токен записан, " + ("сервер включён" if s.enabled else "сервер выключен, для включения используйте --enable"))
         return 0
     finally:
         conn.close()

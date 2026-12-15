@@ -117,7 +117,7 @@ def test_changed_panel_does_not_publish_snapshot_for_old_address(env):
     conn, panels, pub, sync = env
     g = group(conn, servers=["pl01"], transports=["tcp-tls"])
     sync()
-    before = lines(pub, g.token)
+    assert lines(pub, g.token)
     server = db.get_server(conn, "pl01")
     server.panel_url = "https://new.example.org/p"
     server.domain = "New.Example.org"
@@ -125,8 +125,8 @@ def test_changed_panel_does_not_publish_snapshot_for_old_address(env):
     panels["pl01"].offline = True
     result = sync()
     assert db.get_server(conn, "pl01").snapshot is None
-    assert result.groups["fam"] == "kept-previous 0/1" and result.problems
-    assert lines(pub, g.token) == before
+    assert result.groups["fam"] == "not-published 0/1" and result.problems
+    assert not (pub / g.token).exists() and result.changes["fam"]["addresses"]
 
 
 @pytest.mark.parametrize("failure", ["status", "commit"])
@@ -204,7 +204,7 @@ def test_waiting_deletes_are_reported_until_server_answers(env):
         for t in TRANSPORTS:
             db.queue_delete(conn, n, client_email("fam", t.key))
     panels["de02"].offline = True
-    line = f"de02: ждут удаления {len(TRANSPORTS)} клиентов — сервер не ответил или выключен"
+    line = f"de02: ждут удаления или проверки отсутствия: {len(TRANSPORTS)} операций — сервер не ответил или выключен"
     assert line in sync().problems
     panels["de02"].offline = False
     rep = sync()
@@ -630,7 +630,7 @@ def test_serving_rotation_and_composition_diffs(env):
     assert report.changes["aa"]["removed"] == [("pl01", "ws")]
     assert report.changes["aa"]["added"] == [("pl01", "tcp-tls")]
     assert report.changes["aa"]["excluded"] == [("pl01", "ws")]
-    assert conn.execute("SELECT COUNT(*) FROM serving_checks").fetchone()[0] == 4
+    assert conn.execute("SELECT COUNT(*) FROM serving_checks").fetchone()[0] == 2
     run()
     assert seen == [first.token, second.token, first.token]
 
@@ -644,15 +644,23 @@ def test_cli_checks_owner_before_creating_database_and_reports_confirmation_fail
     from subs.config import from_env
 
     conn, panels, pub, _ = env
-    cfg = replace(from_env({"SUBS_HOME": str(tmp_path)}), db=tmp_path / "t.sqlite")
+    cfg = replace(from_env({"SUBS_HOME": str(tmp_path)}), db=tmp_path / "t.sqlite", public_base="https://192.0.2.10")
+    monkeypatch.setattr(cli.sys, "platform", "linux")
     cfg.lock.parent.mkdir()
     monkeypatch.setattr(cli, "from_env", lambda: cfg)
     monkeypatch.setattr(cli, "_lock", lambda p: os.open(p, os.O_CREAT | os.O_RDWR, 0o600))
     monkeypatch.setattr(cli, "now_iso", NOW)
     monkeypatch.setattr(cli, "PanelClient", lambda *args: panels["pl01"])
-    monkeypatch.setattr(cli, "served_problems", lambda *args: [])
+    monkeypatch.setattr(cli, "served_problems", lambda *args, **kw: [])
     g = group(conn, servers=["pl01"], transports=["ws"])
     assert cli.main(["sync"]) == cli.main(["doctor", "--publication"]) == 0
+    for folder in (cfg.pub_dir, cfg.export_dir):
+        marker = folder / ".subs-owner"
+        saved = marker.read_bytes()
+        marker.unlink()
+        assert cli.main(["doctor", "--publication"]) == 1
+        assert ".subs-owner" in capsys.readouterr().out
+        marker.write_bytes(saved)
     backup = cfg
     for pub_path in [pub, tmp_path / "other"]:
         cfg = replace(backup, db=tmp_path / "missing.sqlite", pub_dir=pub_path)
@@ -673,3 +681,38 @@ def test_cli_checks_owner_before_creating_database_and_reports_confirmation_fail
     assert cli.main(["sync"]) == 1
     run = db.sync_runs(conn)[0]
     assert run["status"] == "частично" and "отзыв №" in str(run["detail"]["problems"])
+
+
+def test_pairs_and_snapshot_warning_survive_publication(env):
+    from subs.checks import jobs
+    conn, panels, pub, sync = env
+    names = ["pl01", "de02", "se02"]
+    keys = ["tcp-tls", "ws", "grpc-tls"]
+    g = db.create_group(conn, "my", "Family", names, keys, "", T0,
+                        selection=[f"{n}:{k}" for n, k in zip(names, keys)])
+    assert sync().groups[g.slug] == "published 3/3"
+    assert len(lines(pub, g.token)) == 3 and set(jobs.versions(conn)) == set(zip(names, keys))
+    old = db.get_group(conn, "my")
+    db.update_group(conn, "my", g.title, names, keys, "", labels="new", selection=g.selection)
+    assert db.get_group(conn, "my").status == "published 3/3"
+    db.update_group(conn, "my", "New", names, keys, "Text", selection=g.selection)
+    assert db.get_group(conn, "my").status == "pending" and (pub / g.token).exists()
+    panels["pl01"].offline = True
+    assert sync().groups["my"] == "published 3/3"
+    assert "pl01" in db.release(conn, old)["warnings"]
+    assert db.get_group(conn, "my").status == "published 3/3"
+
+
+def test_pause_invalidates_measurements_and_old_serve_check(env):
+    from subs.checks import jobs
+    conn, _, _, sync = env
+    g = group(conn, slug="my")
+    sync()
+    before = jobs.versions(conn)
+    old = db.release(conn, g)["version"]
+    db.set_group_enabled(conn, "my", False)
+    db.set_group_enabled(conn, "my", True)
+    assert before != jobs.versions(conn)
+    sync()
+    assert before != jobs.versions(conn)
+    assert not db.store_serving(conn, g, old, [], T0)

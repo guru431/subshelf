@@ -6,6 +6,8 @@
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
 <form method="post" action="{{ P }}/checks/names" id="names-form">
 <h3>Новая проверка</h3>
+<input type="hidden" name="plan" value="{{ selection }}">
+{% if not servers %}<p class="notice">В контрольной группе нет доступных серверов. <a href="{{ P }}/settings#checks-settings">Выбрать группу</a></p>{% endif %}
 <label>Имена — по одному в строке, до 20<br>
 <textarea name="names_text" rows="6" cols="40" required>{{ names_text }}</textarea></label>
 <p>Серверы:

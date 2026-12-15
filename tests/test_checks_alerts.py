@@ -224,3 +224,36 @@ def test_one_server_batch_is_regression_not_mass(c):
                 description="после изменения: ru01 tcp-reality: pbk A → B")
     assert len(notes) == 5 and all(n.startswith("регресс после изменения") for n in notes)
     assert cdb.get_channel(c, "home").mass is False
+
+
+def test_mute_retracts_pending_cell_and_resets_failure_notification(c):
+    cell = ("mts", "happ", "uk01", "ws")
+    assert run(c, "mts", [(cell, R("fail"))])
+    mark = cdb.add_mark(c, "mute", "mts", "uk01", "", "", "работы", T0)
+    assert not flush(c, lambda *_: pytest.fail("muted"), "test@example.org", "", T0)
+    cdb.delete_mark(c, mark)
+    assert run(c, "mts", [(cell, R("fail"))])
+
+
+def test_server_wide_unblock_requires_both_clients(c):
+    from subs.web.checks import _unblock
+    cdb.add_mark(c, "block", "mts", "uk01", "", "", "провайдер", T0)
+    for _ in range(3):
+        assert not run(c, "mts", [(("mts", "happ", "uk01", "ws"), R("ok")),
+                                  (("mts", "nekobox", "uk01", "ws"), R("fail"))])
+    [tip] = _unblock(cdb.states(c), cdb.list_marks(c), {}, T0)
+    assert not tip["complete"] and "1/2" in tip["text"]
+
+
+def test_new_small_group_not_suppressed_by_previous_mass_failure(c):
+    run(c, "home", wide("home"))
+    sent(c)
+    small = ("home", "happ", "ru01", "ws")
+    versions = {small[2:]: "small:v1"}
+    for status in ("ok", "fail", "fail"):
+        res = R(status)
+        old = update_state(c, small, res, None, "schedule", "", T0, version="small:v1")
+        evaluate_run(c, cdb.get_channel(c, "home"), True, "",
+                     [Done(small, res, "schedule", "", old)], T0, versions=versions)
+    assert not cdb.get_channel(c, "home").mass
+    assert [n.kind for n in cdb.pending_notes(c)] == ["cell"]

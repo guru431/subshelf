@@ -27,7 +27,7 @@ document.documentElement.dataset.density = localStorage.getItem('subs-density') 
 <div class="desktop-nav">
 <div class="nav-label">Управление</div>
 {{ nav_item('groups', '/', 'Подписки') }}{{ nav_item('servers', '/servers', 'Серверы') }}
-{{ nav_item('revocations', '/revocations', 'Отзыв доступа' ~ (' (' ~ pending_count ~ ')' if pending_count else '')) }}
+{{ nav_item('revocations', '/revocations', 'Отзыв доступа' ~ (' (' ~ action_count ~ ')' if action_count else '')) }}
 <div class="nav-label">Диагностика</div>
 {{ nav_item('checks', '/checks', 'Проверки') }}{{ nav_item('channels', '/checks/channels', 'Каналы') }}
 {{ nav_item('names', '/checks/names', 'Имена Reality') }}
@@ -35,8 +35,8 @@ document.documentElement.dataset.density = localStorage.getItem('subs-density') 
 </div>
 <div class="mobile-nav">
 {{ nav_item('groups', '/', 'Подписки') }}{{ nav_item('checks', '/checks', 'Проверки') }}
-<details class="action-menu"><summary class="button">Ещё</summary><div>
-{{ nav_item('servers', '/servers', 'Серверы') }}{{ nav_item('revocations', '/revocations', 'Отзыв доступа') }}
+<details class="action-menu"><summary class="button">Ещё{% if action_count %} ({{ action_count }}){% endif %}</summary><div>
+{{ nav_item('servers', '/servers', 'Серверы') }}{{ nav_item('revocations', '/revocations', 'Отзыв доступа' ~ (' (' ~ action_count ~ ')' if action_count else '')) }}
 {{ nav_item('channels', '/checks/channels', 'Каналы') }}{{ nav_item('names', '/checks/names', 'Имена Reality') }}
 {{ nav_item('settings', '/settings', 'Настройки') }}
 </div></details>
@@ -44,12 +44,15 @@ document.documentElement.dataset.density = localStorage.getItem('subs-density') 
 </nav>
 </aside>
 <div class="workspace">
-<main id="content"><div class="page-heading"><div><h1>{% block heading %}Подписки{% endblock %}</h1><p class="page-description">{% block description %}{% endblock %}</p></div><div class="heading-actions">{% block actions %}{% endblock %}</div></div>
+<main id="content"{% if polling %} data-sync-active{% endif %}><div class="page-heading"><div><h1>{% block heading %}Подписки{% endblock %}</h1><p class="page-description">{% block description %}{% endblock %}</p></div><div class="heading-actions">{% block actions %}{% endblock %}</div></div>
 {% if request.query_params.get('sync_error') %}
 <div class="err" role="alert">{{ request.query_params['sync_error'] }}
-<form method="post" action="{{ P }}/sync/retry"><button>Повторить синхронизацию</button></form></div>
+{% if local_sync %}<form method="post" action="{{ P }}/sync/retry"><button>Повторить синхронизацию</button></form>
+{% else %}<a href="{{ P }}/sync?preview=1">Предпросмотр по снимкам</a>{% endif %}</div>
 {% elif request.query_params.get('sync_started') %}<p class="msg" role="status">Синхронизация запущена.</p>{% endif %}
 {% if request.query_params.get('error') %}<p class="err" role="alert">{{ request.query_params['error'] }}</p>{% endif %}
+{% if auto is defined and auto_cells is defined %}<p class="notice">После изменения ссылок контрольной группы {{ auto_group }} · <span id="auto-estimate" data-per-pair="{{ auto_per_pair }}" data-bytes="{{ auto_bytes }}">до {{ auto_cells }} проверок, мобильные данные до {{ auto_mb }} МБ.</span> <a href="{{ P }}/settings#checks-settings">Выбрать каналы</a></p>{% endif %}
+{% if worker is defined and installed is not defined %}<p id="worker-state" class="{{ 'muted' if worker[0] else 'notice' }}">Исполнитель · {{ worker[1] }}{% if not worker[0] %}. Принятые задания остаются в очереди.{% endif %}</p>{% endif %}
 {% block body %}{% endblock %}</main>
 </div>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
@@ -62,7 +65,8 @@ function notify(message) {
 }
 async function copyLink(id) {
   const el = document.getElementById(id);
-  try { await navigator.clipboard.writeText(el.value); notify('Ссылка скопирована'); }
+  if (el.closest('[data-share]') && !await validateShare(el.closest('dialog'))) return;
+  try { await navigator.clipboard.writeText(el.value); notify(id.startsWith('memo-') ? 'Памятка скопирована' : 'Ссылка скопирована'); }
   catch (_) { el.focus(); el.select(); notify('Выделенная ссылка готова к копированию'); }
 }
 {% include 'dashboard_script.html' %}

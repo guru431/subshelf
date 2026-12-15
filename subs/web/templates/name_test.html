@@ -8,6 +8,7 @@
 {% block body %}
 <p class="muted" data-poll-status data-active="{{ 1 if running else 0 }}" aria-live="polite">{{ done }} из {{ total }} · {{ 'Идёт проверка' if running else 'Проверка завершена' if total else 'Нет данных' }}</p>
 <section id="name-results">
+{% for pause in pauses %}<p>{{ pause.channel }} · пауза до {{ pause.until }}</p>{% endfor %}
 {% if not total %}<p class="notice">Нет данных. Для теста не было доступных ячеек.</p>{% endif %}
 <div class="table-scroll"><table>
 <tr><th>Имя</th><th>Итог</th><th>ASN</th><th>Белый список</th><th>Занято у нас</th><th>RPZ</th></tr>

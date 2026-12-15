@@ -7,12 +7,13 @@
 <label>Тема <select data-preference="theme"><option value="system">Системная</option><option value="light">Светлая</option><option value="dark">Тёмная</option></select></label>
 <label>Плотность таблиц <select data-preference="density"><option value="normal">Обычная</option><option value="compact">Компактная</option></select></label></div>
 <div class="form-panel"><h2>Параметры подписок</h2>
+{% if base_error %}<p class="err">{{ base_error }} До настройки ссылки и QR недоступны.</p>{% endif %}
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
 <form method="post" action="{{ P }}/settings">
   <p><label>Ссылка на поддержку (кнопка в Happ; Telegram показывается иконкой)<br>
     <input type="text" name="support_url" value="{{ values.support_url }}"></label></p>
   <p><label>Интервал автообновления подписки, часов (1–24)<br>
-    <input type="number" min="1" max="24" step="1" name="interval_hours" value="{{ values.interval_hours }}"></label></p>
+    <input type="number" min="1" max="24" step="1" name="interval_hours" required value="{{ values.interval_hours }}"></label></p>
   <p><label><input type="checkbox" name="restart_after_add" value="1" {% if values.restart_after_add == "1" %}checked{% endif %}>
     Перезапускать Xray после добавления клиентов (включать, только если без этого клиенты не работают)</label></p>
   <p><button class="primary">Сохранить настройки</button></p>
@@ -21,6 +22,7 @@
 <div class="form-panel" id="checks-settings"><h2>Проверки</h2>
 <form method="post" action="{{ P }}/settings/checks">
 <label>Контрольная группа <select name="group" required>
+{% if monitoring.check_group[0] not in coverage %}<option value="" selected>Группа не выбрана · {{ monitoring.check_group[0] }} недоступна или нет включённых серверов</option>{% endif %}
 {% for g in groups %}<option value="{{ g.slug }}"{% if g.slug == monitoring.check_group[0] %} selected{% endif %}>{{ g.title }}</option>{% endfor %}
 </select></label>
 {% if unavailable %}<p role="alert" class="err">{{ unavailable }}</p>{% else %}
@@ -32,6 +34,15 @@
 {% if plan.pending %}<p>Нужны измерения · {{ plan.pending|join(", ") }}</p>{% endif %}</div>{% endfor %}
 {% endif %}
 <button>Сохранить группу проверок</button></form>
+{% if channels %}<form method="post" action="{{ P }}/settings/automatic">
+<h3>Автоматические проверки после изменения ссылок</h3>
+<p>Неотмеченные каналы проверяются по расписанию или вручную. После сохранения новый маршрут требует отдельного выбора.</p>
+{% for ch in channels %}<label><input type="checkbox" name="channel" value="{{ ch.name }}:{{ ch.generation }}"{% if ch.name in auto %} checked{% endif %}>{{ ch.title }} · {{ "мобильный" if ch.klass == "mobile" else "проводной" }}</label>{% endfor %}
+<button>Сохранить каналы</button></form>{% endif %}
+<h3>Ядра исполнителя</h3>
+{% for core, files in installed.items() %}{% set selected=core ~ '-' ~ monitoring['check_core_' ~ core][0] %}
+<p>Установлены {{ files|join(', ') or 'нет' }} · выбрано {{ selected }} {% if selected not in files %}<b class="err">файл отсутствует</b>{% endif %}
+· {{ 'используется' if worker[0] else 'последний отклик' }} {{ running.get(core, 'нет данных') }}</p>{% endfor %}
 <script>
 const choice = document.querySelector('#checks-settings select');
 function showCoverage() {
@@ -44,6 +55,8 @@ showCoverage();
 </div>
 <div class="form-panel" id="mail"><h2>Уведомления</h2>
 <p>{{ "Получатель настроен" if mail else "Получатель не настроен" }} · ожидают {{ note_count }} · последняя доставка {{ last_delivery or "отсутствует" }}</p>
+{% if mail_status %}{% if mail_status.reason %}<p class="err">Сбой отправки {{ mail_status.failed_at }} · {{ mail_status.reason }} · повтор с {{ mail_status.retry_at }}</p>{% endif %}
+<p>Просрочено событий {{ mail_status.expired }}</p>{% endif %}
 <a class="button" href="{{ P }}/settings?preview_mail=1#mail">Предпросмотр сводки</a>
 {% if digest %}<pre style="white-space:pre-wrap">{{ digest }}</pre>{% endif %}
 </div>

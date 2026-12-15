@@ -7,16 +7,25 @@
 <div class="form-panel">
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
 {% if template and not template.source_url %}<p>Состав скопирован из группы «{{ template.title }}».
-{% if not form.announce and template.announce %}<a href="?template={{ template.slug }}&amp;copy_announce=1">Также скопировать объявление</a>{% endif %}</p>{% endif %}
+{% if not form.announce and template.announce %}<button type="button" id="copy-announcement" data-text="{{ template.announce }}">Также скопировать объявление</button>{% endif %}</p>{% endif %}
 {% if not external and not group and not servers|selectattr('enabled')|list %}
 <p class="notice">Для управляемой группы нужен включённый сервер.</p>
 <a class="button primary" href="{{ P }}/servers#add-server">Добавить сервер</a>
 <a class="button" href="{{ P }}/groups/new?external=1">Импортировать внешнюю подписку</a>
 {% else %}
 <form method="post" action="{{ P }}/groups/{{ group.slug if group else 'new' }}" id="group-editor"
+      data-control="{{ 1 if group and group.slug == auto_group else 0 }}"
       data-known="{{ known|tojson|forceescape }}"
       data-suggest="{{ 1 if not group and not template and not error and not external else 0 }}"
-      data-original="{{ ([group.servers, group.transports] if group else [[], []])|tojson|forceescape }}">
+      data-original="{{ (group.pairs if group else [])|tojson|forceescape }}">
+  {% if group %}
+  <input type="hidden" name="version" value="{{ group.version }}">
+  {% if conflict %}
+  <div class="notice">Сейчас сохранено «{{ group.title }}» · метки {{ group.labels or "—" }} · объявление {{ group.announce or "—" }}
+  {% for s,t in group.pairs %} · {{ s }} {{ t }}{% endfor %}
+  {% if external %} · источник №{{ group.series }}. Для замены повторно введите адрес.{% endif %}
+  <a href="{{ P }}/groups/{{ group.slug }}">Загрузить текущие значения</a></div>
+  {% endif %}{% endif %}
   <p><label>Название в приложении (до 25 символов)<br>
     <input type="text" name="title" maxlength="25" value="{{ form.title or '' }}" required></label></p>
   {% if not group %}
@@ -28,26 +37,40 @@
   <p><label>HTTPS-ссылка внешней подписки<br>
     <input type="password" name="source_url" autocomplete="new-password" maxlength="4096"
            {% if group %}placeholder="Оставьте пустым, чтобы сохранить источник"{% else %}required{% endif %}></label></p>
+  <button type="button" id="preview-source" data-url="{{ P }}/preview-source" data-slug="{{ group.slug if group else '' }}">Проверить источник без сохранения</button>
+  <p role="status" id="source-result"></p>
   {% if group %}<p class="notice">Смена источника снимает текущую публикацию до успешного импорта. Адрес группы сохраняется.</p>{% endif %}
   {% else %}
   <fieldset><legend>Серверы</legend>
   <div class="choice-grid">{% for s in servers %}
     <label class="cb"><input type="checkbox" name="servers" value="{{ s.name }}" {% if s.name in form.servers %}checked{% endif %} {% if not s.enabled %}disabled{% endif %}>
       {{ s.name }} <span class="muted">{% if not s.enabled %}выключен{% elif s.name in known %}входов {{ known[s.name]|length }}{% else %}входы неизвестны{% endif %}</span></label>
+    {% if not s.enabled and group and s.name in group.servers %}<label><input type="checkbox" name="exclude" value="{{ s.name }}"{% if s.name not in form.servers %} checked{% endif %}> Исключить {{ s.name }} только из этой группы. Выдача будет снята, удаление клиентов поставлено в очередь.</label>{% endif %}
   {% endfor %}</div>
   </fieldset>
-  <fieldset><legend>Протоколы</legend>
+  <label><input type="checkbox" name="individual" value="1"{% if form.selection is not none %} checked{% endif %}> Свой набор протоколов для каждого сервера</label>
+  <fieldset id="common-keys"><legend>Протоколы</legend>
   <div class="choice-grid">{% for t in transports %}
     <label class="cb"><input type="checkbox" name="transports" value="{{ t.key }}" {% if t.key in form.transports %}checked{% endif %}> {{ t.label }}</label>
   {% endfor %}</div>
   </fieldset>
+  <div id="pair-keys" hidden>
+    <button type="button" id="fill-pairs">Заполнить по снимкам</button>
+    {% for s in servers %}<fieldset data-server="{{ s.name }}"><legend>{{ s.name }}</legend>
+      <div class="choice-grid">{% for t in transports %}
+      <label class="cb"><input type="checkbox" name="pairs" value="{{ s.name }}:{{ t.key }}"
+        {% if s.name ~ ':' ~ t.key in (form.selection or []) %}checked{% endif %}> {{ t.label }}</label>
+      {% endfor %}</div>
+    </fieldset>{% endfor %}
+  </div>
+  <a id="unknown-inputs" href="{{ P }}/servers" hidden>Проверить серверы без снимков</a>
   <p id="group-impact" class="notice" role="status"></p>
   <p class="muted">Протоколы задают состав выдачи. Синхронизация обслуживает клиентов группы на всех распознанных входах выбранных серверов.</p>
   {% endif %}
   <p><label>Метки через запятую<input type="text" name="labels" maxlength="160" value="{{ form.labels or '' }}"></label></p>
   <p><label>Объявление в Happ (до 200 символов, необязательно)<br>
     <input type="text" name="announce" maxlength="200" value="{{ form.announce or '' }}"></label></p>
-  <p class="form-actions"><button class="primary">Сохранить группу</button> <a class="button" href="{{ P }}/">Отмена</a></p>
+  <p class="form-actions"><button class="primary">{{ 'Применить черновик к текущей группе' if conflict else 'Сохранить группу' }}</button> <a class="button" href="{{ P }}/">Отмена</a></p>
 </form>
 {% endif %}
 </div>

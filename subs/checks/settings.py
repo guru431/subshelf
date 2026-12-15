@@ -54,8 +54,11 @@ def put(conn, key: str, value: str) -> None:
         raise ValueError(f"нет такой настройки проверок: {key} (есть: {', '.join(sorted(DEFAULTS))})")
     if key == "check_group":
         group = sdb.get_group(conn, value)
+        from .jobs import enabled_servers
         if not group or not group.enabled or group.source_url:
             raise ValueError("Выберите включённую управляемую группу")
+        if not enabled_servers(conn, group):
+            raise ValueError("Включите сервер контрольной группы: " + (", ".join(group.servers) or "состав пуст"))
     sdb.set_setting(conn, key, validate(key, value))
 
 

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 DEFAULT_HOME = Path.home() / ".subshelf"
 DEFAULT_PUBLIC_BASE = "https://subscriptions.example.org"
@@ -47,3 +49,18 @@ def read_inventory(path: Path) -> list[dict]:
     if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
         raise ValueError("инвентарь должен содержать массив объектов JSON")
     return items
+
+
+def public_base_error(value: str) -> str:
+    try:
+        url = urlsplit(value)
+        host = (url.hostname or "").rstrip(".")
+        if (url.scheme == "https" and host and "." in host and url.port != 0
+                and url.username is None and not re.search(r'[\s\\?#]', value)
+                and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                        for label in host.split("."))
+                and not re.search(r"(^|\.)(example(\.(org|com|net))?|invalid|localhost|test)$", host)):
+            return ""
+    except ValueError:
+        pass
+    return "Укажите в SUBS_PUBLIC_BASE действующий HTTPS-адрес раздачи вместо демонстрационного."

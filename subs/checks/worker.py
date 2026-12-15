@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import threading
 import time
+import json
 import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -67,6 +68,8 @@ class Worker:
         if self.clock() >= self.heartbeat_after:
             self.status_dir.mkdir(parents=True, exist_ok=True)
             (self.status_dir / "worker.stamp").write_text(self.now() + "\n", encoding="utf-8")
+            binaries = {name: path.name for name, path in getattr(self.ex, "binaries", {}).items()}
+            (self.status_dir / "worker-cores.json").write_text(json.dumps(binaries), encoding="utf-8")
             self.heartbeat_after = self.clock() + 30.0
         self.active = {n: t for n, t in self.active.items() if t.is_alive()}
         c = self.cconn()
@@ -102,8 +105,12 @@ class Worker:
                 self._initial_digest(c, stamp, jobs.versions(s))
             self.mail_initialized = bool(to)
             alerts.flush(c, self.send, to, settings.get(s, "check_dashboard_url"), stamp)
-        except Exception:
+        except Exception as error:
             traceback.print_exc()
+            retry = (datetime.fromisoformat(self.now()) + timedelta(seconds=FLUSH_RETRY)).isoformat()
+            reason = "Не найдена почтовая программа" if isinstance(error, FileNotFoundError) else type(error).__name__
+            with c:
+                c.execute("UPDATE mail_status SET failed_at=?, reason=?, retry_at=?", (self.now(), reason, retry))
             self.flush_after = self.clock() + FLUSH_RETRY
         finally:
             s.close()
@@ -124,7 +131,7 @@ class Worker:
                     if result:
                         done.append(alerts.Done(cell, CellResult(state["status"], result["stage"], detail=result["detail"]),
                                                 "schedule", "", state["status"], observed_at=state["since"]))
-            alerts.evaluate_run(c, ch, bool(run["egress_ok"]), run["detail"], done, stamp, initial=True)
+            alerts.evaluate_run(c, ch, bool(run["egress_ok"]), run["detail"], done, stamp, initial=True, versions=versions)
 
     # --- канал ----------------------------------------------------------------
 
@@ -172,6 +179,7 @@ class Worker:
         if not active:
             return
         taken = active
+        release = sdb.release(s, group)["version"]
         egress = chan.check_egress(self.ex.curl, ch.kind, ch.address, ch.expect)
         if not egress.ok and (not egress.ip or (ch.expect.startswith("asn:") and not egress.asn)):
             self.sleep(probe.reply_retry_delay)  # один краткий сбой не прерывает весь прогон канала
@@ -193,7 +201,7 @@ class Worker:
                     if spec and sdb.fingerprint(spec.key()) != row["nb_digest" if client == "nekobox" else "digest"]:
                         links[client][pair] = None
         cdb.save_channel_run(c, ch.name, egress.ok, egress.ip, egress.asn, egress.org, egress.detail,
-                             subs_status, self.now(), generation=ch.generation)
+                             subs_status, self.now(), generation=ch.generation, release=release)
         done: list[alerts.Done] = []
         observed = dict(group=group.slug, publication=group.published_at, egress=egress.ok, generation=ch.generation)
         if not egress.ok:
@@ -205,7 +213,7 @@ class Worker:
         if versions != jobs.versions(s):
             return
         alerts.evaluate_run(c, ch, egress.ok, egress.detail, done, self.now(),
-                            configured=bool(settings.get(s, "check_mail_to").strip()))
+                            configured=bool(settings.get(s, "check_mail_to").strip()), versions=versions)
 
     def _links(self, s, ch, client: str, url: str, domains: dict[str, str]):
         """Подписка через канал с User-Agent клиента; не вышло — напрямую (серверы проверяются всё равно)."""
@@ -327,6 +335,12 @@ class Worker:
 
     def _run_names(self, c, s, ch, named: list[cdb.NameCell]) -> None:
         """Пакет — ячейки одного сервера. Результаты — только в name_cells: матрица и письма их не видят."""
+        for cell in named:
+            if cell.generation != ch.generation:
+                self._finish_name(c, cell, NameResult("skipped", "маршрут изменился, пересчитайте повтор"))
+        named = [cell for cell in named if cell.generation == ch.generation]
+        if not named:
+            return
         server = named[0].server
         group = sdb.get_group(s, settings.get(s, "check_group"))
         if group is None or server not in jobs.enabled_servers(s, group):
@@ -355,11 +369,14 @@ class Worker:
         domain = configured.domain if configured else ""
         ip = self.resolve(domain) if domain and dpi else None
         if ip is None and dpi and configured:
-            domain = reach.published_host(configured, group.transports)
+            domain = reach.published_host(configured, [k for n, k in group.pairs if n == server])
             ip = self.resolve(domain) if domain else None
         broken = self._control_path(c, s, ch, server, ip) if ip else ""
         for i, x in enumerate(dpi):
-            if ip is None:
+            current = cdb.get_channel(c, ch.name)
+            if not current or not current.enabled or current.generation != x.generation:
+                res = NameResult("skipped", "канал выключен или маршрут изменился")
+            elif ip is None:
                 res = NameResult("skipped", f"адрес сервера {server} не определился ({domain or 'нет домена'})")
             elif broken:
                 res = NameResult("skipped", broken)

@@ -199,10 +199,10 @@ def test_diagnostics_detect_old_schema_empty_cores_and_missing_publications(tmp_
     with closing(checks_db.connect(cfg.checks_db)) as c:
         checks_db.upsert_channel(c, checks_db.Channel("home", "Home", "direct", "", "ip:192.0.2.1", "wired"))
         with c:
-            c.execute("INSERT INTO schedules VALUES (1, ?, 'mobile', 0, 0, 'empty')", (T0,))
+            c.execute("INSERT INTO schedules VALUES (1, ?, 'mobile', 0, 0, 'empty', 1)", (T0,))
         assert ("Планировщик wired", False) in [(k, ok) for k, ok, _ in readiness(cfg, conn, T0)]
         with c:
-            c.execute("INSERT INTO schedules VALUES (2, ?, 'wired', 0, 0, 'empty')", (T0,))
+            c.execute("INSERT INTO schedules VALUES (2, ?, 'wired', 0, 0, 'empty', 1)", (T0,))
         settings.put(conn, "check_schedule_wired_hours", "1")
         assert ("Планировщик wired", True) in [(k, ok) for k, ok, _ in readiness(cfg, conn, T0)]
         assert ("Планировщик wired", False) in [(k, ok) for k, ok, _ in readiness(cfg, conn, "2026-10-10")]
@@ -217,3 +217,25 @@ def test_config_from_env_defaults_and_overrides():
     assert from_env({"SUBS_HOME": "/srv/subs"}).web_auth == Path("/srv/subs/data/web-auth")
     c = from_env({"SUBS_PUBLIC_BASE": "https://x/", "SUBS_ROOT_PATH": "/subs/"})
     assert c.public_base == "https://x" and c.root_path == "/subs"
+
+
+def test_corrupt_registry_readonly_commands(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "corrupt.sqlite"
+    path.write_bytes(b"invalid database")
+    monkeypatch.setenv("SUBS_DB", str(path))
+    for args in (["doctor"], ["doctor", "--publication"], ["sync", "--dry-run"]):
+        assert main(args) == 2
+        assert str(path) in capsys.readouterr().err
+        assert path.read_bytes() == b"invalid database"
+
+
+def test_set_token_requires_explicit_enable(tmp_path, monkeypatch):
+    path = tmp_path / "t.sqlite"
+    monkeypatch.setenv("SUBS_DB", str(path))
+    monkeypatch.setattr("sys.stdin", io.StringIO("updated\nnew\n"))
+    with closing(db.connect(path)) as c:
+        db.upsert_server(c, db.Server("pl01", "https://panel.example.org", "old", "pl.example.org", "", False))
+        assert main(["set-token", "pl01"]) == 0
+        assert not db.get_server(c, "pl01").enabled
+        assert main(["set-token", "pl01", "--enable"]) == 0
+        assert db.get_server(c, "pl01").enabled

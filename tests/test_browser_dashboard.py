@@ -16,6 +16,7 @@ from subs.checks import db as cdb
 from subs.checks.runner import CellResult
 from subs.config import from_env
 from subs.publish import render_body
+from subs.model import Endpoint, snapshot_to_json
 from subs.transports import TRANSPORTS
 from subs.web.app import create_app
 
@@ -25,7 +26,7 @@ NOW = "2026-12-15T12:00:00"
 @pytest.mark.integration
 def test_dashboard_chromium(tmp_path, monkeypatch):
     browser_api = pytest.importorskip("playwright.sync_api")
-    cfg = from_env({"SUBS_HOME": str(tmp_path)})
+    cfg = from_env({"SUBS_PUBLIC_BASE": "https://192.0.2.10", "SUBS_HOME": str(tmp_path)})
     cfg.db.parent.mkdir()
     monkeypatch.setattr(webauth, "ITERATIONS", 1000)
     webauth.set_password(cfg.web_auth, "admin", "local-browser-test")
@@ -34,7 +35,7 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
             db.upsert_server(conn, db.Server(name, "https://panel.example.org", "test-token",
                                              f"{name}.example.org", "PL"))
         group = db.create_group(conn, "my", "Подписка для теста", ["pl01", "de02"],
-                                [transport.key for transport in TRANSPORTS], "", NOW)
+                                [transport.key for transport in TRANSPORTS], "Объявление", NOW)
         db.set_group_status(conn, group.slug, "published 16/16", NOW)
         conn.commit()
         cfg.pub_dir.mkdir()
@@ -110,6 +111,30 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
                     browser_api.expect(editor).not_to_be_visible()
                     with closing(db.connect(cfg.db)) as conn:
                         assert db.get_server(conn, "pl01").api_token == "replaced-test-value"
+                    with closing(db.connect(cfg.db)) as conn:
+                        db.upsert_server(conn, db.Server("se02", "https://panel.example.org", "test-token",
+                                                         "se02.example.org", "SE"))
+                        for i, (n, k) in enumerate(zip(("pl01", "de02", "se02"), ("tcp-tls", "ws", "grpc-tls"))):
+                            db.save_snapshot(conn, n, snapshot_to_json({k: Endpoint(k, i, path="/test")}), NOW)
+                    page.goto(origin + "/groups/new")
+                    for n in ("pl01", "de02", "se02"):
+                        page.locator(f'[name=servers][value="{n}"]').check()
+                    assessment = page.locator("#group-impact")
+                    assert "3 из 9" in assessment.inner_text() and "порог" in assessment.inner_text()
+                    page.locator("[name=individual]").check()
+                    assert "3 из 3" in assessment.inner_text() and "порог" not in assessment.inner_text()
+                    page.goto(origin + "/groups/new?template=my")
+                    page.locator("[name=title]").fill("Черновик")
+                    page.locator("[name=slug]").fill("draft")
+                    page.get_by_text("Также скопировать объявление").click()
+                    assert page.locator("[name=title]").input_value() == "Черновик"
+                    assert page.locator("[name=announce]").input_value() == "Объявление"
+                    page.locator("[name=individual]").check()
+                    page.locator('[name=pairs][value="pl01:ws"]').check()
+                    page.locator('[name=pairs][value="pl01:tcp-tls"]').uncheck()
+                    page.locator('[name=pairs][value="de02:tcp-tls"]').check()
+                    page.locator('[name=pairs][value="de02:ws"]').uncheck()
+                    assert "Запрошено 2" in page.locator("#group-impact").inner_text()
                     page.goto(origin + "/groups/new")
                     slug = page.locator("[name=slug]")
                     for value, valid in (("bad space", False), ("UP", False), ("a-b", True), ("a", False), ("a" * 20, True)):
@@ -126,6 +151,26 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
                             page.clock.run_for(21000)
                     assert comment.input_value() == "Незавершённая разметка"
                     assert comment.evaluate("(field) => field === document.activeElement")
+                    with closing(cdb.connect(cfg.checks_db)) as conn:
+                        running, = cdb.take_cells(conn, "home")
+                        cdb.finish_cell(conn, running.id)
+                        cdb.close_finished_jobs(conn, NOW)
+                    page.locator("#matrix a").first.focus()
+                    page.clock.run_for(21000)
+                    browser_api.expect(page.locator("[data-poll-status]")).to_contain_text("Активных заданий нет")
+                    assert page.locator("#matrix a").first.evaluate("(el) => el === document.activeElement")
+                    assert comment.input_value() == "Незавершённая разметка"
+                    prompts = []
+
+                    def decline(prompt):
+                        prompts.append(prompt.message)
+                        prompt.dismiss()
+
+                    page.once("dialog", decline)
+                    page.locator("#matrix button").first.click()
+                    assert len(prompts) == 1 and "МБ" in prompts[0]
+                    with closing(cdb.connect(cfg.checks_db)) as conn:
+                        assert not cdb.active_jobs(conn)
                     page.on("dialog", lambda prompt: prompt.accept())
                     page.get_by_role("button", name="Проверить показанное (1)").click()
                     browser_api.expect(page.get_by_text("ячее", exact=False).first).to_be_visible()
@@ -146,6 +191,22 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
                     browser_api.expect(page.locator(".page-description")).to_contain_text("1 из 1")
                     browser_api.expect(page.locator("#name-results")).to_contain_text("✓ годится")
                     assert detail.evaluate("el => el.open && el.querySelector('summary') === document.activeElement")
+                    with closing(db.connect(cfg.db)) as conn:
+                        run_id = db.begin_sync_run(conn, "Web", NOW)
+                    page.goto(origin)
+                    page.locator("#group-search").fill("pl01")
+                    with closing(db.connect(cfg.db)) as conn:
+                        db.finish_sync_run(conn, run_id, NOW, "готово", {})
+                    with page.expect_navigation():
+                        page.clock.run_for(3500)
+                    assert page.locator("#group-search").input_value() == "pl01"
+                    assert page.locator("[data-sync-active]").count() == 0
+                    page.get_by_role("button", name="Поделиться").click()
+                    with closing(db.connect(cfg.db)) as conn:
+                        db.rotate_group(conn, "my")
+                    page.get_by_role("button", name="Копировать ссылку").click()
+                    browser_api.expect(page.locator("[data-refresh]")).to_be_visible()
+                    assert page.locator("[data-materials]").is_hidden()
         finally:
             server.should_exit = True
             server_thread.join(10)

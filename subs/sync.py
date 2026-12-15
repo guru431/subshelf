@@ -15,8 +15,8 @@ from .file_batch import file_batch, recover_publication
 from .links import ServerView, group_links
 from .model import Endpoint, client_id, parse_panel_snapshot, snapshot_from_json, snapshot_to_json, vless_client_ids
 from .ownership import ensure_owner
-from .publish import GroupOutput, predict_outcome, publish, without_fp
-from .transports import GROUP_PREFIX, TRANSPORTS, VISION, client_email
+from .publish import GroupOutput, predict_outcome, publish, without_fp, render_htaccess
+from .transports import BY_KEY, GROUP_PREFIX, TRANSPORTS, VISION, client_email
 
 MAX_PARALLEL = 5  # как New-MonitoringRunspacePool: не больше 5 одновременных обращений
 
@@ -43,7 +43,7 @@ Snapshot = dict[str, Endpoint]
 
 def run_sync(conn, panel_for: Callable[[db.Server], Panel], pub_dir: Path,
              now: Callable[[], str], on_published: Callable[[dict], None] | None = None,
-             check_served: Callable[[str], list[str]] | None = None) -> SyncReport:
+             check_served: Callable[[str], list[str]] | None = None, public_base="") -> SyncReport:
     owner = ensure_owner(conn, pub_dir)
     report = SyncReport()
     servers = {s.name: s for s in db.list_servers(conn) if s.enabled}
@@ -96,6 +96,7 @@ def run_sync(conn, panel_for: Callable[[db.Server], Panel], pub_dir: Path,
                 db.set_publication_revision(conn, revision)
 
             published = _publish(conn, groups, pub_dir, now, report, upstream, replace)
+            versions = {g.slug: db.release(conn, g)["version"] for g in groups}
         served = [g for g in groups if published[g.slug][1] != "not-published"]
         if check_served is not None and served:
             previous = db.get_setting(conn, "last_served_slug", "")
@@ -107,13 +108,7 @@ def run_sync(conn, panel_for: Callable[[db.Server], Panel], pub_dir: Path,
                 report.serving = "ошибка проверки выдачи"
                 issues = [f"раздача подписки: {type(e).__name__}: {str(e).replace(selected.token, '<токен>')}"]
             report.problems += issues
-            with db.write_transaction(conn):
-                if (current := db.get_group(conn, selected.slug)) and current.token == selected.token:
-                    for client in ("happ", "nekobox"):
-                        errors = [p for p in issues if f"({client})" in p or
-                                  not any(c in p for c in ("(happ)", "(nekobox)"))]
-                        conn.execute("INSERT OR REPLACE INTO serving_checks VALUES (?,?,?,?)",
-                                     (selected.slug, client, now(), "; ".join(errors) or "ok"))
+            db.store_serving(conn, selected, versions[selected.slug], issues, now(), public_base)
             db.set_setting(conn, "last_served_slug", selected.slug)
         elif served:
             report.serving = "выдача не проверялась"
@@ -214,7 +209,7 @@ def _process_deletes(conn, pending, fresh, emails, panels, servers, now, report)
             continue
         touched.setdefault(server, []).append((item_id, email))
     for server, n in sorted(waiting.items()):  # отзыв не должен застревать молча
-        report.problems.append(f"{server}: ждут удаления {n} клиентов — сервер не ответил или выключен")
+        report.problems.append(f"{server}: ждут удаления или проверки отсутствия: {n} операций — сервер не ответил или выключен")
     for name, items in sorted(touched.items()):
         _refresh(conn, name, panels, servers, fresh, emails, now, report)
         if name not in fresh:
@@ -346,15 +341,16 @@ def managed_output(group, servers):
             problems.append(f"{name}: недопустимый домен или снимок ({type(error).__name__})")
             snap = None
         views.append(ServerView(s.name, s.domain, s.country, snap))
-    links, issues, expected = group_links(group.slug, group.uuid, views, group.transports)
+    links, issues, expected = group_links(group.slug, group.uuid, views, group.transports, set(group.pairs))
     if len(link_index(links, {v.domain: v.name for v in views})) != len(links):
         problems.append("Не все собранные ссылки распознаны")
         links = []
     disabled = any(client_email(group.slug, key) in endpoint.disabled_clients
-                   for view in views for key, endpoint in (view.snapshot or {}).items() if key in group.transports)
+                   for view in views for key, endpoint in (view.snapshot or {}).items() if (view.name, key) in group.pairs)
     return GroupOutput(group.token, group.title, group.announce, links, expected,
                        keep_previous=group.published_at is not None and not disabled
-                       and set(group.servers) <= servers.keys()), problems + issues
+                       and set(group.servers) <= servers.keys(),
+                       allowed_hosts={f"{BY_KEY[t].host}.{servers[s].domain}" for s, t in group.pairs if s in servers}), problems + issues
 
 
 def preview_sync(conn, pub_dir: Path) -> list[dict]:
@@ -408,7 +404,7 @@ def _publish(conn, groups, pub_dir: Path, now, report, upstream, replace) -> dic
     status = publish(pub_dir, outputs, int(db.get_setting(conn, "interval_hours", "1")),
                      db.get_setting(conn, "support_url", ""), replace=replace)
     published: dict[str, tuple[list[str], str]] = {}
-    for g in groups:
+    for g, output in zip(groups, outputs):
         n, expected = counts[g.slug]
         st = status[g.token]
         line = f"{st} {n}/{expected}"
@@ -416,9 +412,16 @@ def _publish(conn, groups, pub_dir: Path, now, report, upstream, replace) -> dic
             line += f" · {external_errors[g.slug]}"
         published_at = now() if st == "published" else None
         db.set_group_status(conn, g.slug, line, published_at)
+        if st != "not-published":
+            headers = render_htaccess([output], int(db.get_setting(conn, "interval_hours", "1")),
+                                      db.get_setting(conn, "support_url", ""))
+            warnings = [f"{s}: сохранённый снимок от {servers[s].snapshot_at}"
+                        for s in g.servers if s in servers and servers[s].snapshot
+                        and report.servers.get(s) != "ok" and servers[s].last_error]
+            db.record_release(conn, g, headers, warnings)
         if g.source_url is None:
             previous = {tuple(pair) for pair in g.live_scope}
-            requested = {(s, t) for s in g.servers for t in g.transports}
+            requested = set(g.pairs)
             domains = {servers[n].domain: n for n in g.servers if n in servers}
             actual = link_index(built[g.slug], domains) if st == "published" else {}
             if st != "kept-previous":
@@ -428,7 +431,15 @@ def _publish(conn, groups, pub_dir: Path, now, report, upstream, replace) -> dic
                                  [(g.slug, *pair, db.fingerprint(spec.key()), db.fingerprint(nb[pair].key()))
                                   for pair, spec in actual.items()])
             actual = previous if st == "kept-previous" else set(actual)
-            report.changes[g.slug] = dict(added=sorted(actual - previous), removed=sorted(previous - actual),
+            moved = []
+            for name in g.servers:
+                if name in servers:
+                    key = f"last-domain:{g.slug}:{name}"
+                    old = db.get_setting(conn, key, "")
+                    if old and old != servers[name].domain:
+                        moved.append(f"{name}: {old} → {servers[name].domain}")
+                    conn.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, servers[name].domain))
+            report.changes[g.slug] = dict(addresses=moved, added=sorted(actual - previous), removed=sorted(previous - actual),
                                           excluded=sorted(previous - requested), missing=sorted(requested - actual),
                                           kept=st == "kept-previous")
             db.save_publication_scope(conn, g.slug, actual)

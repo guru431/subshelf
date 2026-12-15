@@ -1,3 +1,10 @@
+if (location.hash.startsWith('#run-')) {
+  const target = document.getElementById(location.hash.slice(1));
+  if (target) {
+    target.closest('details').open = true;
+    target.scrollIntoView();
+  }
+}
 const menus = Array.from(document.querySelectorAll('.action-menu'));
 const interval = document.querySelector('[data-history-interval]');
 if (interval) interval.addEventListener('change', () => {
@@ -32,7 +39,10 @@ document.addEventListener('click', event => {
     if (menu.open && !menu.contains(event.target)) menu.open = false;
   }
   const open = event.target.closest('[data-open-dialog]');
-  if (open) document.getElementById(open.dataset.openDialog).showModal();
+  if (open) {
+    event.preventDefault();
+    document.getElementById(open.dataset.openDialog).showModal();
+  }
   const copy = event.target.closest('[data-copy]');
   if (copy) copyLink(copy.dataset.copy);
 });
@@ -49,26 +59,69 @@ for (const menu of menus) {
     if (menu.open) for (const other of menus) if (other !== menu) other.open = false;
   });
 }
-for (const form of document.querySelectorAll('form[data-confirm]')) {
-  if (!form.hasAttribute('onsubmit')) form.addEventListener('submit', event => {
-    if (!confirm(form.dataset.confirm)) event.preventDefault();
-  });
-}
-for (const form of document.querySelectorAll('form[method=post]')) {
-  form.addEventListener('submit', event => {
-    if (event.defaultPrevented) return;
-    if (form.getAttribute('aria-busy') === 'true') {
-      event.preventDefault();
-      return;
-    }
-    form.setAttribute('aria-busy', 'true');
-    if (event.submitter) event.submitter.classList.add('submitting');
-  });
-}
+document.addEventListener('submit', event => {
+  const form = event.target;
+  if (event.defaultPrevented || form.method !== 'post') return;
+  if (form.getAttribute('aria-busy') === 'true' ||
+      (form.dataset.confirm && !form.hasAttribute('onsubmit') && !confirm(form.dataset.confirm))) {
+    event.preventDefault();
+    return;
+  }
+  form.setAttribute('aria-busy', 'true');
+  event.submitter?.classList.add('submitting');
+});
 addEventListener('pageshow', () => {
   for (const form of document.querySelectorAll('form[aria-busy]')) form.removeAttribute('aria-busy');
   for (const button of document.querySelectorAll('.submitting')) button.classList.remove('submitting');
 });
+if (document.querySelector('[data-sync-active]')) {
+  async function pollSync() {
+    try {
+      const response = await fetch(location.href, {cache:'no-store'});
+      const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+      if (response.ok && doc.querySelector('#content') && !doc.querySelector('[data-sync-active]') &&
+          !document.querySelector('dialog[open]')) return location.reload();
+    } catch { /* Ссылка обновления остаётся доступной. */ }
+    setTimeout(pollSync, 3000);
+  }
+  setTimeout(pollSync, 3000);
+}
+function expired(dialog) {
+  dialog.querySelector('[data-materials]').hidden = true;
+  dialog.querySelector('[data-refresh]').hidden = false;
+  notify('Выдача изменилась или недоступна. Обновите окно.');
+}
+async function validateShare(dialog) {
+  try {
+    const response = await fetch(dialog.dataset.share + '/share?version=' + dialog.dataset.version, {cache:'no-store'});
+    if (response.status === 204) return true;
+  } catch {}
+  expired(dialog);
+  return false;
+}
+for (const dialog of document.querySelectorAll('[data-share]')) {
+  dialog.querySelector('[data-verify]').addEventListener('click', async event => {
+    const button = event.target;
+    button.disabled = true;
+    try {
+      const response = await fetch(dialog.dataset.share + '/verify', {method:'POST',
+        body:new URLSearchParams({version:dialog.dataset.version})});
+      if (!response.ok) return expired(dialog);
+      const data = await response.json();
+      dialog.querySelector('[data-check-results]').textContent = data.rows.map(row =>
+        row.client + ' · ' + row.checked_at + ' · ' + (row.result === 'ok' ?
+        'HTTP 200, файл и заголовки совпадают' : row.result)).join(' / ');
+      dialog.querySelector('[data-materials]').hidden = !data.ok;
+      dialog.querySelector('[data-refresh]').hidden = false;
+    } catch { expired(dialog); }
+    finally { button.disabled = false; }
+  });
+  dialog.querySelector('[download]')?.addEventListener('click', async event => {
+    event.preventDefault();
+    const href = event.currentTarget.href;
+    if (await validateShare(dialog)) location.assign(href);
+  });
+}
 const progress = document.querySelector('[data-poll-status][data-active="1"]');
 if (progress) {
   async function pollProgress() {
@@ -78,6 +131,8 @@ if (progress) {
         const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
         const update = doc.querySelector('[data-poll-status]');
         if (update) {
+          const worker = doc.getElementById('worker-state');
+          if (worker) document.getElementById('worker-state')?.replaceWith(worker);
           progress.textContent = update.textContent;
           if (update.dataset.active !== '1') {
             progress.dataset.active = '0';
@@ -94,8 +149,24 @@ if (progress) {
               if (modal) document.getElementById(modal)?.showModal();
               if (active >= 0) next.querySelectorAll('summary,button')[active]?.focus({preventScroll:true});
             } else {
-              const matrix = document.getElementById('matrix');
-              if (matrix && !matrix.contains(document.activeElement)) matrix.replaceWith(doc.getElementById('matrix'));
+              const matrix = document.getElementById('matrix-results');
+              const next = doc.getElementById('matrix-results');
+              if (matrix && next) {
+                const focus = document.activeElement;
+                const anchor = focus.getAttribute('href');
+                const label = focus.getAttribute('aria-label');
+                const restore = matrix.contains(focus);
+                const open = Array.from(matrix.querySelectorAll('details'), d => d.open);
+                next.querySelectorAll('details').forEach((el, i) => { el.open = open[i]; });
+                const scroll = matrix.querySelector('#matrix').scrollLeft;
+                matrix.replaceWith(next);
+                next.querySelector('#matrix').scrollLeft = scroll;
+                if (restore) {
+                  const equivalent = Array.from(next.querySelectorAll('a,button,summary')).find(el =>
+                    (anchor && el.getAttribute('href') === anchor) || (label && el.getAttribute('aria-label') === label));
+                  (equivalent || next.querySelector('a')).focus({preventScroll:true});
+                }
+              }
             }
             return;
           }
@@ -111,10 +182,10 @@ if (progress) {
 for (const details of document.querySelectorAll('[data-show-qr]')) {
   details.addEventListener('toggle', () => {
     const img = details.querySelector('img');
-    if (!details.open || img.getAttribute('src')) return;
+    if (!details.open) { img.removeAttribute('src'); return; }
     img.src = details.closest('dialog').dataset.qr;
     img.hidden = false;
-    img.addEventListener('error', () => notify('QR недоступен. Обновите список подписок.'), {once:true});
+    img.addEventListener('error', () => expired(details.closest('dialog')), {once:true});
   });
 }
 const groupFilter = document.getElementById('group-search');
@@ -160,32 +231,96 @@ if (groupFilter) {
   });
   addEventListener('pagehide', saveSession);
   showGroups();
-  if (stored.y) requestAnimationFrame(() => scrollTo(0, stored.y));
+  function reveal(slug) {
+    const target = document.getElementById('group-' + slug);
+    if (!target) return;
+    target.hidden = false;
+    document.getElementById('group-count').textContent =
+      'Показано ' + items.filter(item => !item.hidden).length + ' из ' + items.length;
+    document.getElementById('group-empty').hidden = true;
+    target.scrollIntoView({block:'center'});
+  }
+  document.querySelector('[data-reveal]')?.addEventListener('click', e => reveal(e.target.dataset.reveal));
+  const sharing = new URLSearchParams(location.search).get('share');
+  if (sharing) {
+    reveal(sharing);
+    document.getElementById('share-' + sharing)?.showModal();
+  } else if (location.hash.startsWith('#group-')) reveal(location.hash.slice(7));
+  else if (stored.y) requestAnimationFrame(() => scrollTo(0, stored.y));
 }
 const editor = document.getElementById('group-editor');
+document.getElementById('copy-announcement')?.addEventListener('click', event => {
+  const field = editor.elements.announce;
+  if (!field.value || confirm('Заменить введённое объявление?')) field.value = event.target.dataset.text;
+});
+document.getElementById('preview-source')?.addEventListener('click', async event => {
+  const button = event.target;
+  const field = editor.elements.source_url;
+  const value = field.value;
+  const result = document.getElementById('source-result');
+  button.disabled = true;
+  result.textContent = 'Проверяем…';
+  try {
+    const response = await fetch(button.dataset.url, {method: 'POST',
+      body: new URLSearchParams({source_url: value, slug: button.dataset.slug})});
+    const message = await response.text();
+    result.textContent = value === field.value ? message : '';
+  } catch { result.textContent = 'Не удалось проверить источник'; }
+  finally { button.disabled = false; }
+});
+editor?.elements.source_url?.addEventListener('input', () => document.getElementById('source-result').textContent = '');
 const impact = document.getElementById('group-impact');
 if (editor && impact) {
   const known = JSON.parse(editor.dataset.known);
-  const [oldServers, oldTransports] = JSON.parse(editor.dataset.original);
+  const before = JSON.parse(editor.dataset.original).map(pair => pair.join(':'));
+  const individual = editor.elements.individual;
+  const fields = name => Array.from(editor.querySelectorAll('[name=' + name + ']'));
+  const checked = name => fields(name).filter(x => x.checked && !x.matches(':disabled')).map(x => x.value);
+  const supported = pair => {
+    const [s, key] = pair.split(':');
+    return (known[s] || []).includes(key);
+  };
   let suggest = editor.dataset.suggest === '1';
   function assess() {
-    const servers = Array.from(editor.querySelectorAll('[name=servers]:checked'), x => x.value);
-    const transports = Array.from(editor.querySelectorAll('[name=transports]:checked'), x => x.value);
-    const removed = oldServers.length * oldTransports.length -
-      oldServers.filter(x => servers.includes(x)).length * oldTransports.filter(x => transports.includes(x)).length;
-    const added = servers.length * transports.length - oldServers.length * oldTransports.length + removed;
-    const expected = servers.length * transports.length;
-    const found = servers.reduce((n, s) => n + transports.filter(t => (known[s] || []).includes(t)).length, 0);
-    const unknown = servers.filter(s => !Object.hasOwn(known, s)).length;
-    const inbounds = servers.reduce((n, s) => n + (known[s] || []).length, 0);
+    const servers = checked('servers');
+    const excluded = checked('exclude');
+    const included = fields('servers').filter(x => x.checked && !excluded.includes(x.value)).map(x => x.value);
+    document.getElementById('common-keys').hidden = individual.checked;
+    document.getElementById('pair-keys').hidden = !individual.checked;
+    for (const section of editor.querySelectorAll('[data-server]')) {
+      section.hidden = section.disabled = !individual.checked || !included.includes(section.dataset.server);
+    }
+    const pairs = individual.checked ? checked('pairs') : included.flatMap(s => checked('transports').map(t => s + ':' + t));
+    const active = pairs.filter(p => servers.includes(p.split(':')[0]));
+    const missing = active.filter(p => !supported(p) && Object.hasOwn(known, p.split(':')[0]));
+    const unknown = servers.filter(s => !Object.hasOwn(known, s));
+    const estimate = document.getElementById('auto-estimate');
+    if (estimate && editor.dataset.control === '1') {
+      estimate.textContent = 'до ' + (active.length * estimate.dataset.perPair) +
+        ' проверок, мобильные данные до ' + Math.ceil(active.length * estimate.dataset.bytes / 1000000) + ' МБ.';
+    }
+    const found = active.filter(supported).length;
+    const removed = before.filter(p => !pairs.includes(p)).length;
+    const added = pairs.filter(p => !before.includes(p)).length;
+    const below = !unknown.length && (!found || found * 2 < active.length);
+    document.getElementById('unknown-inputs').hidden = !unknown.length;
+    impact.classList.toggle('err', below && !!servers.length);
     impact.textContent = [
-      'По снимкам доступны ' + found + ' из ' + expected + ' вариантов, обслуживаемых входов ' + inbounds + '.',
-      unknown ? 'Серверов без снимка: ' + unknown + '.' : '',
-      added || removed ? 'Добавится ' + added + ', исключится ' + removed + '.' : '',
+      'Запрошено ' + pairs.length + '. По снимкам доступны ' + found + ' из ' + active.length + ' активных вариантов.',
+      unknown.length ? 'Без снимка: ' + unknown.join(', ') + '. Прогноз неполный.' : '',
+      below && servers.length ? 'Новая выдача не пройдёт порог публикации (нужна минимум половина и хотя бы одна ссылка).' : '',
+      missing.length ? 'Отсутствуют: ' + missing.join(', ') + '.' : '',
+      added || removed ? 'Изменение запроса: +' + added + ', −' + removed + '.' : '',
       removed ? 'Текущая выдача будет снята до новой сборки. Исключение сервера поставит его клиентов в очередь удаления.' : ''
     ].filter(Boolean).join(' ');
   }
+  function fill() {
+    for (const box of fields('pairs')) box.checked = supported(box.value);
+    assess();
+  }
+  document.getElementById('fill-pairs').addEventListener('click', fill);
   editor.addEventListener('change', event => {
+    if (event.target === individual && individual.checked && !fields('pairs').some(x => x.checked)) fill();
     if (event.target.name === 'transports') suggest = false;
     if (suggest && event.target.name === 'servers') {
       const selected = Array.from(editor.querySelectorAll('[name=servers]:checked'), x => x.value);

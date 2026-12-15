@@ -30,7 +30,7 @@ class Panel:
 
 
 def make_cfg(tmp_path, web_auth_path):
-    return Config(db=tmp_path / "t.sqlite", pub_dir=tmp_path / "pub", public_base="https://subscriptions.example.org",
+    return Config(db=tmp_path / "t.sqlite", pub_dir=tmp_path / "pub", public_base="https://192.0.2.10",
                   root_path="/subs", lock=tmp_path / "l", log=tmp_path / "log",
                   checks_db=tmp_path / "c.sqlite", web_auth=web_auth_path)
 
@@ -93,17 +93,20 @@ def test_dashboard_without_password_file_fails_closed(tmp_path, web_auth):
     assert r.status_code == 503 and "пароль дашборда не задан" in r.text
 
 
-def publish_local(path, group):
+def publish_local(path, group, conn):
+    from subs.publish import render_body
+    with conn:
+        db.set_group_status(conn, group.slug, "published 1/1", T0)
     path.mkdir(exist_ok=True)
     for suffix in ("", ".nb"):
-        (path / (group.token + suffix)).write_text("publication")
+        (path / (group.token + suffix)).write_text(render_body(["publication"]))
 
 
 def test_groups_page_survives_broken_checks_db(web, tmp_path, monkeypatch):
     """Сбой checks.sqlite не должен ронять страницу с QR-кодами (и проверку здоровья deploy.sh)."""
     c, conn, _ = web
     c.post("/groups/new", data=FORM)
-    publish_local(tmp_path / "pub", db.get_group(conn, "family"))
+    publish_local(tmp_path / "pub", db.get_group(conn, "family"), conn)
     with closing(cdb.connect(tmp_path / "c.sqlite")):
         pass
 
@@ -118,7 +121,7 @@ def test_groups_page_survives_broken_checks_db(web, tmp_path, monkeypatch):
 def test_create_group_redirects_and_triggers_sync(web):
     c, conn, triggered = web
     r = c.post("/groups/new", data=FORM, follow_redirects=False)
-    assert r.status_code == 303 and r.headers["location"] == "/subs/"
+    assert r.status_code == 303 and r.headers["location"] == "/subs/?saved=family"
     assert db.get_group(conn, "family").servers == ["pl01", "de02"] and triggered == [1]
 
 
@@ -152,7 +155,7 @@ def test_external_group_form_lifecycle(web, tmp_path):
     edit = client.get("/groups/other")
     assert edit.headers["Cache-Control"] == "no-store"
     assert source not in edit.text and source not in client.get("/").text
-    assert client.post("/groups/other", data={"title": "Внешняя VPN"},
+    assert client.post("/groups/other", data={"version": db.get_group(conn, "other").version, "title": "Внешняя VPN"},
                        follow_redirects=False).status_code == 303
     assert db.get_group(conn, "other").source_url == source
 
@@ -161,7 +164,7 @@ def test_external_group_form_lifecycle(web, tmp_path):
     for suffix in ("", ".nb"):
         (pub / (group.token + suffix)).write_text("previous")
     new_source = "https://new.example/secret-upstream"
-    assert client.post("/groups/other", data={"title": group.title, "source_url": new_source},
+    assert client.post("/groups/other", data={"version": db.get_group(conn, "other").version, "title": group.title, "source_url": new_source},
                        follow_redirects=False).status_code == 303
     assert db.get_group(conn, "other").source_url == new_source
     assert list(pub.iterdir()) == []
@@ -189,11 +192,11 @@ def test_dashboard_at_domain_root_without_prefix(tmp_path, web_auth):
         db.upsert_server(conn, db.Server(name="pl01", panel_url="https://h:1/p", api_token="t",
                                          domain="pl01.nodes.example.org", country="PL", position=0))
     r = c.post("/groups/new", data={**FORM, "servers": ["pl01"]}, follow_redirects=False)
-    assert r.status_code == 303 and r.headers["location"] == "/"
+    assert r.status_code == 303 and r.headers["location"] == "/?saved=family"
     with closing(db.connect(cfg.db)) as conn:
-        publish_local(cfg.pub_dir, db.get_group(conn, "family"))
+        publish_local(cfg.pub_dir, db.get_group(conn, "family"), conn)
     page = c.get("/").text
-    assert 'href="/groups/family/qr.png"' in page and 'href="/checks"' in page and 'href="//' not in page
+    assert 'href="/groups/family/qr.png?version=' in page and 'href="/checks"' in page and 'href="//' not in page
 
 
 def test_invalid_title_shows_error(web):
@@ -206,7 +209,7 @@ def test_invalid_title_shows_error(web):
 def test_edit_removing_server_queues_its_eight_clients(web):
     c, conn, _ = web
     c.post("/groups/new", data=FORM)
-    r = c.post("/groups/family", data={**FORM, "servers": ["pl01"]}, follow_redirects=False)
+    r = c.post("/groups/family", data={**FORM, "version": db.get_group(conn, "family").version, "servers": ["pl01"]}, follow_redirects=False)
     assert r.status_code == 303
     pend = db.pending_deletes(conn)
     assert len(pend) == len(TRANSPORTS) and {s for _, s, _ in pend} == {"de02"}
@@ -236,10 +239,10 @@ def test_groups_page_shows_link_and_loads_qr_on_demand(web, tmp_path, monkeypatc
     c.post("/groups/new", data=FORM)
     g = db.get_group(conn, "family")
     assert c.get("/groups/family/qr.png").status_code == 409
-    publish_local(tmp_path / "pub", g)
+    publish_local(tmp_path / "pub", g, conn)
     monkeypatch.setattr("subs.web.app.qr_png", lambda _: pytest.fail("rendered QR on initial page"))
     r = c.get("/")
-    assert f"https://subscriptions.example.org/{g.token}" in r.text
+    assert f"https://192.0.2.10/{g.token}" in r.text
     assert "<svg" not in r.text and 'data-qr="/subs/groups/family/qr.png' in r.text
 
 
@@ -247,15 +250,15 @@ def test_qr_png_download_encodes_group_link(web, tmp_path):
     c, conn, _ = web
     c.post("/groups/new", data=FORM)
     g = db.get_group(conn, "family")
-    publish_local(tmp_path / "pub", g)
-    assert 'href="/subs/groups/family/qr.png"' in c.get("/").text
-    r = c.get("/groups/family/qr.png")
+    publish_local(tmp_path / "pub", g, conn)
+    assert 'href="/subs/groups/family/qr.png?version=' in c.get("/").text
+    r = c.get("/groups/family/qr.png", params={"version": db.fingerprint("https://192.0.2.10/" + db.fingerprint(g.token))})
     assert r.status_code == 200 and r.headers["content-type"] == "image/png"
     assert r.headers["content-disposition"] == 'attachment; filename="subs-family.png"'
     assert r.headers["cache-control"] == "no-store"
     # каждый модуль матрицы QR ссылки группы совпадает с пикселем в центре его клетки 10×10
     qr = qrcode.QRCode(box_size=10)
-    qr.add_data(f"https://subscriptions.example.org/{g.token}")
+    qr.add_data(f"https://192.0.2.10/{g.token}")
     qr.make(fit=True)
     matrix = qr.get_matrix()
     width, height, rows, _ = png.Reader(bytes=r.content).read()
@@ -367,9 +370,9 @@ def test_group_edit_clear_labels_and_rollback_on_failure(web, tmp_path, monkeypa
 
     client, conn, _ = web
     client.post("/groups/new", data={**FORM, "labels": "home"})
-    client.post("/groups/family", data=FORM)
+    client.post("/groups/family", data={**FORM, "version": db.get_group(conn, "family").version})
     assert db.get_group(conn, "family").labels == "home"
-    client.post("/groups/family", data={**FORM, "labels": ""})
+    client.post("/groups/family", data={**FORM, "version": db.get_group(conn, "family").version, "labels": ""})
     g = db.get_group(conn, "family")
     assert not g.labels
     pub = tmp_path / "pub"
@@ -389,7 +392,7 @@ def test_group_edit_clear_labels_and_rollback_on_failure(web, tmp_path, monkeypa
         return unlink(self, *args, **kwargs)
 
     monkeypatch.setattr(file_batch.Path, "unlink", fail_variant)
-    assert client.post("/groups/family", data={**FORM, "servers": ["pl01"]}).status_code == 500
+    assert client.post("/groups/family", data={**FORM, "version": db.get_group(conn, "family").version, "servers": ["pl01"]}).status_code == 500
     assert db.get_group(conn, "family") == g and all(p.read_text() == "before" for p in files)
 
 
@@ -443,7 +446,7 @@ def test_edit_keeps_disabled_server_clients(web):
     s = db.get_server(conn, "de02")
     s.enabled = False
     db.upsert_server(conn, s)
-    r = c.post("/groups/family", data={**FORM, "servers": ["pl01"]}, follow_redirects=False)
+    r = c.post("/groups/family", data={**FORM, "version": db.get_group(conn, "family").version, "servers": ["pl01"]}, follow_redirects=False)
     assert r.status_code == 303
     assert "de02" in db.get_group(conn, "family").servers
     assert db.pending_deletes(conn) == []
@@ -458,3 +461,127 @@ def test_rotate_disabled_group_queues_old_clients(web):
     g = db.get_group(conn, "family")
     assert g.token != old.token and g.uuid != old.uuid
     assert len(db.pending_deletes(conn)) == len(old.servers) * len(TRANSPORTS)
+
+
+def test_save_conflict_preserves_draft_and_recreated_group(web):
+    c, conn, triggered = web
+    c.post("/groups/new", data=FORM)
+    old = db.get_group(conn, "family")
+    draft = dict(FORM, version=old.version, announce="Мой текст", servers=["pl01"])
+    db.update_group(conn, old.slug, "Сейчас", old.servers, old.transports, "", labels="work")
+    for title in ("Сейчас", "Другая"):
+        response = c.post("/groups/family", data=draft)
+        assert response.status_code == 409 and title in response.text and "Мой текст" in response.text
+        assert db.get_group(conn, old.slug).title == title
+        if title == "Сейчас":
+            assert not db.pending_deletes(conn)
+            db.delete_group(conn, old.slug)
+            db.create_group(conn, old.slug, "Другая", old.servers, old.transports, "", T0)
+    assert len(triggered) == 1
+
+
+def test_preview_is_read_only_and_history_warns_about_shrink(web, tmp_path, monkeypatch):
+    from subs import external
+    c, conn, triggered = web
+    group = db.create_group(conn, "other", "Внешняя", [], [], "", T0, upstream="https://first.example/private")
+    with conn:
+        db.record_external_import(conn, "other", set("abcdefghij"), T0)
+        db.record_external_import(conn, "other", {"a"}, T0)
+    rows = external.LinkBatch()
+    rows.append("vless://00000000-0000-4000-8000-000000000001@new.example:443")
+    rows.formats["vless"] = 1
+    rows.reject("unknown")
+    monkeypatch.setattr(external, "fetch_links", lambda url: rows)
+    response = c.post("/preview-source", data=dict(source_url="https://new.example/secret", slug="other"))
+    assert response.status_code == 200 and "принято 1, отклонено 1" in response.text
+    assert "secret" not in response.text and "исчезнет 1" in response.text
+    assert not triggered and not (tmp_path / "pub").exists()
+    assert db.get_group(conn, "other").source_url == group.source_url
+    assert len(db.external_import_history(conn, "other")) == 2
+    assert "10 → 1" in c.get("/").text
+
+
+def test_share_checks_both_clients_and_invalidates_on_partial_file_and_rotation(web, tmp_path, monkeypatch):
+    import re
+    from subs.publish import publish, GroupOutput, render_body
+    c, conn, _ = web
+    c.post("/groups/new", data=FORM)
+    g = db.get_group(conn, "family")
+    pub = tmp_path / "pub"
+    publish(pub, [GroupOutput(g.token, "AB", "", ["link"], 1)], 1, "")
+    with conn:
+        db.set_group_status(conn, g.slug, "published 1/1", T0)
+    html = c.get("/").text
+    version = re.search('data-version="([a-f0-9]+)"', html)[1]
+    url = "/groups/family"
+    monkeypatch.setattr("subs.web.app._http_get", lambda *args: (503, {}, ""))
+    result = c.post(url + "/verify", data=dict(version=version))
+    assert not result.json()["ok"] and len(result.json()["rows"]) == 2
+    assert "HTTP 503" in c.get("/").text and g.token not in c.get("/").text
+    assert c.get(url + "/qr.png", params=dict(version=version)).status_code == 409
+    headers = {"profile-title": "base64:QUI=", "profile-update-interval": "1"}
+    monkeypatch.setattr("subs.web.app._http_get", lambda *args: (200, headers, render_body(["link"])))
+    assert c.post(url + "/verify", data=dict(version=version)).json()["ok"]
+    assert c.get(url + "/share", params=dict(version=version)).status_code == 204
+    (pub / (g.token + ".nb")).write_bytes(b"")
+    assert "Нет корректного файла · NekoBox" in c.get("/").text
+    assert c.get(url + "/share", params=dict(version=version)).status_code == 409
+    new = db.rotate_group(conn, g.slug)
+    publish_local(pub, new, conn)
+    assert "HTTP 503" not in c.get("/sync").text
+    assert c.get(url + "/qr.png", params=dict(version=version)).status_code == 409
+
+
+def test_demo_origin_disables_sharing_and_blank_settings_do_not_overwrite(web, tmp_path, web_auth):
+    from subs.config import DEFAULT_PUBLIC_BASE
+    client, conn, _ = web
+    client.post("/groups/new", data=FORM)
+    group = db.get_group(conn, "family")
+    publish_local(tmp_path / "pub", group, conn)
+    cfg = replace(make_cfg(tmp_path, web_auth[0]), public_base=DEFAULT_PUBLIC_BASE)
+    c = TestClient(create_app(cfg, now=lambda: T0), headers=web_auth[1])
+    html = c.get("/").text
+    assert "SUBS_PUBLIC_BASE" in html and group.token not in html
+    db.set_setting(conn, "interval_hours", "5")
+    for interval, url in [("", ""), ("1", "https://"), ("1", "tg://")]:
+        response = client.post("/settings", data=dict(interval_hours=interval, support_url=url))
+        assert response.status_code == 400
+        assert db.get_setting(conn, "interval_hours", "") == "5"
+
+
+def test_domain_conflict_before_panel_and_missing_token_on_enable(web):
+    c, conn, _ = web
+    contact = dict(panel_url="https://panel.example.org", domain="de02.nodes.example.org")
+    response = c.post("/servers/pl01/check", data=dict(contact, preview=1))
+    assert response.status_code == 400 and "Домен уже используется" in response.text
+    c.post("/servers/new", data=dict(contact, name="new01", domain="new.example.org"))
+    response = c.post("/servers/new01", data=dict(enabled="1"))
+    assert response.status_code == 400 and not db.get_server(conn, "new01").enabled
+
+
+def test_suspended_server_removed_from_one_group_only(web):
+    c, conn, _ = web
+    c.post("/groups/new", data=FORM)
+    c.post("/groups/new", data=dict(FORM, slug="other"))
+    db.upsert_server(conn, replace(db.get_server(conn, "de02"), enabled=False))
+    version = db.get_group(conn, "family").version
+    c.post("/groups/family", data=dict(FORM, version=version, servers=["pl01"], exclude=["de02"]))
+    assert db.get_group(conn, "family").servers == ["pl01"]
+    assert db.get_group(conn, "other").servers == ["pl01", "de02"]
+    assert db.pending_deletes(conn) and "проверить удаление" in c.get("/revocations").text
+
+
+def test_interrupted_sync_shown_consistently(web):
+    client, conn, _ = web
+    db.begin_sync_run(conn, "Web", "2026-09-29T11:55:00")
+    for path in ("/sync", "/"):
+        page = client.get(path).text
+        assert "прервано" in page and "ожидает блокировки" not in page
+
+
+def test_platform_preview_does_not_offer_retry(tmp_path, web_auth, monkeypatch):
+    monkeypatch.setattr("subs.web.app.sys.platform", "win32")
+    cfg = make_cfg(tmp_path, web_auth[0])
+    c = TestClient(create_app(cfg, now=lambda: T0), headers=web_auth[1])
+    html = c.get("/?sync_error=Linux").text
+    assert "Предпросмотр по снимкам" in html and "Повторить синхронизацию" not in html

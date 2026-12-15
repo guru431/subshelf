@@ -44,9 +44,9 @@
 </div>
 <div class="toolbar muted"><time>{{ history[0].at }}</time><time>{{ history[-1].at }}</time></div>
 <div class="history-list">
-{% for h in history %}<details data-measured="{{ h.at }}" id="measurement-{{ h.id }}">
+{% for h in history|reverse %}<details data-measured="{{ h.at }}" id="measurement-{{ h.id }}">
 <summary><time datetime="{{ h.at }}">{{ h.at }}</time> · {{ status_ru.get(h.status, h.status) }}</summary>
-<p>{% if h.observation.group %}{{ h.observation.group }} · {{ h.observation.publication or "без даты сборки" }} · {% endif %}{{ h.reason }} · {{ stage_ru.get(h.stage, h.stage) or "все выполненные этапы прошли" }}</p>
+<p>{% if h.previous_scope %}Другой маршрут или группа · {% endif %}{% if h.observation.group %}{{ h.observation.group }} · {{ h.observation.publication or "без даты сборки" }} · {% endif %}{{ h.reason }} · {{ stage_ru.get(h.stage, h.stage) or "все выполненные этапы прошли" }}</p>
 {% if h.detail %}<p>{{ h.detail }}</p>{% endif %}
 {% if h.shown_params %}<p>Параметры · {% for key, value in h.shown_params.items() %}{{ key }}={{ value or '—' }}{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
 {% if h.baseline %}<p>Предыдущий успех · {{ h.baseline.at }} · {{ h.baseline.core_version }}
@@ -56,12 +56,13 @@
 {% else %}<p>Измерений пока нет.</p>{% endif %}
 <h3>Смены состояния</h3>
 <ul>{% for t in transitions %}<li>{{ t.at }}: {{ status_ru.get(t.old, t.old) }} → {{ status_ru.get(t.new, t.new) }} ({{ t.reason }}{% if t.description %}: {{ t.description }}{% endif %})</li>{% else %}<li class="muted">нет</li>{% endfor %}</ul>
-<form method="post" action="{{ P }}/checks/run">
+<form method="post" action="{{ P }}/checks/run"{% if cell_mb %} data-confirm="На мобильном канале до {{ cell_mb }} МБ. Запустить?"{% endif %}>
+<input type="hidden" name="selection" value="{{ selection }}">
 <input type="hidden" name="channel" value="{{ chan.name }}"><input type="hidden" name="client" value="{{ client.key }}">
 <input type="hidden" name="server" value="{{ server }}"><input type="hidden" name="transport" value="{{ transport }}">
 <input type="hidden" name="back_to" value="{{ back_to }}"><button>Проверить ячейку</button></form>
 <h3>Отметки</h3>
-<ul>{% for m in marks %}<li>{{ "блокирует провайдер" if m.kind == "block" else "заглушено" }} · {{ m.comment }}
+<ul>{% for m in marks %}<li>{{ "блокирует провайдер" if m.kind == "block" else "заглушено" }} · {{ m.channel or "все каналы" }} · {{ m.server or "все серверы" }} · {{ m.transport or "все протоколы" }} · {{ m.client or "все приложения" }} · {{ m.comment }}
 {% if m.until %} · {{ "истекло" if m.until <= stamp else "до" }} {{ m.until }}{% endif %}
 <form class="inline" method="post" action="{{ P }}/checks/marks/{{ m.id }}/delete"><input type="hidden" name="back_to" value="{{ back_to }}"><button>Снять</button></form></li>
 {% else %}<li class="muted">нет</li>{% endfor %}</ul>
