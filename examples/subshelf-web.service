@@ -1,0 +1,16 @@
+[Unit]
+Description=Subshelf dashboard
+After=network-online.target
+
+[Service]
+User=subshelf
+Group=subshelf
+EnvironmentFile=/etc/subshelf/subshelf.env
+RuntimeDirectory=subshelf
+RuntimeDirectoryMode=0750
+UMask=0007
+ExecStart=/opt/subshelf/.venv/bin/uvicorn subs.web.app:app --uds /run/subshelf/web.sock --log-level warning
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

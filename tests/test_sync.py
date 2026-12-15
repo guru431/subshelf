@@ -1,0 +1,480 @@
+import base64
+import copy
+import json
+from contextlib import closing
+
+import pytest
+
+from factory import server_inbounds
+from subs import db
+from subs.panel import PanelError
+from subs.publish import NB_SUFFIX
+from subs.sync import run_sync
+from subs.transports import TRANSPORTS, client_email
+
+T0 = "2026-09-29T12:00:00"
+
+
+def NOW():
+    return T0
+
+
+class FakePanel:
+    def __init__(self):
+        self.inbounds = server_inbounds()
+        self.offline = False
+        self.fail_add = False
+        self.calls = []
+
+    def list_inbounds(self):
+        if self.offline:
+            raise PanelError("offline")
+        return copy.deepcopy(self.inbounds)
+
+    def add_client(self, email, uuid, inbound_id, flow=""):
+        assert email.startswith("cl_g-")
+        if self.fail_add:
+            raise PanelError("Duplicate email")
+        self.calls.append(("add", email, uuid, inbound_id, flow))
+        next(i for i in self.inbounds if i["id"] == inbound_id)["settings"]["clients"].append(
+            {"email": email, "id": uuid})
+
+    def del_client(self, email):
+        assert email.startswith("cl_g-")
+        self.calls.append(("del", email))
+        for ib in self.inbounds:
+            cl = ib["settings"].get("clients")
+            if cl is not None:
+                ib["settings"]["clients"] = [c for c in cl if c["email"] != email]
+
+    def restart_xray(self):
+        self.calls.append(("restart",))
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def env(tmp_path):
+    conn = db.connect(tmp_path / "t.sqlite")
+    panels = {n: FakePanel() for n in ("pl01", "de02", "se02")}
+    for i, n in enumerate(panels):
+        db.upsert_server(conn, db.Server(name=n, panel_url=f"https://h{i}:1/p", api_token="t",
+                                         domain=f"{n}.nodes.example.org", country="PL", position=i))
+    pub = tmp_path / "pub"
+
+    def sync():
+        return run_sync(conn, lambda s: panels[s.name], pub, NOW)
+
+    yield conn, panels, pub, sync
+    conn.close()
+
+
+def lines(pub, token):
+    return base64.b64decode((pub / token).read_text()).decode().splitlines()
+
+
+def group(conn, slug="fam", servers=("pl01", "de02"), transports=("tcp-reality", "ws")):
+    return db.create_group(conn, slug, "Семья", list(servers), list(transports), "", T0)
+
+
+def test_new_group_gets_clients_on_all_eight_inbounds_and_is_published(env):
+    conn, panels, pub, sync = env
+    g = group(conn)
+    rep = sync()
+    for n in ("pl01", "de02"):
+        adds = [c for c in panels[n].calls if c[0] == "add"]
+        assert len(adds) == len(TRANSPORTS) and all(c[2] == g.uuid for c in adds)
+        assert ("add", client_email("fam", "tcp-reality"), g.uuid, 2, "xtls-rprx-vision") in adds
+        assert ("add", client_email("fam", "ws"), g.uuid, 8, "") in adds
+    assert panels["se02"].calls == []
+    assert len(lines(pub, g.token)) == 4
+    assert rep.groups["fam"] == "published 4/4"
+
+
+def test_second_sync_is_idempotent(env):
+    conn, panels, pub, sync = env
+    group(conn)
+    sync()
+    before = {n: len(p.calls) for n, p in panels.items()}
+    sync()
+    assert {n: len(p.calls) for n, p in panels.items()} == before
+
+
+def test_offline_server_uses_cached_snapshot(env):
+    conn, panels, pub, sync = env
+    g = group(conn, transports=["tcp-reality"])
+    sync()
+    panels["de02"].offline = True
+    rep = sync()
+    assert rep.servers["de02"].startswith("ошибка")
+    assert len(lines(pub, g.token)) == 2
+    assert db.get_server(conn, "de02").last_error == "offline"
+
+
+def test_group_below_half_is_not_published_until_servers_answer(env):
+    conn, panels, pub, sync = env
+    panels["de02"].offline = panels["se02"].offline = True
+    g = group(conn, servers=["pl01", "de02", "se02"], transports=["tcp-reality"])
+    assert sync().groups["fam"] == "not-published 1/3"
+    assert not (pub / g.token).exists()
+    panels["de02"].offline = panels["se02"].offline = False
+    assert sync().groups["fam"] == "published 3/3"
+
+
+def test_empty_database_never_deletes_clients(env):  # необратимая операция
+    conn, panels, pub, sync = env
+    for p in panels.values():
+        p.inbounds = server_inbounds({"tcp-reality": [(client_email("lost", "tcp-reality"), "U")]})
+    sync()  # пустая база: ни групп, ни очереди
+    group(conn, servers=["pl01"])
+    sync()  # есть группа, но чужой cl_g-lost_* не её — не трогаем
+    assert not any(c[0] == "del" for p in panels.values() for c in p.calls)
+
+
+def test_pending_delete_waits_for_offline_server(env):
+    conn, panels, pub, sync = env
+    group(conn)
+    sync()
+    for n in db.update_group(conn, "fam", "Семья", ["pl01"], ["tcp-reality", "ws"], ""):
+        for t in TRANSPORTS:
+            db.queue_delete(conn, n, client_email("fam", t.key))
+    panels["de02"].offline = True
+    sync()
+    assert len(db.pending_deletes(conn)) == len(TRANSPORTS)
+    panels["de02"].offline = False
+    sync()
+    assert db.pending_deletes(conn) == []
+    assert len([c for c in panels["de02"].calls if c[0] == "del"]) == len(TRANSPORTS)
+
+
+def test_waiting_deletes_are_reported_until_server_answers(env):
+    conn, panels, pub, sync = env
+    group(conn)
+    sync()
+    for n in db.update_group(conn, "fam", "Семья", ["pl01"], ["tcp-reality", "ws"], ""):
+        for t in TRANSPORTS:
+            db.queue_delete(conn, n, client_email("fam", t.key))
+    panels["de02"].offline = True
+    line = f"de02: ждут удаления {len(TRANSPORTS)} клиентов — сервер не ответил или выключен"
+    assert line in sync().problems
+    panels["de02"].offline = False
+    rep = sync()
+    assert db.pending_deletes(conn) == []
+    assert not any("ждут удаления" in p for p in rep.problems)
+
+
+def test_removed_and_readded_server_ends_with_clients(env):
+    conn, panels, pub, sync = env
+    g = group(conn)
+    sync()
+    for t in TRANSPORTS:
+        db.queue_delete(conn, "de02", client_email("fam", t.key))  # убрали и сразу вернули
+    sync()
+    snap_clients = [c["id"] for ib in panels["de02"].inbounds for c in ib["settings"].get("clients", [])]
+    assert snap_clients.count(g.uuid) == len(TRANSPORTS)
+
+
+def test_rotation_replaces_group_clients_and_link(env):
+    conn, panels, pub, sync = env
+    g = group(conn, servers=["pl01"])
+    sync()
+    r = db.rotate_group(conn, "fam")
+    sync()
+    calls = panels["pl01"].calls
+    assert len([c for c in calls if c[0] == "del"]) == len(TRANSPORTS)
+    assert len([c for c in calls if c[0] == "add" and c[2] == r.uuid]) == len(TRANSPORTS)
+    assert not (pub / g.token).exists() and (pub / r.token).exists()
+
+
+def test_deleted_group_reports_each_node_until_it_recovers(env):
+    conn, panels, _, sync = env
+    g = group(conn)
+    sync()
+    db.delete_group(conn, g.slug, revoked_at=T0)
+    panels["de02"].offline = True
+    sync()
+
+    op, = db.list_revocations(conn)
+    assert not db.get_group(conn, g.slug)
+    assert op.created_at == T0 and op.action == "delete"
+    assert op.servers == {"de02": (None, "панель недоступна или список входов неполон"), "pl01": (T0, "")}
+    assert op.token_hash == db.fingerprint(g.token)
+
+    panels["de02"].offline = False
+    sync()
+    op, = db.list_revocations(conn)
+    assert op.servers == {"de02": (T0, ""), "pl01": (T0, "")}
+
+
+def test_panel_delete_success_without_removal_is_retried(env, monkeypatch):
+    conn, panels, _, sync = env
+    g = group(conn, servers=["pl01"])
+    sync()
+    db.delete_group(conn, g.slug)
+    with monkeypatch.context() as patch:
+        patch.setattr(panels["pl01"], "del_client", lambda _: None)
+        sync()
+    op, = db.list_revocations(conn)
+    assert op.servers["pl01"] == (None, "клиенты ещё в очереди удаления")
+    assert len(db.pending_deletes(conn)) == len(TRANSPORTS)
+    sync()
+    assert db.list_revocations(conn)[0].servers["pl01"] == (T0, "")
+
+
+def test_incomplete_revocation_readback_stays_pending_after_queue_drains(env, monkeypatch):
+    conn, panels, _, sync = env
+    g = group(conn, servers=["pl01"])
+    sync()
+    db.delete_group(conn, g.slug)
+    panel = panels["pl01"]
+    first_reads = iter([True, True, False])
+    list_inbounds = panel.list_inbounds
+    with monkeypatch.context() as patch:
+        patch.setattr(panel, "list_inbounds",
+                      lambda: list_inbounds() if next(first_reads) else [{"protocol": "vless"}])
+        sync()
+    assert db.pending_deletes(conn) == []
+    op, = db.list_revocations(conn)
+    assert op.servers["pl01"] == (None, "не удалось подтвердить список клиентов")
+    sync()
+    assert db.list_revocations(conn)[0].servers["pl01"] == (T0, "")
+
+
+def test_two_rotations_track_each_old_key_for_the_same_slug(env):
+    conn, panels, _, sync = env
+    first = group(conn, servers=["pl01"])
+    sync()
+    second = db.rotate_group(conn, first.slug, revoked_at=T0)
+    third = db.rotate_group(conn, first.slug, revoked_at=T0)
+    sync()
+    ops = db.list_revocations(conn)
+    assert [op.token_hash for op in ops] == [db.fingerprint(x.token) for x in (second, first)]
+    assert [op.servers["pl01"] for op in ops] == [(T0, ""), (T0, "")]
+    clients = [c["id"] for inbound in panels["pl01"].inbounds
+               for c in inbound["settings"].get("clients", [])]
+    assert set(clients) == {third.uuid}
+
+
+def test_old_key_under_other_email_is_reported_without_deleting_that_client(env):
+    conn, panels, _, sync = env
+    g = group(conn, servers=["pl01"])
+    sync()
+    panels["pl01"].inbounds[1]["settings"]["clients"].append({"id": g.uuid, "email": "other"})
+    db.delete_group(conn, g.slug)
+    sync()
+    assert db.pending_deletes(conn) == []
+    op, = db.list_revocations(conn)
+    assert op.servers["pl01"] == (None, "старый ключ ещё присутствует в списке панели")
+    assert ("del", "other") not in panels["pl01"].calls
+
+
+@pytest.mark.parametrize("rotate", [False, True])
+def test_revocation_during_panel_fetch_never_republishes_old_token(env, monkeypatch, rotate):
+    conn, panels, pub, sync = env
+    g = group(conn, servers=["pl01"])
+    sync()
+    panel = panels["pl01"]
+    list_inbounds = panel.list_inbounds
+    db_path = conn.execute("PRAGMA database_list").fetchone()["file"]
+
+    def revoke_then_list():
+        monkeypatch.setattr(panel, "list_inbounds", list_inbounds)
+        with closing(db.connect(db_path)) as other:
+            operation = db.rotate_group if rotate else db.delete_group
+            operation(other, g.slug)
+        (pub / g.token).unlink()
+        (pub / (g.token + NB_SUFFIX)).unlink()
+        return list_inbounds()
+
+    panel.calls.clear()
+    monkeypatch.setattr(panel, "list_inbounds", revoke_then_list)
+    sync()
+    assert not (pub / g.token).exists() and not (pub / (g.token + NB_SUFFIX)).exists()
+    assert not any(call[0] == "add" and call[2] == g.uuid for call in panel.calls)
+    if rotate:
+        fresh = db.get_group(conn, g.slug)
+        assert all(fresh.uuid in link for link in lines(pub, fresh.token))
+
+
+def test_disabled_clients_are_neither_repaired_nor_kept_in_old_publication(env):
+    conn, panels, pub, sync = env
+    g = group(conn, servers=["pl01"])
+    sync()
+    panel = panels["pl01"]
+    panel.calls.clear()
+    for inbound in panel.inbounds:
+        for client in inbound["settings"].get("clients", []):
+            client["enable"] = False
+    rep = sync()
+    assert rep.groups[g.slug] == "not-published 0/2"
+    assert any("клиент группы отключён" in problem for problem in rep.problems)
+    assert panel.calls == []
+    assert not (pub / g.token).exists() and not (pub / (g.token + NB_SUFFIX)).exists()
+
+
+def test_two_groups_on_one_server_do_not_mix(env):  # Review Focus 3
+    conn, panels, pub, sync = env
+    a = group(conn, slug="ga", servers=["pl01"], transports=["tcp-reality"])
+    b = group(conn, slug="gb", servers=["pl01"], transports=["tcp-reality"])
+    sync()
+    assert all(a.uuid in l and b.uuid not in l for l in lines(pub, a.token))
+    assert all(b.uuid in l and a.uuid not in l for l in lines(pub, b.token))
+
+
+def test_panel_error_on_one_server_does_not_stop_others(env):  # Review Focus 4
+    conn, panels, pub, sync = env
+    panels["pl01"].fail_add = True
+    g = group(conn, transports=["tcp-reality"])
+    rep = sync()
+    assert any(c[0] == "add" for c in panels["de02"].calls)
+    assert any("pl01" in p and "Duplicate email" in p for p in rep.problems)
+    assert rep.groups["fam"] == "published 1/2"
+    assert len(lines(pub, g.token)) == 1
+
+
+def test_disabled_server_is_excluded(env):  # Review Focus 5
+    conn, panels, pub, sync = env
+    g = group(conn, transports=["tcp-reality"])
+    s = db.get_server(conn, "de02")
+    s.enabled = False
+    db.upsert_server(conn, s)
+    rep = sync()
+    assert panels["de02"].calls == []
+    assert rep.groups["fam"] == "published 1/1"
+    assert any("de02" in p for p in rep.problems)
+
+
+def test_restart_after_add_setting(env):
+    conn, panels, pub, sync = env
+    db.set_setting(conn, "restart_after_add", "1")
+    group(conn, servers=["pl01"])
+    sync()
+    sync()
+    assert panels["pl01"].calls.count(("restart",)) == 1
+
+
+def test_queued_delete_in_disabled_inbound_is_really_deleted(env):
+    conn, panels, pub, sync = env
+    group(conn)
+    sync()
+    email = client_email("fam", "tcp-reality")
+    for ib in panels["de02"].inbounds:
+        if ib["id"] == 2:
+            ib["enable"] = False  # парсер такой вход пропускает, клиент в нём остаётся
+    for n in db.update_group(conn, "fam", "Семья", ["pl01"], ["tcp-reality", "ws"], ""):
+        db.queue_delete(conn, n, email)
+    sync()
+    assert ("del", email) in panels["de02"].calls
+    assert db.pending_deletes(conn) == []
+    assert email not in [c["email"] for ib in panels["de02"].inbounds
+                         for c in ib["settings"].get("clients", [])]
+
+
+def test_panel_factory_error_does_not_stop_other_servers(env):
+    conn, panels, pub, sync = env
+    g = group(conn, transports=["tcp-reality"])
+
+    def factory(s):
+        if s.name == "de02":
+            raise ValueError("bad url")
+        return panels[s.name]
+
+    rep = run_sync(conn, factory, pub, NOW)
+    assert rep.servers["de02"].startswith("ошибка")
+    assert db.get_server(conn, "de02").last_error == "bad url"
+    assert rep.groups["fam"] == "published 1/2"
+    assert len(lines(pub, g.token)) == 1
+
+
+def test_non_panel_error_on_add_does_not_stop_others(env):
+    conn, panels, pub, sync = env
+
+    class Boom(FakePanel):
+        def add_client(self, email, uuid, inbound_id, flow=""):
+            raise RuntimeError("boom")
+
+    panels["pl01"] = Boom()
+    g = group(conn, transports=["tcp-reality"])
+    rep = sync()
+    assert any(c[0] == "add" for c in panels["de02"].calls)
+    assert any("pl01" in p and "boom" in p for p in rep.problems)
+    assert rep.groups["fam"] == "published 1/2"
+    assert len(lines(pub, g.token)) == 1
+
+
+def test_unknown_group_client_is_reported_and_not_deleted(env):
+    conn, panels, pub, sync = env
+    lost = client_email("lost", "tcp-reality")
+    panels["pl01"].inbounds = server_inbounds({"tcp-reality": [(lost, "U")]})
+    group(conn, servers=["pl01"])
+    rep = sync()
+    assert f"pl01: незнакомый клиент {lost} (не удаляется)" in rep.problems
+    assert not any(c[0] == "del" for c in panels["pl01"].calls)
+
+
+def test_disabled_group_clients_are_not_reported_unknown(env):
+    conn, panels, pub, sync = env
+    group(conn, servers=["pl01"])
+    group(conn, slug="oth", servers=["pl01"], transports=["tcp-reality"])
+    sync()
+    db.set_group_enabled(conn, "fam", False)
+    rep = sync()
+    assert not any("незнакомый" in p for p in rep.problems)
+
+
+def test_sync_result_is_persisted(env):
+    conn, panels, pub, sync = env
+    panels["pl01"].inbounds = server_inbounds(
+        {"tcp-reality": [(client_email("lost", "tcp-reality"), "U")]})
+    group(conn, servers=["pl01"])
+    rep = sync()
+    assert db.get_setting(conn, "last_sync_at", "") == T0
+    assert rep.problems
+    assert json.loads(db.get_setting(conn, "last_sync_problems", "")) == rep.problems
+
+
+def test_on_published_receives_group_links(env):
+    conn, panels, pub, _ = env
+    db.create_group(conn, "family", "Семья", ["pl01"], ["ws"], "", T0)
+    got = {}
+    run_sync(conn, lambda s: panels[s.name], pub, NOW, on_published=got.update)
+    links, status = got["family"]
+    assert status == "published" and len(links) == 1 and links[0].startswith("vless://")
+
+
+def test_served_check_gets_first_served_token_and_reports(env):
+    conn, panels, pub, _ = env
+    g = db.create_group(conn, "family", "Семья", ["pl01"], ["ws"], "", T0)
+    db.create_group(conn, "other", "Другие", ["pl01"], ["ws"], "", T0)
+    seen = []
+    rep = run_sync(conn, lambda s: panels[s.name], pub, NOW,
+                   check_served=lambda token: seen.append(token) or ["раздача подписки (happ): HTTP 500"])
+    assert seen == [g.token]                              # один запрос: .htaccess общий для всех групп
+    assert "раздача подписки (happ): HTTP 500" in rep.problems
+    assert "раздача подписки (happ): HTTP 500" in json.loads(db.get_setting(conn, "last_sync_problems", ""))
+
+
+def test_served_check_skipped_without_served_groups_and_never_breaks_sync(env):
+    conn, panels, pub, _ = env
+    seen = []
+    run_sync(conn, lambda s: panels[s.name], pub, NOW, check_served=seen.append)
+    assert seen == []                                     # раздавать нечего
+    db.create_group(conn, "family", "Семья", ["pl01"], ["ws"], "", T0)
+
+    def boom(_):
+        raise RuntimeError("сломался сам запрос")
+    rep = run_sync(conn, lambda s: panels[s.name], pub, NOW, check_served=boom)
+    assert "раздача подписки: RuntimeError: сломался сам запрос" in rep.problems
+    assert rep.groups["family"].startswith("published")
+
+
+def test_on_published_error_does_not_break_sync(env):
+    conn, panels, pub, _ = env
+    db.create_group(conn, "family", "Семья", ["pl01"], ["ws"], "", T0)
+
+    def boom(_):
+        raise RuntimeError("checks.sqlite занята")
+    rep = run_sync(conn, lambda s: panels[s.name], pub, NOW, on_published=boom)
+    assert any(p.startswith("проверки:") for p in rep.problems)
+    assert rep.groups["family"].startswith("published")

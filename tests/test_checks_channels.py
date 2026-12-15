@@ -1,0 +1,123 @@
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from subs.checks.channels import (SocksError, check_egress, curl_route, expect_matches, fetch_subscription,
+                                  parse_egress, socks5_connect)
+
+IPINFO = json.dumps({"ip": "198.51.100.151", "org": "AS64496 MTS PJSC"})
+IPSB = json.dumps({"ip": "198.51.100.207", "asn": 64497, "asn_organization": "JSC ER-Telecom Holding"})
+
+
+class Curl:
+    def __init__(self, answers):
+        self.answers, self.calls, self.stdins = answers, [], []
+
+    def __call__(self, args, timeout, stdin=""):
+        self.calls.append(args)
+        self.stdins.append(stdin)
+        for needle, answer in self.answers:
+            if needle in args[-1] + stdin:
+                return answer
+        return 7, "", "Failed to connect", 0.1
+
+
+def test_curl_route():
+    assert curl_route("socks", "192.0.2.20:43132") == ["--proxy", "socks5h://192.0.2.20:43132"]
+    assert curl_route("bind", "192.0.2.21") == ["--interface", "192.0.2.21"]
+    assert curl_route("direct", "") == []
+
+
+@pytest.mark.parametrize(("host", "encoded"), [
+    ("192.0.2.5", b"\x01\xc0\x00\x02\x05"),
+    ("[::1]", b"\x04" + b"\x00" * 15 + b"\x01"),
+    ("täst.example", b"\x03\x13xn--tst-qla.example"),
+])
+def test_socks_connect_encodes_target_by_address_type(host, encoded):
+    sock = Mock()
+    sock.recv.side_effect = [b"\x05\x00", b"\x05\x00\x00\x01", b"\x00" * 6]
+    socks5_connect(sock, host, 443)
+    assert sock.sendall.call_args.args == (b"\x05\x01\x00" + encoded + b"\x01\xbb",)
+
+
+@pytest.mark.parametrize("host", ["a" * 64 + ".test", ".".join(["a" * 63] * 5)])
+def test_socks_connect_rejects_unencodable_domain_before_writing(host):
+    sock = Mock()
+    with pytest.raises(SocksError):
+        socks5_connect(sock, host, 443)
+    sock.sendall.assert_not_called()
+
+
+def test_expect_matches():
+    assert expect_matches("ip:198.51.100.17", "198.51.100.17", "AS42610")
+    assert not expect_matches("ip:198.51.100.17", "198.51.100.85", "AS42610")   # site2 в той же сети AS42610
+    assert expect_matches("asn:AS64496", "198.51.100.151", "AS64496")
+    assert not expect_matches("asn:", "1.2.3.4", "")                         # backup до включения
+
+
+def test_parse_egress_both_services():
+    assert parse_egress(IPINFO) == ("198.51.100.151", "AS64496", "AS64496 MTS PJSC")
+    assert parse_egress(IPSB) == ("198.51.100.207", "AS64497", "JSC ER-Telecom Holding")
+
+
+def test_egress_falls_back_and_checks_expectation():
+    curl = Curl([("ip.sb", (0, IPSB, "", 0.2))])
+    e = check_egress(curl, "socks", "192.0.2.22:43132", "ip:198.51.100.207")
+    assert e.ok and e.asn == "AS64497" and len(curl.calls) == 2 and "--proxy" in curl.calls[0]
+    wrong = check_egress(Curl([("ipinfo", (0, IPINFO, "", 0.2))]), "socks", "x:1", "asn:AS12389")
+    assert not wrong.ok and "ожидался asn:AS12389" in wrong.detail
+    dead = check_egress(Curl([]), "direct", "", "ip:1.1.1.1")
+    assert not dead.ok and "ipinfo" in dead.detail and "ip.sb" in dead.detail
+
+
+YANDEX_IP = '"198.51.100.21"'
+MEGAFON = json.dumps({"ip": "198.51.100.21", "org": "AS31163 PJSC MegaFon"})
+
+
+def test_egress_in_whitelist_zone_takes_ip_from_yandex_and_asn_directly():
+    # backup, 2026-10-12: в зоне «белых списков» ipinfo.io и api.ip.sb через канал молчат, Яндекс отвечает
+    curl = Curl([("yandex.ru/internet", (0, YANDEX_IP, "", 0.2)), ("ipinfo.io/198.51.100.21", (0, MEGAFON, "", 0.2))])
+    e = check_egress(curl, "socks", "192.0.2.23:34032", "asn:AS31163")
+    assert e.ok and (e.ip, e.asn, e.org) == ("198.51.100.21", "AS31163", "AS31163 PJSC MegaFon")
+    by_url = {a[-1]: a for a in curl.calls}
+    assert "--proxy" in by_url["https://yandex.ru/internet/api/v0/ip"]         # адрес — через канал
+    assert "--proxy" not in by_url["https://ipinfo.io/198.51.100.21/json"]    # чей он — напрямую, мимо канала
+    wrong = check_egress(curl, "socks", "192.0.2.23:34032", "asn:AS64496")
+    assert not wrong.ok and wrong.ip == "198.51.100.21" and "ожидался asn:AS64496" in wrong.detail
+
+
+def test_egress_in_whitelist_zone_without_asn_lookup():
+    # адрес известен, а чей он — узнать не вышло: ip-ожидание сверяется, asn-ожидание — отказ с причиной
+    curl = Curl([("yandex.ru/internet", (0, YANDEX_IP, "", 0.2))])
+    assert check_egress(curl, "socks", "x:1", "ip:198.51.100.21").ok
+    e = check_egress(curl, "socks", "x:1", "asn:AS31163")
+    assert not e.ok and e.ip == "198.51.100.21" and "ipinfo.io/198.51.100.21" in e.detail
+    for junk in ('{"ip": "1.2.3.4"}', "5", '"не адрес"', "<html>"):           # не строка с адресом — не выход
+        dead = check_egress(Curl([("yandex.ru/internet", (0, junk, "", 0.2))]), "socks", "x:1", "asn:AS31163")
+        assert not dead.ok and not dead.ip and "yandex.ru" in dead.detail
+
+
+def test_fetch_subscription_sends_user_agent_through_channel():
+    curl = Curl([("subscriptions.example.org", (0, "dmxlc3M6Ly8=", "", 0.3))])
+    body, _ = fetch_subscription(curl, "bind", "192.0.2.21", "https://subscriptions.example.org/T", "Happ/4.12.0/Android")
+    args = curl.calls[0]
+    assert body == "dmxlc3M6Ly8=" and 'user-agent = "Happ/4.12.0/Android"' in curl.stdins[0]
+    assert "--interface" in args and "--fail" in args
+
+
+def test_subscription_token_never_in_curl_argv():
+    # токен _My даёт все ссылки владельца: argv curl виден всем через /proc/*/cmdline
+    curl = Curl([("subscriptions.example.org", (0, "dmxlc3M6Ly8=", "", 0.3))])
+    fetch_subscription(curl, "socks", "192.0.2.20:43132", "https://subscriptions.example.org/SECRETTOKEN", "Happ/4.12.0")
+    assert not any("SECRETTOKEN" in a or "Happ" in a for a in curl.calls[0])
+    assert 'url = "https://subscriptions.example.org/SECRETTOKEN"' in curl.stdins[0] and "--proxy" in curl.calls[0]
+    body, err = fetch_subscription(Curl([]), "direct", "", "https://subscriptions.example.org/T", "x")
+    assert body is None and "rc=7" in err
+
+
+def test_egress_uses_fail_and_skips_answer_without_ip():
+    limited = json.dumps({"error": {"title": "Rate limit exceeded"}})
+    curl = Curl([("ipinfo", (0, limited, "", 0.1)), ("ip.sb", (0, IPSB, "", 0.2))])
+    e = check_egress(curl, "socks", "192.0.2.22:43132", "ip:198.51.100.207")
+    assert e.ok and len(curl.calls) == 2 and all("--fail" in a for a in curl.calls)

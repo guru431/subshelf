@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Проверка имён #{{ t.id }}{% endblock %}
+{% block heading %}Проверка имён #{{ t.id }}{% endblock %}
+{% block description %}{{ t.created_at[:16]|replace("T", " ") }} · {{ scope_ru[t.scope] }} ({{ servers|length }}) · {{ done }} из {{ total }}{% endblock %}
+{% block actions %}<a class="button" href="{{ P }}/checks/names">← Имена Reality</a>
+<form class="inline" method="post" action="{{ P }}/checks/names/{{ t.id }}/repeat"><button>Повторить</button></form>{% endblock %}
+{% block head %}{% if running %}<meta http-equiv="refresh" content="20">{% endif %}
+<style>.nm-warn{color:#a47715;font-weight:600}.mx.nm td.c a{color:#fff;font-weight:700;text-decoration:none}</style>{% endblock %}
+{% block body %}
+<div class="table-scroll"><table>
+<tr><th>Имя</th><th>Итог</th><th>ASN</th><th>Белый список</th><th>Занято у нас</th><th>RPZ</th></tr>
+{% for r in summary %}<tr><td><b>{{ r.name }}</b></td>
+<td>{{ r.verdict }}{% for x in r.reasons %}<div class="muted">{{ x }}</div>{% endfor %}</td>
+<td{% if r.rule_bad %} class="nm-warn" title="для российского набора — сеть Яндекса (AS13238) и имя на .ru"{% endif %}>{{ r.asn }} {{ r.as_name }}</td>
+<td>{{ r.whitelist }}</td><td>{{ r.used|join(", ") or "—" }}</td><td>{{ r.rpz }}</td></tr>{% endfor %}
+</table></div>
+{% for m in matrices %}
+<details{% if m.open %} open{% endif %}><summary><b>{{ m.name }}</b> — подробно</summary>
+<div class="mxwrap"><table class="mx nm">
+<tr><th>сервер</th>{% for col in columns %}<th>{{ col.title }}</th>{% endfor %}</tr>
+{% for row in m.rows %}<tr><td><b>{{ row.server }}</b></td>
+{% for x in row.cells %}<td class="c {{ x.cls }}"><a title="{{ x.title }}" aria-label="{{ x.title }}">{{ x.sym }}</a></td>{% endfor %}</tr>{% endfor %}
+</table></div></details>
+{% endfor %}
+<p class="muted">✓ прошло · ✗ срезано на рукопожатии / цель не годится · ↯ рукопожатие оборвано · ❄ замерзает на объёме · — не выполнено · · в очереди. Подробности — в подсказке ячейки. Сведения на вердикт не влияют; жёлтым — для российского набора не AS13238 или не .ru.</p>
+{% endblock %}

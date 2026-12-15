@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}{{ server }} · {{ label }}{% endblock %}
+{% block heading %}{{ server }} · {{ label }}{% endblock %}
+{% block description %}{{ chan.title }} / {{ client.label }} ({{ client.key }}) — подробности проверки.{% endblock %}
+{% block actions %}<a class="button" href="{{ P }}/checks">← Матрица проверок</a>{% endblock %}
+{% block body %}
+{% if msg %}<p class="msg">{{ msg }}</p>{% endif %}
+<div class="panel">
+{% if state %}
+<p>Сейчас: <b>{{ status_ru.get(state.status, state.status) }}</b> с {{ state.since }}; последняя проверка {{ state.last_at }} ({{ state.reason }})</p>
+{% else %}<p class="muted">Ещё не проверялась.</p>{% endif %}
+{% if result %}
+<table>
+<tr><th>Стадия отказа</th><td>{{ stage_ru.get(result.stage, result.stage) if result.stage else "—" }}</td></tr>
+<tr><th>Тайминги, с</th><td>{% for k, v in timings.items() %}{{ k }} {{ v }}{% if not loop.last %} · {% endif %}{% endfor %}</td></tr>
+<tr><th>Параметры из подписки</th><td>{% for k, v in params.items() if k not in ("unknown", "ignored") %}{{ k }}=<code>{{ v if v else "(нет)" }}</code> {% endfor %}
+{% if params.unknown %}<div class="err">незнакомые параметры ссылки: {{ params.unknown }} — проверка их не понимает</div>{% endif %}
+{% if params.ignored %}<div class="err">ядро проверки не применяет: {{ params.ignored }} — у клиента ссылка может вести себя иначе</div>{% endif %}</td></tr>
+<tr><th>Ядро</th><td>{{ result.core_version }}</td></tr>
+<tr><th>Журнал</th><td><pre style="white-space: pre-wrap">{{ result.detail }}</pre></td></tr>
+</table>
+{% endif %}
+<p>История: {% for h in history %}<span class="dot {{ h.cls }}" title="{{ h.at }} — {{ status_ru.get(h.status, h.status) }}"></span>{% else %}<span class="muted">нет</span>{% endfor %}</p>
+<h3>Смены состояния</h3>
+<ul>{% for t in transitions %}<li>{{ t.at }}: {{ status_ru.get(t.old, t.old) }} → {{ status_ru.get(t.new, t.new) }} ({{ t.reason }}{% if t.description %}: {{ t.description }}{% endif %})</li>{% else %}<li class="muted">нет</li>{% endfor %}</ul>
+<form method="post" action="{{ P }}/checks/run">
+<input type="hidden" name="channel" value="{{ chan.name }}"><input type="hidden" name="client" value="{{ client.key }}">
+<input type="hidden" name="server" value="{{ server }}"><input type="hidden" name="transport" value="{{ transport }}">
+<input type="hidden" name="back_to" value="{{ back_to }}"><button>Проверить ячейку</button></form>
+<h3>Отметки</h3>
+<ul>{% for m in marks %}<li>{{ "блокирует провайдер" if m.kind == "block" else "заглушено" }}: {{ m.comment }}
+<form class="inline" method="post" action="{{ P }}/checks/marks/{{ m.id }}/delete"><input type="hidden" name="back_to" value="{{ back_to }}"><button>Снять</button></form></li>
+{% else %}<li class="muted">нет</li>{% endfor %}</ul>
+<form method="post" action="{{ P }}/checks/marks">
+<select name="kind"><option value="block">блокирует провайдер</option><option value="mute">заглушить</option></select>
+<select name="area"><option value="cell">только эта ячейка</option><option value="server">весь сервер на этом канале</option><option value="transport">этот транспорт на этом канале</option></select>
+<input type="text" name="comment" placeholder="почему (обязательно)">
+<input type="text" name="until" placeholder="до ГГГГ-ММ-ДД — только для «заглушить»">
+<input type="hidden" name="channel" value="{{ chan.name }}"><input type="hidden" name="client" value="{{ client.key }}">
+<input type="hidden" name="server" value="{{ server }}"><input type="hidden" name="transport" value="{{ transport }}">
+<input type="hidden" name="back_to" value="{{ back_to }}"><button>Отметить</button></form>
+</div>
+{% endblock %}

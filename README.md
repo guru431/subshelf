@@ -1,0 +1,36 @@
+# Subshelf
+
+Subshelf is a self-hosted subscription manager for VPN setups using 3x-ui. Share one URL per group, choose its servers and transports, and update client profiles as the panels change. The web dashboard is currently in Russian.
+
+- Synchronize managed VLESS clients and revoke access by group.
+- Serve subscriptions for Happ and other Base64 clients, with a NekoBox variant selected by User-Agent.
+- Attach external subscription sources to a group. Subshelf imports supported node links and discards provider routing directives.
+- Keep the last published subscription if synchronization fails, and export group URLs and QR codes for operators.
+- Check subscriptions from direct, SOCKS or source-bound connections using Xray and sing-box.
+
+## Quick start
+
+Use Python 3.11 or newer. The dashboard and tests also run on Windows. Use Linux for synchronization and the check worker. The application reads settings from its environment.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install .
+
+export SUBS_HOME="$PWD/.tmp/local"
+subshelf set-web-password
+python -m uvicorn subs.web.app:app --host 127.0.0.1 --port 8000
+```
+
+Open `http://127.0.0.1:8000`, sign in as `admin`, then add the URL, API token and public connection domain of a 3x-ui panel you administer. Create a group in **Подписки** and select its servers and transports. See the [deployment guide](docs/deployment.md) to serve the resulting subscriptions over HTTPS and run periodic syncs.
+
+## CLI and tests
+
+```bash
+subshelf --help
+subshelf check --help
+python -m pip install '.[test]'
+python -m pytest -q
+```
+
+`subs` is also available for existing deployments. The fast suite uses local fixtures and loopback sockets. The optional 3x-ui integration test makes a read-only API call using `SUBS_LIVE_PANEL_URL` and `SUBS_LIVE_PANEL_TOKEN` from the environment.

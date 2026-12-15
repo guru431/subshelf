@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "subshelf"
+version = "0.1.0"
+description = "Self-hosted VPN subscription management and monitoring for 3x-ui"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27",
+    "cryptography>=42",
+    "fastapi>=0.110",
+    "jinja2>=3.1",
+    "python-multipart>=0.0.9",
+    "qrcode[png]>=7.4",
+    "uvicorn>=0.29",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-timeout>=2.3", "httpx2"]
+
+[project.scripts]
+subshelf = "subs.cli:main"
+subs = "subs.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["subs", "subs.*"]
+
+[tool.setuptools.package-data]
+"subs.web" = ["templates/*.html", "static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not integration and not manual'"
+# pytest-timeout: зависший тест падает за 30 с со стеком, а не держит прогон
+timeout = 30
+markers = [
+    "integration: ходит в живую панель 3x-ui",
+    "manual: запускается руками",
+]

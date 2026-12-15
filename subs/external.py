@@ -1,0 +1,179 @@
+"""Загрузка внешней подписки и извлечение только ссылок подключения."""
+from __future__ import annotations
+
+import base64
+import binascii
+import http.client
+import ipaddress
+import json
+import re
+import socket
+import ssl
+from hashlib import sha256
+from time import monotonic
+
+import httpx
+
+MAX_BYTES = 2 * 1024 * 1024
+MAX_REDIRECTS = 4
+TIMEOUT = 10
+USER_AGENT = "v2rayN"
+SHARE_SCHEMES = {"vless", "vmess", "trojan", "ss", "ssr", "hysteria2", "hy2", "tuic"}
+UNAVAILABLE = {401, 403, 404, 410}
+REDIRECTS = {301, 302, 303, 307, 308}
+URL_ERROR = "Укажите прямую HTTPS-ссылку на внешнюю подписку"
+
+
+class SourceError(ValueError):
+    def __init__(self, message: str, *, keep_previous: bool = True):
+        super().__init__(message)
+        self.keep_previous = keep_previous
+
+
+def source_url(value: str) -> httpx.URL:
+    if not value or len(value) > 4096 or any(c.isspace() or ord(c) < 32 for c in value):
+        raise SourceError(URL_ERROR)
+    if "\\" in value:
+        raise SourceError(URL_ERROR)
+    try:
+        url = httpx.URL(value)
+    except (httpx.InvalidURL, ValueError):
+        raise SourceError(URL_ERROR) from None
+    if (url.scheme != "https" or not url.host or url.userinfo or "#" in value
+            or (url.port is not None and not 1 <= url.port <= 65535)):
+        raise SourceError(URL_ERROR)
+    return url
+
+
+def _share_links(text: str) -> list[str]:
+    links = []
+    for line in text.splitlines():
+        line = line.strip()
+        scheme, separator, target = line.partition("://")
+        if not separator or scheme.lower() not in SHARE_SCHEMES or not target:
+            continue
+        # Имя узла после # может содержать пробелы. В остальной части ссылки они
+        # должны быть экранированы. Управляющие символы не допускаются нигде.
+        if any(c.isspace() for c in target.partition("#")[0]) or any(ord(c) < 32 for c in line):
+            continue
+        if target.startswith("#"):
+            continue
+        links.append(line)
+    return list(dict.fromkeys(links))
+
+
+def extract_links(body: bytes) -> list[str]:
+    try:
+        text = body.decode("utf-8-sig")
+        # JSON, YAML и HTML целиком в подписку никогда не попадают.
+        if text.lstrip().startswith(("{", "[", "<", "---")):
+            raise SourceError("Нужна подписка со списком ссылок, в тексте или Base64")
+        links = _share_links(text)
+        if not links:
+            compact = re.sub(rb"\s+", b"", body.removeprefix(b"\xef\xbb\xbf"))
+            decoded = base64.b64decode(compact + b"=" * (-len(compact) % 4), altchars=b"-_", validate=True)
+            links = _share_links(decoded.decode("utf-8-sig"))
+    except (UnicodeError, binascii.Error):
+        raise SourceError("Нужна подписка со списком ссылок, в тексте или Base64") from None
+    if not links:
+        raise SourceError("Внешняя подписка не содержит поддерживаемых ссылок")
+    return links
+
+
+def node_fingerprints(links: list[str]) -> set[str]:
+    fingerprints = set()
+    for link in links:
+        target = link.partition("#")[0]
+        scheme, _, payload = target.partition("://")
+        if scheme.lower() == "vmess":
+            # В ссылках VMess имя может находиться в Base64 JSON, в поле ps.
+            try:
+                data = json.loads(base64.b64decode(payload + "=" * (-len(payload) % 4),
+                                                    altchars=b"-_", validate=True))
+            except (UnicodeError, ValueError):
+                data = None
+            if isinstance(data, dict):
+                data.pop("ps", None)
+                target = "vmess://" + json.dumps(data, sort_keys=True, separators=(",", ":"))
+        fingerprints.add(sha256(target.encode()).hexdigest())
+    return fingerprints
+
+
+def _public_addresses(host: str, port: int) -> list[str]:
+    addresses = []
+    for _, _, _, _, sockaddr in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        address = ipaddress.ip_address(sockaddr[0])
+        check = getattr(address, "ipv4_mapped", None) or address
+        if (check.is_global and not check.is_multicast and not check.is_reserved
+                and not getattr(check, "is_site_local", False)):
+            addresses.append(str(address))
+    if not addresses:
+        raise SourceError("Хост внешней подписки должен иметь публичный адрес")
+    return list(dict.fromkeys(addresses))
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, url: httpx.URL, timeout: float):
+        host = url.raw_host.decode("ascii")
+        port = url.port or 443
+        self.addresses = _public_addresses(host, port)
+        self.context = ssl.create_default_context()
+        super().__init__(host, port, timeout=timeout, context=self.context)
+
+    def connect(self) -> None:
+        # TCP идёт на проверенный IP. Host, SNI и проверка сертификата используют
+        # исходное имя, без повторного DNS-резолва при установлении соединения.
+        for address in self.addresses:
+            try:
+                sock = socket.create_connection((address, self.port), self.timeout / len(self.addresses))
+                break
+            except OSError:
+                continue
+        else:
+            raise OSError("Не удалось соединиться с хостом внешней подписки")
+        try:
+            sock.settimeout(self.timeout)
+            self.sock = self.context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            sock.close()
+            raise
+
+
+def fetch_links(value: str) -> list[str]:
+    url = source_url(value)
+    deadline = monotonic() + TIMEOUT
+    try:
+        for hop in range(MAX_REDIRECTS + 1):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            conn = _PinnedHTTPSConnection(url, remaining)
+            try:
+                conn.request("GET", url.raw_path.decode("ascii"), headers={"User-Agent": USER_AGENT})
+                with conn.getresponse() as response:
+                    if response.status in REDIRECTS and response.getheader("Location"):
+                        if hop == MAX_REDIRECTS:
+                            raise SourceError("Слишком много перенаправлений внешней подписки")
+                        url = source_url(str(url.join(response.getheader("Location"))))
+                        continue
+                    if response.status != 200:
+                        raise SourceError(f"Внешняя подписка вернула HTTP {response.status}",
+                                          keep_previous=response.status not in UNAVAILABLE)
+                    body = bytearray()
+                    while len(body) <= MAX_BYTES:
+                        if monotonic() >= deadline:
+                            raise TimeoutError
+                        chunk = response.read1(min(65536, MAX_BYTES + 1 - len(body)))
+                        if not chunk:
+                            if response.length not in (0, None):
+                                raise SourceError("Соединение оборвалось до конца внешней подписки")
+                            return extract_links(bytes(body))
+                        body.extend(chunk)
+                    raise SourceError("Ответ внешней подписки больше 2 МиБ")
+            finally:
+                conn.close()
+    except SourceError:
+        raise
+    except (OSError, http.client.HTTPException, httpx.InvalidURL, ValueError):
+        # Ошибки транспорта и разбора URL могут содержать исходную секретную ссылку.
+        raise SourceError("Не удалось загрузить внешнюю подписку") from None

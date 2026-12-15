@@ -1,0 +1,16 @@
+[Unit]
+Description=Subshelf check worker
+After=network-online.target
+
+[Service]
+User=subshelf
+Group=subshelf
+EnvironmentFile=/etc/subshelf/subshelf.env
+UMask=0077
+PrivateTmp=yes
+ExecStart=/opt/subshelf/.venv/bin/subshelf check worker
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

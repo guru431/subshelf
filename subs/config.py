@@ -1,0 +1,49 @@
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+DEFAULT_HOME = Path.home() / ".subshelf"
+DEFAULT_PUBLIC_BASE = "https://subscriptions.example.org"
+
+
+@dataclass(frozen=True)
+class Config:
+    db: Path
+    pub_dir: Path
+    public_base: str
+    root_path: str    # префикс дашборда за обратным прокси
+    lock: Path
+    log: Path
+    checks_db: Path = DEFAULT_HOME / "data" / "checks.sqlite"
+    status_dir: Path = DEFAULT_HOME / "status"
+    cores_dir: Path = DEFAULT_HOME / "data" / "cores"
+    web_auth: Path = DEFAULT_HOME / "data" / "web-auth"
+    export_dir: Path = DEFAULT_HOME / "data" / "export"
+
+
+def from_env(env=None) -> Config:
+    env = os.environ if env is None else env
+    home = Path(env.get("SUBS_HOME", DEFAULT_HOME))
+    return Config(
+        db=Path(env.get("SUBS_DB", home / "data" / "subs.sqlite")),
+        pub_dir=Path(env.get("SUBS_PUB_DIR", home / "pub")),
+        public_base=env.get("SUBS_PUBLIC_BASE", DEFAULT_PUBLIC_BASE).rstrip("/"),
+        root_path=env.get("SUBS_ROOT_PATH", "").rstrip("/"),
+        lock=Path(env.get("SUBS_LOCK", home / "data" / "sync.lock")),
+        log=Path(env.get("SUBS_LOG", home / "data" / "sync.log")),
+        checks_db=Path(env.get("SUBS_CHECKS_DB", home / "data" / "checks.sqlite")),
+        status_dir=Path(env.get("SUBS_STATUS_DIR", home / "status")),
+        cores_dir=Path(env.get("SUBS_CORES_DIR", home / "data" / "cores")),
+        web_auth=Path(env.get("SUBS_WEB_AUTH", home / "data" / "web-auth")),
+        export_dir=Path(env.get("SUBS_EXPORT_DIR", home / "data" / "export")),
+    )
+
+
+def read_inventory(path: Path) -> list[dict]:
+    items = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise ValueError("инвентарь должен содержать массив объектов JSON")
+    return items

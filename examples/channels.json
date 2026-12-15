@@ -1,0 +1,19 @@
+[
+  {
+    "name": "direct",
+    "title": "Direct",
+    "kind": "direct",
+    "address": "",
+    "expect": "",
+    "klass": "wired"
+  },
+  {
+    "name": "mobile",
+    "title": "Mobile network",
+    "kind": "socks",
+    "address": "proxy.example.org:1080",
+    "expect": "asn:AS64496",
+    "klass": "mobile",
+    "enabled": false
+  }
+]

@@ -1,0 +1,128 @@
+"""Снимок сервера из ответа inbounds/list: параметры ссылок по каждому транспорту."""
+from __future__ import annotations
+
+import base64
+import json
+from dataclasses import asdict, dataclass, field
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+from .transports import classify
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    transport: str
+    inbound_id: int
+    sni: str = ""
+    sid: str = ""
+    pbk: str = ""
+    path: str = ""  # xhttp/ws path или gRPC serviceName
+    clients: dict[str, str] = field(default_factory=dict)  # email -> uuid
+    disabled_clients: list[str] = field(default_factory=list)
+
+
+def _b64d(text: str) -> bytes:
+    text = text.strip()
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _b64e(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def x25519_public(private_key: str) -> str:
+    """Публичный ключ Reality из приватного — тот, которым сервер реально работает."""
+    raw = _b64d(private_key)
+    if len(raw) != 32:
+        raise ValueError("приватный ключ X25519 должен быть 32 байта")
+    pub = X25519PrivateKey.from_private_bytes(raw).public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return _b64e(pub)
+
+
+def _obj(value) -> dict:
+    # 3.6.0 отдаёт объекты, старые версии — строки JSON
+    if isinstance(value, str):
+        return json.loads(value) if value.strip() else {}
+    return value or {}
+
+
+def _path(ss: dict) -> str:
+    network = ss.get("network")
+    if network == "grpc":
+        return (ss.get("grpcSettings") or {}).get("serviceName", "")
+    if network == "xhttp":
+        return (ss.get("xhttpSettings") or {}).get("path", "")
+    if network == "ws":
+        return (ss.get("wsSettings") or {}).get("path", "")
+    return ""
+
+
+def parse_inbounds(inbounds: list[dict]) -> dict[str, Endpoint]:
+    out: dict[str, Endpoint] = {}
+    for raw in inbounds:
+        if not raw.get("enable", True):
+            continue
+        ib = {**raw, "settings": _obj(raw.get("settings")),
+              "streamSettings": _obj(raw.get("streamSettings"))}
+        key = classify(ib)
+        if key is None or key in out:
+            continue
+        ss = ib["streamSettings"]
+        sni = sid = pbk = ""
+        if ss.get("security") == "reality":
+            rs = ss.get("realitySettings") or {}
+            sni = next((n for n in rs.get("serverNames") or [] if n), "")
+            sid = next((s for s in rs.get("shortIds") or [] if s), "")
+            try:
+                pbk = x25519_public(rs.get("privateKey") or "")
+            except ValueError:
+                pbk = ""
+        clients = {c["email"]: c["id"] for c in ib["settings"].get("clients") or []
+                   if c.get("email") and c.get("id")}
+        disabled = [c["email"] for c in ib["settings"].get("clients") or []
+                    if c.get("email") and not c.get("enable", True)]
+        out[key] = Endpoint(key, int(ib["id"]), sni, sid, pbk, _path(ss), clients, disabled)
+    return out
+
+
+def _panel_clients(inbounds: list[dict]):
+    if not isinstance(inbounds, list):
+        raise ValueError("панель не вернула список входов")
+    for raw in inbounds:
+        if not isinstance(raw, dict) or not isinstance(raw.get("protocol"), str) or not raw["protocol"]:
+            raise ValueError("в списке входов панели есть запись без протокола")
+        settings = _obj(raw.get("settings"))
+        clients = settings.get("clients") if isinstance(settings, dict) else None
+        if clients is None and raw["protocol"] != "vless" and isinstance(settings, dict):
+            continue
+        if not isinstance(clients, list):
+            raise ValueError("в списке входов панели отсутствует список клиентов")
+        for client in clients:
+            if not isinstance(client, dict) or not isinstance(client.get("email", ""), str):
+                raise ValueError("в списке клиентов панели есть запись неверного формата")
+            if raw["protocol"] == "vless" and not (
+                isinstance(client.get("id"), str) and client["id"].strip()
+            ):
+                raise ValueError("в списке клиентов VLESS есть запись без идентификатора")
+            yield raw["protocol"], client
+
+
+def client_emails(inbounds: list[dict]) -> set[str]:
+    """Все email клиентов всех входов сырого ответа — без учёта enable, протокола и классификации."""
+    return {c["email"] for _, c in _panel_clients(inbounds) if c.get("email")}
+
+
+def vless_client_ids(inbounds: list[dict]) -> set[str]:
+    """Учётные данные VLESS, включая отключённые клиенты и входы неизвестных транспортов."""
+    return {c["id"].lower() for protocol, c in _panel_clients(inbounds) if protocol == "vless"}
+
+
+def snapshot_to_json(snap: dict[str, Endpoint]) -> str:
+    return json.dumps({k: asdict(v) for k, v in snap.items()}, sort_keys=True, ensure_ascii=False)
+
+
+def snapshot_from_json(text: str) -> dict[str, Endpoint]:
+    return {k: Endpoint(**v) for k, v in json.loads(text).items()}

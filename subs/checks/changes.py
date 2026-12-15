@@ -1,0 +1,66 @@
+"""После sync: какие ссылки группы проверок изменились → задание «после изменения» на всех каналах."""
+from __future__ import annotations
+
+import json
+
+from .. import db as sdb
+from . import db as cdb
+from . import jobs, settings
+from .parse import LinkSpec, identify, parse_vless
+
+
+def _index(lines: list[str], domains: dict[str, str]) -> dict[tuple[str, str], LinkSpec]:
+    out = {}
+    for line in lines:
+        try:
+            spec = parse_vless(line)
+        except ValueError:
+            continue
+        ident = identify(spec, domains)
+        if ident:
+            out[ident] = spec
+    return out
+
+
+def diff_links(old: list[str], new: list[str], domains: dict[str, str]) -> list[tuple[str, str, str]]:
+    """(сервер, транспорт, что изменилось) для новых и изменённых ссылок; имя профиля не в счёт."""
+    before, after = _index(old, domains), _index(new, domains)
+    out = []
+    for ident, spec in after.items():
+        prev = before.get(ident)
+        if prev is None:
+            out.append((*ident, "новая ссылка"))
+        elif prev.key() != spec.key():
+            what = [f"{k} {prev.params.get(k, '—')} → {spec.params.get(k, '—')}"
+                    for k in sorted(set(prev.params) | set(spec.params)) if prev.params.get(k) != spec.params.get(k)]
+            if prev.uuid != spec.uuid:
+                what.append("uuid")
+            if (prev.host, prev.port) != (spec.host, spec.port):
+                what.append(f"адрес {prev.host}:{prev.port} → {spec.host}:{spec.port}")
+            out.append((*ident, ", ".join(what)))
+    return out
+
+
+def after_sync(cfg, sconn, published: dict[str, tuple[list[str], str]], now: str) -> str | None:
+    slug = settings.get(sconn, "check_group")
+    if slug not in published:
+        return None
+    links, status = published[slug]
+    if status != "published":        # неполный сбор — не повод считать ссылки новыми
+        return None
+    old = json.loads(sdb.get_setting(sconn, "check_prev_links", "null"))
+    changed = diff_links(old, links, {s.domain: s.name for s in sdb.list_servers(sconn)}) if old is not None else []
+    out = None
+    if changed:
+        desc = "после изменения: " + "; ".join(f"{srv} {tr}: {what}" for srv, tr, what in changed[:3])
+        if len(changed) > 3:
+            desc += f" и ещё {len(changed) - 3}"
+        cconn = cdb.connect(cfg.checks_db)
+        try:
+            job, n = jobs.enqueue(cconn, sconn, "change", desc, now, pairs={(srv, tr) for srv, tr, _ in changed})
+        finally:
+            cconn.close()
+        out = f"{desc} → задание {job}, ячеек {n}"
+    # запомнить — только после постановки: упавшая постановка повторится на следующем sync
+    sdb.set_setting(sconn, "check_prev_links", json.dumps(links, ensure_ascii=False))
+    return out

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Подписки{% endblock %}</title>
+<link rel="icon" type="image/svg+xml" href="{{ P }}/static/icon.svg">
+<link rel="apple-touch-icon" href="{{ P }}/static/apple-touch-icon.png">
+{% block head %}{% endblock %}
+<style>
+{% include 'design.html' %}
+</style>
+</head>
+<body>
+{% set route = request.url.path %}
+{% set section = 'names' if '/checks/names' in route else 'channels' if '/checks/channels' in route else 'checks' if '/checks' in route else 'servers' if '/servers' in route else 'settings' if '/settings' in route else 'revocations' if '/revocations' in route else 'groups' %}
+<a class="skip-link" href="#content">Перейти к содержимому</a>
+<aside class="sidebar">
+<a class="brand" href="{{ P }}/"><span class="brand-mark">s↗</span><span>Subshelf</span></a>
+<div class="nav-label">Управление</div>
+<nav aria-label="Основная навигация">
+{% for key, href, icon, label in [('groups', '/', '▦', 'Подписки'), ('revocations', '/revocations', '↺', 'Отзыв доступа'), ('servers', '/servers', '▤', 'Серверы'), ('checks', '/checks', '◉', 'Проверки'), ('channels', '/checks/channels', '⇄', 'Каналы'), ('names', '/checks/names', '◇', 'Имена Reality'), ('settings', '/settings', '⚙', 'Настройки')] %}
+<a href="{{ P }}{{ href }}" class="nav-item{% if section == key %} active{% endif %}"{% if section == key %} aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">{{ icon }}</span>{{ label }}<span class="nav-arrow" aria-hidden="true">↗</span></a>
+{% endfor %}
+</nav>
+<div class="sidebar-footer"><span>⌁</span><b>Одна ссылка.<br>Все подключения.</b><p>Подписки и диагностика<br>в одном пространстве.</p></div>
+</aside>
+<div class="workspace">
+<header class="topbar"><span>Рабочее пространство <span class="breadcrumb">/ {{ {'groups': 'Подписки', 'revocations': 'Отзыв доступа', 'servers': 'Серверы', 'checks': 'Проверки', 'channels': 'Каналы', 'names': 'Имена Reality', 'settings': 'Настройки'}[section] }}</span></span><span class="workspace-badge">VPN · subs</span></header>
+<main id="content"><div class="page-heading"><div><div class="eyebrow">VPN WORKSPACE</div><h1>{% block heading %}Подписки{% endblock %}</h1><p class="page-description">{% block description %}Наборы подключений, которыми удобно делиться.{% endblock %}</p></div><div class="heading-actions">{% block actions %}{% endblock %}</div></div>
+{% block body %}{% endblock %}</main>
+<footer class="page-footer">subs <span>Управление VPN-подписками</span></footer>
+</div>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<script>
+let toastTimer;
+function notify(message) {
+  const toast = document.getElementById('toast');
+  toast.textContent = message; toast.hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { toast.hidden = true; }, 3500);
+}
+async function copyLink(id) {
+  const el = document.getElementById(id);
+  try { await navigator.clipboard.writeText(el.value); notify('Ссылка скопирована'); }
+  catch (_) { el.focus(); el.select(); notify('Выделенная ссылка готова к копированию'); }
+}
+document.querySelectorAll('[data-search]').forEach(input => {
+  input.addEventListener('input', () => {
+    const query = input.value.trim().toLocaleLowerCase('ru');
+    let visible = 0;
+    document.querySelectorAll('[data-search-item]').forEach(item => {
+      item.hidden = !item.dataset.searchItem.toLocaleLowerCase('ru').includes(query);
+      if (!item.hidden) visible++;
+    });
+    const empty = document.getElementById('search-empty');
+    if (empty) empty.hidden = visible > 0;
+  });
+});
+</script>
+</body>
+</html>

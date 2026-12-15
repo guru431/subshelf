@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Имена Reality{% endblock %}
+{% block heading %}Имена Reality{% endblock %}
+{% block description %}Годится ли имя для Reality: цель через туннель каждого сервера и DPI по каждому каналу. Серверы не меняются.{% endblock %}
+{% block body %}
+{% if error %}<p class="err">{{ error }}</p>{% endif %}
+<form method="post" action="{{ P }}/checks/names" id="names-form">
+<h3>Новая проверка</h3>
+<label>Имена — по одному в строке, до 20<br>
+<textarea name="names_text" rows="6" cols="40" required>{{ names_text }}</textarea></label>
+<p>Серверы:
+{% for key in ["ru", "foreign", "all"] %}<label><input type="radio" name="scope" value="{{ key }}"{% if scope == key %} checked{% endif %}> {{ scope_ru[key] }}</label> {% endfor %}</p>
+<p>{% for s in servers %}<label><input type="checkbox" name="server" value="{{ s.name }}" data-ru="{{ 1 if s.country|upper == 'RU' else 0 }}"{% if s.name in picked %} checked{% endif %}> {{ s.name }}</label> {% endfor %}</p>
+<p class="muted">Каналы: {% for ch in chans %}{{ ch.title }}{% if not loop.last %}, {% endif %}{% endfor %}</p>
+<p class="muted" id="estimate" data-cells="{{ cost.cells }}" data-seconds="{{ cost.seconds }}" data-mb="{{ cost.mobile_mb }}"></p>
+<button>Проверить</button>
+</form>
+<h3>Последние проверки</h3>
+<div class="table-scroll"><table>
+{% for t in tests %}<tr><td class="muted">{{ t.created_at[:16]|replace("T", " ") }}</td><td>{{ t.names_short }}</td>
+<td>{{ scope_ru[t.scope] }} ({{ t.n_servers }})</td><td>{{ t.state }}</td>
+<td><a href="{{ P }}/checks/names/{{ t.id }}">открыть →</a></td></tr>
+{% else %}<tr><td class="muted">проверок ещё не было</td></tr>{% endfor %}
+</table></div>
+<script>
+(() => {
+  const f = document.getElementById('names-form'), est = document.getElementById('estimate');
+  const boxes = [...f.querySelectorAll('input[name=server]')];
+  function calc() {
+    const n = f.names_text.value.split('\n').filter(x => x.trim()).length;
+    const k = boxes.filter(b => b.checked).length * n;
+    est.textContent = `≈ ${k * est.dataset.cells} ячеек · ~${Math.ceil(k * est.dataset.seconds / 60)} мин · мобильный трафик ~${(k * est.dataset.mb).toFixed(1)} МБ`;
+  }
+  f.querySelectorAll('input[name=scope]').forEach(r => r.addEventListener('change', () => {
+    boxes.forEach(b => { b.checked = r.value === 'all' || (r.value === 'ru') === (b.dataset.ru === '1'); });
+    calc();
+  }));
+  f.addEventListener('input', calc); calc();
+})();
+</script>
+{% endblock %}

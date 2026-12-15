@@ -1,0 +1,8 @@
+[
+  {
+    "name": "node1",
+    "host": "panel.example.org",
+    "domain": "node.example.org",
+    "country": "DE"
+  }
+]

@@ -1,0 +1,197 @@
+"""Состояние ячеек и правила писем (spec §9, §9а): когда писать, о чём молчать, одной сводкой."""
+from __future__ import annotations
+
+import os
+import subprocess
+from dataclasses import dataclass
+from datetime import datetime
+from email.message import EmailMessage
+
+from ..transports import BY_KEY
+from . import db as cdb
+from .cores import BY_CLIENT
+
+STATUS_RU = {"ok": "работает", "degraded": "деградация", "fail": "не работает",
+             "unsupported": "клиент не поддерживает", "skipped": "не проверялось", "new": "новая"}
+STAGE_RU = {"net": "сеть до сервера", "core": "ядро не запустилось", "reply": "нет ответа",
+            "volume": "обрыв на объёме", "parallel": "обрыв при параллельных соединениях",
+            "link": "ссылки нет в подписке", "channel": "канал неисправен"}
+GRACE_DAYS = 7       # без «разметка закончена» алерты по каналу включаются сами через неделю
+MASS_MIN_CELLS = 4   # одна упавшая ячейка из одной проверенной — не «массовый отказ»
+MASS_MIN_SERVERS = 3  # пакет по одному-двум серверам (после изменения, ручной) о канале не говорит
+MAIL_FROM = '"Subshelf checks" <subshelf@localhost>'
+
+
+@dataclass
+class Done:
+    cell: cdb.Cell
+    res: object       # runner.CellResult
+    reason: str
+    description: str
+    old: str          # статус до этой проверки; "new" — первая проверка
+
+
+def update_state(conn, cell, res, result_id, reason: str, description: str, now: str) -> str | None:
+    """Обновить состояние ячейки и вернуть прежний статус. None — ячейку не проверяли (канал неисправен)."""
+    if res.status == "skipped":
+        return None
+    st = cdb.get_state(conn, cell)
+    old = st["status"] if st else "new"
+    fields = {
+        "status": res.status,
+        "since": st["since"] if st and old == res.status else now,
+        "last_at": now,
+        "last_result": result_id,
+        "reason": reason,
+        "fail_streak": ((st["fail_streak"] if st else 0) + 1) if res.bad else 0,
+        "ok_streak": ((st["ok_streak"] if st else 0) + 1) if res.status == "ok" else 0,
+    }
+    if res.status == "ok":
+        fields.update(alerted=0, suggested_block=0)
+    else:
+        fields["suggested_unblock"] = 0
+    cdb.put_state(conn, cell, **fields)
+    if old != res.status:
+        cdb.add_transition(conn, cell, old, res.status, reason, description, now)
+    return old
+
+
+def _days(since: str, now: str) -> float:
+    return (datetime.fromisoformat(now) - datetime.fromisoformat(since)).total_seconds() / 86400
+
+
+def alerts_active(conn, ch, now: str) -> bool:
+    if ch.alerts_off:        # выключены насовсем: ни ячеек, ни «канал неисправен», ни отсчёта льготной недели
+        return False
+    if ch.alerts_on:
+        return True
+    if ch.first_run_at is None:
+        cdb.set_channel(conn, ch.name, first_run_at=now)
+        return False
+    if _days(ch.first_run_at, now) >= GRACE_DAYS:
+        cdb.set_channel(conn, ch.name, alerts_on=1)
+        return True
+    return False
+
+
+def _what(cell) -> str:
+    _, client, server, transport = cell
+    return f"{server} {BY_KEY[transport].label} ({BY_CLIENT[client].label})"
+
+
+def evaluate_run(conn, ch, egress_ok: bool, egress_detail: str, done: list[Done], now: str) -> None:
+    ch = cdb.get_channel(conn, ch.name)
+    if ch is None or not alerts_active(conn, ch, now):
+        return
+    if not egress_ok:
+        if not ch.broken:
+            cdb.add_note(conn, "channel", ch.name, f"канал {ch.title} неисправен: {egress_detail}", now)
+            cdb.set_channel(conn, ch.name, broken=1)
+        return
+    if ch.broken:
+        cdb.set_channel(conn, ch.name, broken=0)
+    marks = cdb.list_marks(conn)
+    counted = [d for d in done if d.res.status in ("ok", "fail", "degraded")
+               and not cdb.active_mark(marks, d.cell, "block", now)
+               and not cdb.active_mark(marks, d.cell, "mute", now)]
+    bad = [d for d in counted if d.res.bad]
+    if len(counted) < MASS_MIN_CELLS or len({d.cell[2] for d in counted}) < MASS_MIN_SERVERS:
+        if ch.mass:                  # массовый отказ продолжается; малый пакет его не отменяет
+            return
+    elif len(bad) * 2 > len(counted) and len({d.cell[2] for d in bad}) >= MASS_MIN_SERVERS:
+        if not ch.mass:
+            cdb.add_note(conn, "mass", ch.name,
+                         f"канал {ch.title}: массовый отказ — {len(bad)} из {len(counted)} ячеек; "
+                         "вероятно, сам канал или контрольные URL, а не серверы", now)
+            cdb.set_channel(conn, ch.name, mass=1)
+        return
+    elif ch.mass:
+        cdb.set_channel(conn, ch.name, mass=0)
+    for d in done:
+        _cell_note(conn, ch, d, marks, now)
+
+
+def _cell_note(conn, ch, d: Done, marks, now: str) -> None:
+    st = cdb.get_state(conn, d.cell)
+    if st is None:
+        return
+    _, client, server, transport = d.cell
+    blocked = cdb.active_mark(marks, d.cell, "block", now)
+    if d.res.status == "ok":
+        if blocked and st["ok_streak"] >= 3 and not st["suggested_unblock"]:
+            cdb.add_note(conn, "unblock", ch.name,
+                         f"{_what(d.cell)} на канале {ch.title} работает 3 проверки подряд — "
+                         "отметку «блокирует провайдер» можно снять", now, client, server, transport)
+            cdb.put_state(conn, d.cell, suggested_unblock=1)
+        return
+    if not d.res.bad or blocked or cdb.active_mark(marks, d.cell, "mute", now) or st["alerted"]:
+        return
+    regression = d.reason == "change" and d.old == "ok"
+    if st["fail_streak"] < (1 if ch.klass == "mobile" or regression else 2):
+        return
+    text = f"{_what(d.cell)}: {STATUS_RU[d.res.status]} — {STAGE_RU.get(d.res.stage, d.res.stage)}"
+    lines = (d.res.detail or "").strip().splitlines()
+    if lines:
+        text += f" ({lines[0][:200]})"
+    kind = "cell"
+    if regression:
+        kind, text = "regress", f"регресс после изменения [{d.description}]: {text}"
+    elif d.res.stage == "net" and cdb.works_elsewhere(conn, d.cell):
+        if st["suggested_block"]:
+            return
+        kind = "suggest_block"
+        cdb.put_state(conn, d.cell, suggested_block=1)
+    cdb.add_note(conn, kind, ch.name, text, now, client, server, transport)
+    cdb.put_state(conn, d.cell, alerted=1)
+
+
+def render_digest(notes: list[cdb.Note], down: set[str], titles: dict[str, str]) -> tuple[str, str]:
+    lines: list[str] = []
+    for kind in ("channel", "mass"):
+        lines += [f"• {n.text}" for n in notes if n.kind == kind]
+    cells = [n for n in notes if n.kind in ("cell", "regress", "suggest_block")]
+    for server in sorted({n.server for n in cells if n.server in down}):
+        lines.append(f"• {server}: не работает ни с одного канала")
+    blocks: dict[tuple[str, str], int] = {}
+    for n in cells:
+        if n.kind == "suggest_block" and n.server not in down:
+            blocks[(n.channel, n.server)] = blocks.get((n.channel, n.server), 0) + 1
+    for (channel, server), k in sorted(blocks.items()):
+        lines.append(f"• похоже на блокировку провайдером: {server} на канале {titles.get(channel, channel)} — "
+                     f"сеть до сервера не проходит, с других каналов работает ({k} яч.)")
+    groups: dict[tuple[str, str], list[str]] = {}
+    for n in cells:
+        if n.kind != "suggest_block" and n.server not in down:
+            groups.setdefault((n.channel, n.client), []).append(n.text)
+    for (channel, client), texts in sorted(groups.items()):
+        label = BY_CLIENT[client].label if client in BY_CLIENT else client
+        lines.append(f"{titles.get(channel, channel)}, {label}:")
+        lines += [f"  – {t}" for t in texts]
+    lines += [f"• {n.text}" for n in notes if n.kind == "unblock"]
+    return f"subs: проверки — {len(notes)} событий", "\n".join(lines)
+
+
+def flush(conn, send, mail_to: str, dashboard_url: str, now: str) -> int:
+    if not mail_to:
+        return 0
+    with conn:
+        # Выключение рассылки и отправка уже собранного письма сериализованы.
+        conn.execute("BEGIN IMMEDIATE")
+        notes = cdb.pending_notes(conn)
+        if not notes:
+            return 0
+        titles = {ch.name: ch.title for ch in cdb.list_channels(conn)}
+        subject, body = render_digest(notes, cdb.servers_down(conn), titles)
+        if dashboard_url:
+            body += f"\n\nДашборд: {dashboard_url}\n"
+        send(subject, body, mail_to)
+        cdb.mark_sent(conn, [n.id for n in notes], now)
+        return len(notes)
+
+
+def send_mail(subject: str, body: str, to: str) -> None:
+    """Отправка через локальный sendmail-совместимый MTA."""
+    msg = EmailMessage()
+    msg["Subject"], msg["From"], msg["To"] = subject, os.environ.get("SUBS_CHECK_MAIL_FROM", MAIL_FROM), to
+    msg.set_content(body)
+    subprocess.run(["/usr/sbin/sendmail", "-t", "-oi"], input=msg.as_bytes(), check=True, timeout=60)

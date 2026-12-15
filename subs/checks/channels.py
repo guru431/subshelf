@@ -1,0 +1,161 @@
+"""Канал: самопроверка выхода, подписка через канал, вход в SOCKS5 канала (проба сети — reach.tls_probe)."""
+from __future__ import annotations
+
+import ipaddress
+import json
+import socket
+from dataclasses import dataclass
+from typing import Callable
+
+from .proc import curl_config
+
+Curl = Callable[..., tuple[int, str, str, float]]   # (args, timeout, stdin="") — как Exec.curl
+EGRESS_URLS = ("https://ipinfo.io/json", "https://api.ip.sb/geoip")
+# В зоне «белых списков» сервисы выше могут быть недоступны. Адрес выхода отдаёт
+# Яндекс — он в списке, а чей это адрес, спрашиваем уже напрямую, мимо канала
+ZONE_IP_URL = "https://yandex.ru/internet/api/v0/ip"
+ASN_BY_IP_URLS = ("https://ipinfo.io/{ip}/json", "https://api.ip.sb/geoip/{ip}")
+SOCKS_REPLIES = {1: "общий отказ", 2: "запрещено правилами", 3: "сеть недоступна",
+                 4: "узел недоступен (или имя не резолвится)", 5: "соединение отклонено",
+                 6: "истёк TTL", 7: "команда не поддерживается", 8: "тип адреса не поддерживается"}
+
+
+@dataclass
+class Egress:
+    ok: bool
+    ip: str = ""
+    asn: str = ""
+    org: str = ""
+    detail: str = ""
+
+
+class SocksError(Exception):
+    pass
+
+
+def curl_route(kind: str, address: str) -> list[str]:
+    if kind == "socks":
+        return ["--proxy", f"socks5h://{address}"]  # имя резолвит хост канала — как у человека в той сети
+    if kind == "bind":
+        return ["--interface", address]
+    return []
+
+
+def expect_matches(expect: str, ip: str, asn: str) -> bool:
+    what, _, value = expect.partition(":")
+    if what == "ip":
+        return ip == value
+    if what == "asn":
+        return bool(value) and asn.upper() == value.upper()
+    return False
+
+
+def parse_egress(body: str) -> tuple[str, str, str]:
+    d = json.loads(body)
+    ip = d.get("ip", "")
+    if "org" in d:                                  # ipinfo.io: "org": "AS8359 MTS PJSC"
+        org = d["org"] or ""
+        asn = org.split()[0] if org.startswith("AS") else ""
+    else:                                           # api.ip.sb: "asn": 8359
+        asn = f"AS{d['asn']}" if d.get("asn") else ""
+        org = d.get("asn_organization") or d.get("organization") or ""
+    return ip, asn, org
+
+
+def _ask(curl: Curl, route: list[str], urls, errors: list[str]) -> tuple[str, str, str] | None:
+    """Первый сервис, ответивший адресом: (ip, asn, org)."""
+    for url in urls:
+        rc, out, err, _ = curl(["-sS", "--fail", "--max-time", "10", *route, url], 15)
+        if rc != 0:
+            errors.append(f"{url}: curl rc={rc} {err.strip()}")
+            continue
+        try:
+            ip, asn, org = parse_egress(out)
+        except (ValueError, KeyError, AttributeError) as e:
+            errors.append(f"{url}: {e}")
+            continue
+        if not ip:                                  # ответ без адреса (лимит, ошибка сервиса) — к запасному
+            errors.append(f"{url}: в ответе нет адреса: {out.strip()[:120]}")
+            continue
+        return ip, asn, org
+    return None
+
+
+def _zone_ip(curl: Curl, route: list[str], errors: list[str]) -> str:
+    rc, out, err, _ = curl(["-sS", "--fail", "--max-time", "10", *route, ZONE_IP_URL], 15)
+    if rc != 0:
+        errors.append(f"{ZONE_IP_URL}: curl rc={rc} {err.strip()}")
+        return ""
+    try:
+        answer = json.loads(out)                    # тело — строка JSON: "188.170.196.21"
+        if not isinstance(answer, str):
+            raise ValueError("не строка")
+        return str(ipaddress.ip_address(answer))
+    except ValueError as e:
+        errors.append(f"{ZONE_IP_URL}: в ответе нет адреса ({e}): {out.strip()[:120]}")
+        return ""
+
+
+def check_egress(curl: Curl, kind: str, address: str, expect: str) -> Egress:
+    errors: list[str] = []
+    route = curl_route(kind, address)
+    found = _ask(curl, route, EGRESS_URLS, errors)
+    if found is None:
+        ip = _zone_ip(curl, route, errors)
+        if not ip:
+            return Egress(False, detail="; ".join(errors))
+        _, asn, org = _ask(curl, [], [u.format(ip=ip) for u in ASN_BY_IP_URLS], errors) or ("", "", "")
+        found = ip, asn, org
+    ip, asn, org = found
+    if expect_matches(expect, ip, asn):
+        return Egress(True, ip, asn, org)
+    detail = f"выход {ip} {asn}".rstrip() + f", ожидался {expect}"
+    if not asn and errors:                          # чей адрес — узнать не вышло: причины рядом
+        detail += f" ({'; '.join(errors)})"
+    return Egress(False, ip, asn, org, detail)
+
+
+def fetch_subscription(curl: Curl, kind: str, address: str, url: str, user_agent: str) -> tuple[str | None, str]:
+    # URL с токеном и User-Agent — в конфиге на stdin, не в argv; адрес канала секретом не является
+    rc, out, err, _ = curl(["-sS", "--fail", "--max-time", "20", *curl_route(kind, address)], 25,
+                           curl_config({"url": url, "user-agent": user_agent}))
+    if rc == 0 and out.strip():
+        return out, ""
+    return None, f"curl rc={rc} {err.strip()}".strip()
+
+
+def _recv(s: socket.socket, n: int) -> bytes:
+    buf = b""
+    while len(buf) < n:
+        chunk = s.recv(n - len(buf))
+        if not chunk:
+            raise SocksError("SOCKS5: прокси закрыл соединение")
+        buf += chunk
+    return buf
+
+
+def socks5_connect(s: socket.socket, host: str, port: int) -> None:
+    literal = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        address = ipaddress.ip_address(literal)
+    except ValueError:
+        try:
+            name = host.encode("idna")
+        except UnicodeError as e:
+            raise SocksError("SOCKS5: неверное доменное имя") from e
+        if not 1 <= len(name) <= 255:
+            raise SocksError("SOCKS5: неверная длина доменного имени")
+        target = b"\x03" + bytes([len(name)]) + name
+    else:
+        target = bytes([1 if address.version == 4 else 4]) + address.packed
+    s.sendall(b"\x05\x01\x00")
+    if _recv(s, 2) != b"\x05\x00":
+        raise SocksError("SOCKS5: прокси не принял вход без пароля")
+    s.sendall(b"\x05\x01\x00" + target + port.to_bytes(2, "big"))
+    reply = _recv(s, 4)
+    if reply[1] != 0:
+        raise SocksError(f"SOCKS5: {SOCKS_REPLIES.get(reply[1], f'код {reply[1]}')}")
+    size = {1: 4, 4: 16}.get(reply[3])
+    if size is None:
+        size = _recv(s, 1)[0]
+    _recv(s, size + 2)
