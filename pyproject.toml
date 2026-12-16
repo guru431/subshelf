@@ -38,6 +38,6 @@ addopts = "-m 'not integration and not manual'"
 # pytest-timeout: зависший тест падает за 30 с со стеком, а не держит прогон
 timeout = 30
 markers = [
-    "integration: ходит в живую панель 3x-ui",
+    "integration: запускает локальный Chromium или обращается к живой панели 3x-ui",
     "manual: запускается руками",
 ]
