@@ -1,4 +1,4 @@
-"""Загрузка внешней подписки и извлечение только ссылок подключения."""
+"""Загрузка внешней подписки, разбор ссылок и сведений о профиле."""
 from __future__ import annotations
 
 import base64
@@ -23,6 +23,8 @@ SHARE_SCHEMES = {"vless", "vmess", "trojan", "ss", "ssr", "hysteria2", "hy2", "t
 UNAVAILABLE = {401, 403, 404, 410}
 REDIRECTS = {301, 302, 303, 307, 308}
 URL_ERROR = "Укажите прямую HTTPS-ссылку на внешнюю подписку"
+PROVIDER_FIELDS = ("profile-title", "profile-update-interval", "subscription-userinfo", "announce",
+                   "support-url", "profile-web-page-url")
 
 
 class SourceError(ValueError):
@@ -52,6 +54,7 @@ class LinkBatch(list[str]):
         self.formats: dict[str, int] = {}
         self.rejected = 0
         self.reasons: dict[str, int] = {}
+        self.provider: dict = {}
 
     def reject(self, reason: str) -> None:
         self.rejected += 1
@@ -60,6 +63,45 @@ class LinkBatch(list[str]):
 
 def _decode(value: str) -> str:
     return base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True).decode()
+
+
+def _provider_metadata(fields: dict[str, str | None]) -> dict:
+    fields = {key: value.strip() for key, value in fields.items() if value and len(value) <= 4096}
+    info = {}
+    for key, name in (("profile-title", "title"), ("announce", "announce")):
+        text = fields.get(key, "")
+        if text.lower().startswith("base64:"):
+            try:
+                text = _decode(text.split(":", 1)[1])
+            except ValueError:
+                continue
+        text = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", text).split())
+        if text and (key != "announce" or text != "0"):
+            info[name] = text
+    interval = fields.get("profile-update-interval", "")
+    if re.fullmatch(r"[0-9]{1,6}", interval) and int(interval) > 0:
+        info["interval_hours"] = int(interval)
+    traffic = {}
+    for item in fields.get("subscription-userinfo", "").split(";"):
+        name, _, value = (part.strip() for part in item.partition("="))
+        if name in {"upload", "download", "total", "expire"} and re.fullmatch(r"[0-9]{1,19}", value):
+            number = int(value)
+            if number <= (253402300799 if name == "expire" else 2**63 - 1):
+                traffic.setdefault(name, number)
+    if traffic:
+        info["traffic"] = traffic
+    for key, name, schemes in (("support-url", "support_url", {"http", "https", "tg"}),
+                               ("profile-web-page-url", "profile_url", {"http", "https"})):
+        value = fields.get(key, "")
+        if any(c.isspace() or c == "\\" or ord(c) < 32 for c in value):
+            continue
+        try:
+            url = urlsplit(value)
+            if url.scheme in schemes and url.hostname and url.username is None and url.port != 0:
+                info[name] = value
+        except ValueError:
+            continue
+    return info
 
 
 def _share_endpoint(scheme: str, target: str) -> tuple[str, int] | None:
@@ -95,11 +137,18 @@ def _share_endpoint(scheme: str, target: str) -> tuple[str, int] | None:
         return None
 
 
-def _share_links(text: str) -> LinkBatch:
+def _share_links(text: str, headers: dict[str, str | None] | None = None) -> LinkBatch:
     links = LinkBatch()
     seen = set()
+    fields = {}
     for line in text.splitlines():
         line = line.strip()
+        if line.startswith("#"):
+            key, _, value = line[1:].partition(":")
+            key = key.strip().lower()
+            if key in PROVIDER_FIELDS:
+                fields.setdefault(key, value)
+            continue
         scheme, separator, target = line.partition("://")
         scheme = scheme.lower()
         if not separator or scheme not in SHARE_SCHEMES:
@@ -117,6 +166,8 @@ def _share_links(text: str) -> LinkBatch:
             seen.add(line)
             links.append(line)
             links.formats[scheme] = links.formats.get(scheme, 0) + 1
+    fields.update({key: headers[key] for key in PROVIDER_FIELDS if headers and headers.get(key)})
+    links.provider = _provider_metadata(fields)
     return links
 
 
@@ -132,17 +183,17 @@ def node_addresses(links: list[str]) -> list[tuple[str, int, str]]:
     return list(nodes)
 
 
-def extract_links(body: bytes) -> list[str]:
+def extract_links(body: bytes, *, headers: dict[str, str | None] | None = None) -> LinkBatch:
     try:
         text = body.decode("utf-8-sig")
         # JSON, YAML и HTML целиком в подписку никогда не попадают.
         if text.lstrip().startswith(("{", "[", "<", "---")):
             raise SourceError("Нужна подписка со списком ссылок, в тексте или Base64")
-        links = _share_links(text)
+        links = _share_links(text, headers)
         if not links and not links.rejected:
             compact = re.sub(rb"\s+", b"", body.removeprefix(b"\xef\xbb\xbf"))
             decoded = base64.b64decode(compact + b"=" * (-len(compact) % 4), altchars=b"-_", validate=True)
-            links = _share_links(decoded.decode("utf-8-sig"))
+            links = _share_links(decoded.decode("utf-8-sig"), headers)
     except (UnicodeError, binascii.Error):
         raise SourceError("Нужна подписка со списком ссылок, в тексте или Base64") from None
     if not links:
@@ -218,7 +269,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
-def fetch_links(value: str) -> list[str]:
+def fetch_links(value: str) -> LinkBatch:
     url = source_url(value)
     deadline = monotonic() + TIMEOUT
     try:
@@ -246,7 +297,7 @@ def fetch_links(value: str) -> list[str]:
                         if not chunk:
                             if response.length not in (0, None):
                                 raise SourceError("Соединение оборвалось до конца внешней подписки")
-                            return extract_links(bytes(body))
+                            return extract_links(bytes(body), headers={key: response.getheader(key) for key in PROVIDER_FIELDS})
                         body.extend(chunk)
                     raise SourceError("Ответ внешней подписки больше 2 МиБ")
             finally:

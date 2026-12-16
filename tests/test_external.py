@@ -45,6 +45,20 @@ def test_extract_only_known_connection_links(encode):
     assert external.extract_links(encode(BODY.encode())) == [NODE]
 
 
+@pytest.mark.parametrize("encode", [lambda raw: raw, base64.b64encode])
+def test_provider_fields_in_subscription_body(encode):
+    label = base64.b64encode("Имя провайдера".encode()).decode()
+    body = (f"#profile-title: base64:{label}\n#profile-update-interval: 12\n"
+            "#subscription-userinfo: upload=0; download=1073741824; total=0; expire=0; irrelevant=1\n"
+            "#announce: base64:invalid.\n#support-url: javascript:alert(1)\n"
+            "#profile-web-page-url: https://provider.example/account\n" + BODY)
+    links = external.extract_links(encode(body.encode()))
+    assert links == [NODE]
+    assert links.provider == dict(title="Имя провайдера", interval_hours=12,
+                                  traffic=dict(upload=0, download=1073741824, total=0, expire=0),
+                                  profile_url="https://provider.example/account")
+
+
 @pytest.mark.parametrize("body", [b'{"outbounds":[]}', b"happ://routing/onadd/example", b""])
 def test_no_publishable_links(body):
     with pytest.raises(external.SourceError):
@@ -73,8 +87,10 @@ def test_redirect_fetches_links_and_drops_provider_headers(monkeypatch):
         def getheader(self, name):
             return self.headers.get(name)
 
-    responses = iter([Response(302, {"Location": "https://cdn.example/links"}),
-                      Response(200, {"routing": "happ://routing/onadd/header"}, BODY.encode())])
+    responses = iter([Response(302, {"Location": "https://cdn.example/links", "announce": "Redirect"}),
+                      Response(200, {"routing": "happ://routing/onadd/header", "profile-title": "Provider name",
+                                     "announce": "0", "set-cookie": "private"},
+                               ("#profile-title: Fallback\n#announce: Old notice\n" + BODY).encode())])
 
     class Connection:
         def __init__(self, url, timeout):
@@ -90,7 +106,9 @@ def test_redirect_fetches_links_and_drops_provider_headers(monkeypatch):
             pass
 
     monkeypatch.setattr(external, "_PinnedHTTPSConnection", Connection)
-    assert external.fetch_links(SOURCE) == [NODE]
+    links = external.fetch_links(SOURCE)
+    assert links == [NODE]
+    assert links.provider == {"title": "Provider name"}
     assert requests == [
         ("provider.example", "GET", "/sub/private-token?format=v2ray", {"User-Agent": "v2rayN"}),
         ("cdn.example", "GET", "/links", {"User-Agent": "v2rayN"}),
@@ -167,7 +185,8 @@ def never_panel(server):
 
 def test_sync_publishes_only_nodes_handles_stale_and_unavailable_source(tmp_path, monkeypatch):
     path = tmp_path / "pub"
-    monkeypatch.setattr(external, "fetch_links", lambda url: external.extract_links(BODY.encode()))
+    monkeypatch.setattr(external, "fetch_links", lambda url: external.extract_links(
+        ("#profile-title: Provider name\n#announce: Provider maintenance\n" + BODY).encode()))
     with closing(db.connect(tmp_path / "subs.sqlite")) as c:
         g = db.create_group(c, "other", "Other VPN", [], [], "", NOW, upstream=SOURCE)
         checks = []
@@ -178,10 +197,11 @@ def test_sync_publishes_only_nodes_handles_stale_and_unavailable_source(tmp_path
             assert base64.b64decode((path / (g.token + suffix)).read_bytes()).decode() == NODE
         htaccess = (path / ".htaccess").read_text(encoding="utf-8")
         assert "profile-title" in htaccess
-        assert all(secret not in htaccess for secret in ("routing", "provider.example", "private-token"))
+        assert all(secret not in htaccess for secret in ("routing", "provider.example", "private-token", "Header set announce"))
         first = db.get_group(c, "other")
         assert (first.imported_at, first.added, first.removed, first.retained) == (NOW, 1, 0, 0)
         assert db.external_import_nodes(c, g.slug) == [["node.example", 443, "vless"]]
+        assert db.external_provider_info(c, first) == {"title": "Provider name", "announce": "Provider maintenance"}
 
         renamed = NODE.partition("#")[0] + "#Renamed"
         second_node = NODE.replace("node.example", "second.example")
@@ -190,6 +210,7 @@ def test_sync_publishes_only_nodes_handles_stale_and_unavailable_source(tmp_path
         run_sync(c, never_panel, path, lambda: imported)
         second = db.get_group(c, "other")
         assert (second.imported_at, second.added, second.removed, second.retained) == (imported, 1, 0, 1)
+        assert db.external_provider_info(c, second) == {}
         assert "node.example" not in c.execute("SELECT fingerprints FROM external_imports").fetchone()[0]
 
         def fail(_):

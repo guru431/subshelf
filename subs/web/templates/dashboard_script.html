@@ -72,6 +72,23 @@ async function copyQr(url) {
     notify('Не удалось скопировать QR-код. Можно скачать PNG или обновить страницу.');
   }
 }
+document.querySelector('[data-reveal-source]')?.addEventListener('click', async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const response = await fetch(button.dataset.revealSource, {cache:'no-store'});
+    if (!response.ok) throw new Error();
+    const field = document.getElementById('source-link');
+    field.value = await response.text();
+    document.getElementById('source-controls').hidden = false;
+    button.hidden = true;
+    field.focus();
+  } catch {
+    notify('Не удалось загрузить исходную ссылку.');
+  } finally {
+    button.disabled = false;
+  }
+});
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape') return;
   const menu = menus.find(item => item.open && item.contains(document.activeElement));

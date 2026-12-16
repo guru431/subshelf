@@ -8,6 +8,30 @@
 {% endblock %}
 {% block body %}
 {% if saved %}<p class="msg" role="status">Подписка сохранена.</p>{% endif %}
+<section class="panel" aria-labelledby="subscription-source">
+<h2 id="subscription-source">{{ icon('link') }}Источник</h2>
+<button type="button" data-reveal-source="{{ P }}/external/{{ group.slug }}/source">Показать исходную ссылку</button>
+<div id="source-controls" hidden>
+  <label>Исходная ссылка<input id="source-link" class="source-link" type="text" readonly spellcheck="false"></label>
+  <button class="primary" type="button" data-copy="source-link">{{ icon('copy') }}Копировать исходную ссылку</button>
+</div>
+</section>
+<section class="panel" aria-labelledby="provider-info">
+<h2 id="provider-info">Данные провайдера</h2>
+{% if provider %}
+{% if provider.title %}<div class="fact"><span>Название</span><strong>{{ provider.title }}</strong></div>{% endif %}
+{% for key, label in [('download', 'Загружено'), ('upload', 'Отправлено'), ('total', 'Лимит трафика')] %}
+{% if key in traffic %}<div class="fact"><span>{{ label }}</span><strong>{{ traffic[key] }}</strong></div>{% endif %}
+{% endfor %}
+{% if 'expire' in traffic %}<div class="fact"><span>Срок действия</span><strong>{% if traffic.expire %}{{ moment(traffic.expire) }} UTC{% else %}Без срока{% endif %}</strong></div>{% endif %}
+{% if provider.interval_hours %}<div class="fact"><span>Интервал обновления</span><strong>{{ provider.interval_hours }} ч</strong></div>{% endif %}
+{% if provider.announce %}<p class="notice">{{ provider.announce }}</p>{% endif %}
+{% if provider.profile_url or provider.support_url %}<div class="form-actions">
+{% if provider.profile_url %}<a href="{{ provider.profile_url }}" class="button" rel="noreferrer">Страница подписки</a>{% endif %}
+{% if provider.support_url %}<a href="{{ provider.support_url }}" class="button" rel="noreferrer">Поддержка провайдера</a>{% endif %}
+</div>{% endif %}
+{% else %}<p class="muted">Сведения появятся после успешного импорта, если источник их передаёт.</p>{% endif %}
+</section>
 <section class="panel" aria-labelledby="subscription-servers">
 <div class="toolbar">
 <h2 id="subscription-servers">{{ icon('servers') }}Серверы последнего импорта</h2>

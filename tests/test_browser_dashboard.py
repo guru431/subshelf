@@ -183,6 +183,12 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
                     page.get_by_role("link", name="Посмотреть серверы").click()
                     assert page.get_by_role("cell", name="imported.example").is_visible()
                     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                    page.get_by_role("button", name="Показать исходную ссылку").click()
+                    source = page.get_by_label("Исходная ссылка", exact=True)
+                    browser_api.expect(source).to_have_value("https://provider.example/secret")
+                    page.get_by_role("button", name="Копировать исходную ссылку").click()
+                    browser_api.expect(page.locator("#toast")).to_have_text("Ссылка скопирована")
+                    assert page.evaluate("navigator.clipboard.readText()") == source.input_value()
                     page.get_by_role("link", name="Изменить", exact=True).click()
                     assert page.locator("[name=title]").input_value() == "Тест импорта"
                     page.set_viewport_size({"width": 1440, "height": 900})

@@ -760,7 +760,8 @@ def record_external_import(conn, slug: str, links: set[str], timestamp: str, *, 
         (slug, timestamp, len(links), len(rows) if rows is not None else len(links),
          getattr(rows, "rejected", 0), json.dumps(dict(series=get_group(conn, slug).series,
                                                        accepted=getattr(rows, "formats", {}),
-                                                       rejected=getattr(rows, "reasons", {}))),
+                                                       rejected=getattr(rows, "reasons", {}),
+                                                       provider=getattr(rows, "provider", {}))),
          len(links - previous), len(previous - links), len(links & previous))).lastrowid
     comparison = import_comparison(conn, slug)
     reference = max(len(previous), comparison.get("baseline_count") or 0)
@@ -780,6 +781,13 @@ def import_comparison(conn, slug):
 def external_import_nodes(conn, slug):
     row = conn.execute("SELECT nodes FROM external_import_nodes WHERE slug=?", (slug,)).fetchone()
     return json.loads(row["nodes"]) if row else None
+
+
+def external_provider_info(conn, group: Group) -> dict:
+    row = conn.execute("SELECT formats FROM external_import_history WHERE slug=? ORDER BY id DESC LIMIT 1",
+                       (group.slug,)).fetchone()
+    formats = json.loads(row["formats"]) if row else {}
+    return formats.get("provider", {}) if formats.get("series", 1) == group.series else {}
 
 
 def external_import_history(conn, slug: str) -> list[dict]:

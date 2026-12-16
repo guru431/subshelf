@@ -198,14 +198,19 @@ def test_external_group_form_lifecycle(web, tmp_path):
 def test_external_section_displays_imported_addresses_without_credentials(web, tmp_path):
     client, conn, _ = web
     client.post("/groups/new", data=FORM)
-    group = db.create_group(conn, "source", "Внешняя", [], [], "", T0,
-                            upstream="https://provider.example/private-token")
+    source = "https://provider.example/private-token?format=v2ray&value=%2F"
+    group = db.create_group(conn, "source", "Внешняя", [], [], "", T0, upstream=source)
     listing = client.get("/external")
     assert listing.status_code == 200
     assert '/subs/external/source' in listing.text and '/subs/groups/source' in listing.text
     assert 'Семья' not in listing.text and 'private-token' not in listing.text
     assert client.get("/external/family").status_code == 404
     assert "Источник ещё не импортирован" in client.get("/external/source").text
+    path = "/external/source/source"
+    revealed = client.get(path)
+    assert revealed.text == source and revealed.headers["Cache-Control"] == "no-store"
+    assert client.get(path, headers=basic("admin", "wrong")).status_code == 401
+    assert client.get("/external/family/source").status_code == 404
 
     vmess = base64.b64encode(b'{"add":"vmess.example","port":"8443","id":"other-secret"}').decode()
     links = ["trojan://node-secret@node.example:443#Label", "vmess://" + vmess]
@@ -219,16 +224,24 @@ def test_external_section_displays_imported_addresses_without_credentials(web, t
     assert all(detail in legacy.text for detail in ("node.example", "TROJAN", "vmess.example", "8443", "VMESS"))
     assert all(secret not in legacy.text for secret in (vmess, "node-secret", "private-token"))
 
+    provider = ("#profile-title: <Профиль>\n#announce: Уведомление\n#support-url: https://provider.example/help\n"
+                "#subscription-userinfo: upload=0; download=2147483648; total=0; expire=1798761600\n")
+    rows = external.extract_links((provider + "\n".join(links)).encode())
     with conn:
-        db.record_external_import(conn, group.slug, external.node_fingerprints(links), T0, rows=links)
+        db.record_external_import(conn, group.slug, external.node_fingerprints(links), T0, rows=rows)
     client.post("/groups/source/toggle", data={"version": group.version, "enabled": "0"})
-    assert "vmess.example" in client.get("/external/source").text and not (pub / group.token).exists()
+    detail = client.get("/external/source").text
+    assert "vmess.example" in detail and not (pub / group.token).exists()
+    assert all(field in detail for field in ("&lt;Профиль&gt;", "Уведомление", "2 ГиБ", "Без лимита", "01.01.2027",
+                                             'href="https://provider.example/help"'))
+    assert client.get(path).text == source and "private-token" not in detail
     current = db.get_group(conn, group.slug)
     response = client.post("/groups/source", data={"version": current.version, "title": "Новый источник",
                                                   "source_url": "https://next.example/sub"}, follow_redirects=False)
     assert response.headers["location"] == "/subs/external/source?saved=1"
     detail = client.get("/external/source").text
     assert "Новый источник" in detail and "next.example" in detail and "vmess.example" not in detail
+    assert "Уведомление" not in detail and client.get(path).text == "https://next.example/sub"
 
 
 def test_dashboard_at_domain_root_without_prefix(tmp_path, web_auth):

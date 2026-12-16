@@ -8,7 +8,7 @@ import subprocess
 import sys
 from contextlib import ExitStack, closing
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -96,6 +96,17 @@ def protocol_link(server, snapshot, transport, group):
     view = ServerView(server.name, server.domain, server.country, snapshot)
     links, _, _ = group_links(group.slug, group.uuid, [view], [transport])
     return next(iter(links), None)
+
+
+def traffic_size(size: int) -> str:
+    value = float(size)
+    for unit in ("Б", "КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ"):
+        if value < 1024:
+            break
+        value /= 1024
+    else:
+        unit = "ЭиБ"
+    return f"{value:.2f}".rstrip("0").rstrip(".").replace(".", ",") + f" {unit}"
 
 
 def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lookup=None) -> FastAPI:
@@ -395,6 +406,14 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
             if not group or group.source_url is None:
                 return PlainTextResponse("Внешняя подписка не найдена", 404)
             nodes = db.external_import_nodes(c, slug)
+            provider = db.external_provider_info(c, group)
+            traffic = provider.get("traffic", {})
+            values = {name: traffic_size(traffic[name]) for name in ("upload", "download", "total") if name in traffic}
+            if traffic.get("total") == 0:
+                values["total"] = "Без лимита"
+            if "expire" in traffic:
+                epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+                values["expire"] = (epoch + timedelta(seconds=traffic["expire"])).isoformat() if traffic["expire"] else ""
             if nodes is None and group.enabled and group.published_at:
                 # У импортов из старых версий адреса доступны из сохранённой публикации.
                 try:
@@ -405,9 +424,19 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                 except (OSError, ValueError):
                     pass
             response = page(request, "external_detail.html", registry=c, group=group, nodes=nodes,
+                            provider=provider, traffic=values,
                             source_host=urlsplit(group.source_url).hostname, external=True, saved=saved)
             response.headers["Cache-Control"] = "no-store"
             return response
+
+    @app.get("/external/{slug}/source", response_class=PlainTextResponse)
+    def external_source(slug: str):
+        with conn() as c:
+            group = db.get_group(c, slug)
+        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        if not group or group.source_url is None:
+            return PlainTextResponse("Внешняя подписка не найдена", 404, headers=headers)
+        return PlainTextResponse(group.source_url, headers=headers)
 
     def form_page(request, c, group, form, error="", status_code=200, *, external=False, template=None):
         servers = [] if external else db.list_servers(c)
