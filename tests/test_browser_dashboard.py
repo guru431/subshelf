@@ -49,7 +49,7 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
         result = cdb.save_result(conn, None, "manual", cell, CellResult("fail", "link"), NOW)
         cdb.put_state(conn, cell, status="fail", since=NOW, last_at=NOW, last_result=result, reason="manual")
         cdb.save_channel_run(conn, "mts", True, "192.0.2.1", "AS64496", "", "", {}, NOW)
-        cdb.create_job(conn, "manual", "фоновая проверка", [("home", "happ", "pl01", "tcp-tls")], NOW)
+        job_id, _ = cdb.create_job(conn, "manual", "фоновая проверка", [("home", "happ", "pl01", "tcp-tls")], NOW)
     class Panel:
         def list_inbounds(self):
             return []
@@ -248,6 +248,26 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
                     page.get_by_role("button", name="Копировать ссылку").click()
                     browser_api.expect(page.locator("[data-refresh]")).to_be_visible()
                     assert page.locator("[data-materials]").is_hidden()
+                    for path in ("/sync", f"/checks/jobs/{job_id}/report"):
+                        page.goto(origin + path)
+                        if path == "/sync":
+                            page.get_by_text("Обезличенный отчёт").click()
+                        report = page.locator("textarea")
+                        copy = page.get_by_role("button", name="Копировать отчёт")
+                        toast = browser_api.expect(page.locator("#toast"))
+                        page.evaluate("""() => {
+                            navigator.clipboard.writeText = async text => { window.copied = text; };
+                        }""")
+                        copy.click()
+                        toast.to_have_text("Отчёт скопирован")
+                        assert page.evaluate("window.copied") == report.input_value()
+                        page.evaluate("""() => {
+                            navigator.clipboard.writeText = async () => { throw new DOMException(); };
+                        }""")
+                        copy.click()
+                        toast.to_have_text("Выделенный отчёт готов к копированию")
+                        assert report.evaluate("""el => el === document.activeElement &&
+                            el.selectionStart === 0 && el.selectionEnd === el.value.length""")
         finally:
             server.should_exit = True
             server_thread.join(10)

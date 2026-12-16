@@ -80,8 +80,13 @@ function notify(message) {
 async function copyLink(id) {
   const el = document.getElementById(id);
   if (el.closest('[data-share]') && !await validateShare(el.closest('dialog'))) return;
-  try { await navigator.clipboard.writeText(el.value); notify(id.startsWith('memo-') ? 'Памятка скопирована' : 'Ссылка скопирована'); }
-  catch (_) { el.focus(); el.select(); notify('Выделенная ссылка готова к копированию'); }
+  const [copied, selected] = id === 'job-report' || id.startsWith('sync-report-')
+    ? ['Отчёт скопирован', 'Выделенный отчёт готов к копированию']
+    : id.startsWith('memo-')
+      ? ['Памятка скопирована', 'Выделенная памятка готова к копированию']
+      : ['Ссылка скопирована', 'Выделенная ссылка готова к копированию'];
+  try { await navigator.clipboard.writeText(el.value); notify(copied); }
+  catch (_) { el.focus(); el.select(); notify(selected); }
 }
 {% include 'dashboard_script.html' %}
 </script>
