@@ -1,25 +1,29 @@
 {% extends "base.html" %}
 {% block title %}Каналы проверок{% endblock %}
 {% block heading %}Каналы проверок{% endblock %}
-{% block actions %}<a class="button" href="#direct-channel">Прямой канал</a> <a class="button primary" href="#add-channel">SOCKS-канал</a>{% endblock %}
+{% block actions %}<a class="button" href="#direct-channel">{{ icon('plus') }}Прямой канал</a> <a class="button primary" href="#add-channel">{{ icon('plus') }}SOCKS-канал</a>{% endblock %}
 {% block body %}
 {% if msg %}<p class="msg" role="status">{{ msg }}</p>{% endif %}
 {% if error and not editing %}<p class="err" role="alert">{{ error }}</p>{% endif %}
+<div class="resource-grid">
 {% for ch in chans %}
 {% set values = draft if editing == ch.name else ch %}
 {% set configured, grace, pending, last = notices[ch.name] %}
 <article class="panel" id="channel-{{ ch.name }}">
-<div class="toolbar"><h2>{{ ch.title }} <code>{{ ch.name }}</code></h2>
+<div class="toolbar"><h2>{{ icon('channels') }}{{ ch.title }} <code>{{ ch.name }}</code></h2>
 <span class="pill{{ ' off' if not ch.enabled else '' }}">{{ "Включён" if ch.enabled else "Выключен" }}</span></div>
-<p>{{ ch.kind }} · {{ ch.address or "без прокси" }} · выход {{ ch.expect or "не задан" }}
- · {{ "мобильный" if ch.klass == "mobile" else "проводной" }}</p>
+<div class="fact"><span>Канал</span><strong>{{ ch.kind }} · {{ "мобильный" if ch.klass == "mobile" else "проводной" }}</strong></div>
+<div class="fact"><span>Адрес</span><strong>{{ ch.address or "без прокси" }}</strong></div>
+<div class="fact"><span>Выход</span><strong>{{ ch.expect or "не задан" }}</strong></div>
 {% if ch.note %}<p class="muted">{{ ch.note }}</p>{% endif %}
-<p>{{ runs.get(ch.name, "ещё не проверялся") }} · {{ reaches[ch.name] }}</p>
-<div class="form-actions"><form method="post" action="{{ P }}/checks/channels/{{ ch.name }}/reach"><button>Проверить адреса</button></form></div>
-<button type="button" data-open-dialog="edit-channel-{{ ch.name }}">Изменить {{ ch.title }}</button>
+<p class="muted">{{ runs.get(ch.name, "ещё не проверялся") }} · {{ reaches[ch.name] }}</p>
+<div class="form-actions">
+<button type="button" data-open-dialog="edit-channel-{{ ch.name }}" aria-label="Изменить {{ ch.title }}">{{ icon('edit') }}Изменить</button>
+<form method="post" action="{{ P }}/checks/channels/{{ ch.name }}/reach"><button>{{ icon('checks') }}Проверить адреса</button></form>
+</div>
 <dialog class="editor-sheet" id="edit-channel-{{ ch.name }}" aria-labelledby="edit-channel-title-{{ ch.name }}"
         {% if editing == ch.name %}data-open-on-load{% endif %}>
-<h2 id="edit-channel-title-{{ ch.name }}">Изменить {{ ch.title }}</h2>
+<h2 id="edit-channel-title-{{ ch.name }}">{{ icon('channels') }}Изменить {{ ch.title }}</h2>
 {% if editing == ch.name and error %}<p class="err" role="alert">{{ error }}</p>{% endif %}
 <form method="post" action="{{ P }}/checks/channels/{{ ch.name }}/edit">
 <input type="hidden" name="version" value="{{ ch.version }}">
@@ -33,7 +37,7 @@
 </div>
 <label><input type="checkbox" name="enabled" value="true"{% if values.enabled %} checked{% endif %}> Включён</label>
 <p><button class="primary">Сохранить</button></p></form>
-<form method="dialog"><button>Закрыть</button></form></dialog>
+<form method="dialog"><button class="close-dialog" aria-label="Закрыть">{{ icon('close') }}</button></form></dialog>
 <details><summary>Уведомления</summary>
 <p>{% if ch.alerts_off %}Письма запрещены{% elif not mail %}Получатель не настроен{% elif grace %}Льготный период до {{ grace }}
 {% elif not ch.alerts_on and not ch.first_run_at %}Льготный период начнётся после первой проверки{% elif configured %}Письма включены{% endif %}
@@ -48,13 +52,14 @@
 <button class="danger">Удалить</button></form></details>{% endif %}
 </article>
 {% endfor %}
+</div>
 <details class="form-panel" id="direct-channel"><summary>Добавить прямой проводной канал</summary>
 <form method="post" action="{{ P }}/checks/channels/direct">
 <label>Название<input name="title" placeholder="Дом"></label>
 <label>Имя<input name="name" placeholder="home"></label>
 <label>Ожидаемый выход<input name="expect" placeholder="ip:192.0.2.10 или asn:AS64496"></label>
 <button>Проверить выход и добавить канал</button></form></details>
-<div class="form-panel" id="add-channel"><h2>Новый SOCKS-канал</h2>
+<div class="form-panel" id="add-channel"><h2>{{ icon('channels') }}Новый SOCKS-канал</h2>
 <form method="post" action="{{ P }}/checks/channels">
 <div class="field-grid">
 <label>Название<input type="text" name="title" value="{{ new.title if new else '' }}" required></label>

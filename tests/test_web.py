@@ -81,9 +81,15 @@ def test_icons_without_password_rest_of_static_with_it(tmp_path, web_auth):
     assert c.get("/static/app.py").status_code == 401
     assert c.get("/static/app.py", headers=web_auth[1]).status_code == 404
     assert c.post("/static/icon.svg").status_code == 401
+    for asset, mime in (("onest-latin.woff2", "font/woff2"), ("onest-cyrillic.woff2", "font/woff2"),
+                        ("shelves.svg", "image/svg+xml")):
+        assert c.get("/static/" + asset).status_code == 401
+        response = c.get("/static/" + asset, headers=web_auth[1])
+        assert response.status_code == 200 and response.headers["content-type"] == mime
     page = c.get("/", headers=web_auth[1]).text
     assert 'rel="icon" type="image/svg+xml" href="/subs/static/icon.svg"' in page
     assert 'rel="apple-touch-icon" href="/subs/static/apple-touch-icon.png"' in page
+    assert "/subs/static/onest-cyrillic.woff2" in page and "/subs/static/shelves.svg" in page
 
 
 def test_dashboard_without_password_file_fails_closed(tmp_path, web_auth):

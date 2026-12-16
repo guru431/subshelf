@@ -3,23 +3,26 @@
 {% block heading %}Настройки{% endblock %}
 {% block description %}Обновление подписок и параметры клиентских приложений.{% endblock %}
 {% block body %}
-<div class="form-panel"><h2>Интерфейс</h2>
+<div class="form-panel"><h2>{{ icon('system') }}Интерфейс</h2>
+<div class="field-grid">
 <label>Тема <select data-preference="theme"><option value="system">Системная</option><option value="light">Светлая</option><option value="dark">Тёмная</option></select></label>
-<label>Плотность таблиц <select data-preference="density"><option value="normal">Обычная</option><option value="compact">Компактная</option></select></label></div>
-<div class="form-panel"><h2>Параметры подписок</h2>
+<label>Плотность таблиц <select data-preference="density"><option value="normal">Обычная</option><option value="compact">Компактная</option></select></label></div></div>
+<div class="form-panel"><h2>{{ icon('groups') }}Параметры подписок</h2>
 {% if base_error %}<p class="err">{{ base_error }} До настройки ссылки и QR недоступны.</p>{% endif %}
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
 <form method="post" action="{{ P }}/settings">
-  <p><label>Ссылка на поддержку (кнопка в Happ; Telegram показывается иконкой)<br>
-    <input type="text" name="support_url" value="{{ values.support_url }}"></label></p>
-  <p><label>Интервал автообновления подписки, часов (1–24)<br>
-    <input type="number" min="1" max="24" step="1" name="interval_hours" required value="{{ values.interval_hours }}"></label></p>
+  <div class="field-grid">
+  <label>Ссылка на поддержку <span class="hint">Кнопка в Happ, для Telegram появится значок</span>
+    <input type="text" name="support_url" value="{{ values.support_url }}"></label>
+  <label>Автообновление подписки <span class="hint">Интервал от 1 до 24 часов</span>
+    <input type="number" min="1" max="24" step="1" name="interval_hours" required value="{{ values.interval_hours }}"></label>
+  </div>
   <p><label><input type="checkbox" name="restart_after_add" value="1" {% if values.restart_after_add == "1" %}checked{% endif %}>
     Перезапускать Xray после добавления клиентов (включать, только если без этого клиенты не работают)</label></p>
   <p><button class="primary">Сохранить настройки</button></p>
 </form>
 </div>
-<div class="form-panel" id="checks-settings"><h2>Проверки</h2>
+<div class="form-panel" id="checks-settings"><h2>{{ icon('checks') }}Проверки</h2>
 <form method="post" action="{{ P }}/settings/checks">
 <label>Контрольная группа <select name="group" required>
 {% if monitoring.check_group[0] not in coverage %}<option value="" selected>Группа не выбрана · {{ monitoring.check_group[0] }} недоступна или нет включённых серверов</option>{% endif %}
@@ -38,7 +41,9 @@
 {% if channels %}<form method="post" action="{{ P }}/settings/automatic">
 <h3>Автоматические проверки после изменения ссылок</h3>
 <p>Неотмеченные каналы проверяются по расписанию или вручную. После сохранения новый маршрут требует отдельного выбора.</p>
-{% for ch in channels %}<label><input type="checkbox" name="channel" value="{{ ch.name }}:{{ ch.generation }}"{% if ch.name in auto %} checked{% endif %}>{{ ch.title }} · {{ "мобильный" if ch.klass == "mobile" else "проводной" }}</label>{% endfor %}
+<div class="choice-grid">
+{% for ch in channels %}<label class="cb"><input type="checkbox" name="channel" value="{{ ch.name }}:{{ ch.generation }}"{% if ch.name in auto %} checked{% endif %}>{{ ch.title }} <span class="muted">{{ "мобильный" if ch.klass == "mobile" else "проводной" }}</span></label>{% endfor %}
+</div>
 <button>Сохранить каналы</button></form>{% endif %}
 <h3>Ядра исполнителя</h3>
 <a href="{{ P }}/checks/compare">Сравнить контрольные измерения до и после обновления</a>
@@ -55,7 +60,7 @@ showCoverage();
 </script>
 <ul>{% for key, (value, source) in monitoring.items() %}<li><code>{{ key }}</code> · {{ value }} · {{ source }}{% if key.startswith("check_core_") %} · нужен перезапуск исполнителя{% endif %}</li>{% endfor %}</ul>
 </div>
-<div class="form-panel" id="mail"><h2>Уведомления</h2>
+<div class="form-panel" id="mail"><h2>{{ icon('mail') }}Уведомления</h2>
 <p>{{ "Получатель настроен" if mail else "Получатель не настроен" }} · ожидают {{ note_count }} · последняя доставка {{ last_delivery or "отсутствует" }}</p>
 {% if mail_status %}{% if mail_status.reason %}<p class="err">Сбой отправки {{ mail_status.failed_at }} · {{ mail_status.reason }}{% if mail_status.retry_at and note_count %} · повтор с {{ mail_status.retry_at }}{% else %} · повтор не запланирован{% endif %}</p>{% endif %}
 <p>Просрочено событий {{ mail_status.expired }}</p>{% endif %}
@@ -66,7 +71,7 @@ showCoverage();
 <a class="button" href="{{ P }}/settings?preview_mail=1#mail">Предпросмотр сводки</a>
 {% if digest %}<pre style="white-space:pre-wrap">{{ digest }}</pre>{% endif %}
 </div>
-<div class="form-panel"><h2>Готовность</h2>
+<div class="form-panel"><h2>{{ icon('ready') }}Готовность</h2>
 <ul>{% for label, good, detail in readiness %}<li>{{ "✓" if good else "—" }} <b>{{ label }}</b> · {{ detail }}</li>{% endfor %}</ul>
 </div>
 {% endblock %}

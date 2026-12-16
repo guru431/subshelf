@@ -44,9 +44,10 @@ from .names import register as register_names
 
 TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 SUPPORT_URL_SCHEMES = ("https://", "http://", "tg://")
-# иконка вкладки и экрана «Домой» — без пароля (iOS берёт apple-touch-icon без него); Apache пускает
-# к /static/ только LAN и туннели. apple-touch-icon.png — icon.svg без скругления, 180×180 (headless Chrome)
-STATIC = {"icon.svg": "image/svg+xml", "apple-touch-icon.png": "image/png"}
+# iOS запрашивает значок экрана «Домой» без пароля. Остальные ресурсы — часть панели.
+PUBLIC_ICONS = {"icon.svg": "image/svg+xml", "apple-touch-icon.png": "image/png"}
+STATIC = {**PUBLIC_ICONS, "onest-cyrillic.woff2": "font/woff2", "onest-latin.woff2": "font/woff2",
+          "shelves.svg": "image/svg+xml"}
 STATIC_DIR = Path(__file__).parent / "static"
 
 
@@ -110,7 +111,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
         # добавлен последним — выполняется первым. Apache тоже спрашивает пароль, но к сокету ходят
         # все процессы www-data (php-fpm, Nextcloud): без своей проверки RCE в PHP-сайте давало бы дашборд
         path = request.url.path
-        if request.method == "GET" and path.startswith("/static/") and path[len("/static/"):] in STATIC:
+        if request.method == "GET" and path.startswith("/static/") and path[len("/static/"):] in PUBLIC_ICONS:
             return await call_next(request)
         try:
             users = webauth.read_users(cfg.web_auth)

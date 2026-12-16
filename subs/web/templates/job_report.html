@@ -1,8 +1,10 @@
 {% extends "base.html" %}
 {% block title %}Отчёт запуска{% endblock %}
 {% block heading %}Обезличенный отчёт{% endblock %}
-{% block actions %}<a href="{{ P }}/checks">К проверкам</a>{% endblock %}
+{% block actions %}<a class="button" href="{{ P }}/checks">{{ icon('back') }}К проверкам</a>{% endblock %}
 {% block body %}
-<textarea id="job-report" readonly rows="15">{{ report }}</textarea>
-<button type="button" data-copy="job-report">Копировать отчёт</button>
+<div class="panel">
+  <textarea id="job-report" aria-label="Обезличенный отчёт" readonly rows="15">{{ report }}</textarea>
+  <button type="button" class="primary" data-copy="job-report">{{ icon('copy') }}Копировать отчёт</button>
+</div>
 {% endblock %}

@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Проверки{% endblock %}
 {% block heading %}Проверки подключений{% endblock %}
-{% block actions %}<a class="button" href="{{ P }}/checks/channels">Управление каналами</a>{% endblock %}
+{% block actions %}<a class="button" href="{{ P }}/checks/channels">{{ icon('channels') }}Управление каналами</a>{% endblock %}
 {% block body %}
 {% if withdrawn %}<p class="notice">Публикация снята. Ожидается сборка, предыдущие результаты доступны в истории.</p>{% endif %}
 {% if msg %}<p class="msg" role="status">{{ msg }}</p>{% endif %}
@@ -22,13 +22,13 @@
 <button>Показать</button>
 </form>
 <div id="matrix-results">
-<div class="toolbar group-filters">
+<div class="toolbar run-controls">
 <form method="post" action="{{ P }}/checks/run" data-confirm="Проверить {{ shown }} ячеек? На мобильных каналах до {{ shown_mb }} МБ данных без учёта накладных расходов.">
 {{ hidden_filter() }}<input type="hidden" name="visible" value="1">
 <input type="hidden" name="selection" value="{{ slice_id }}">
-<button class="primary"{% if not shown or probe_error %} disabled{% endif %}>Проверить показанное ({{ shown }})</button></form>
+<button class="primary"{% if not shown or probe_error %} disabled{% endif %}>{{ icon('checks') }}Проверить показанное ({{ shown }})</button></form>
 <span class="muted">Мобильные данные · до {{ shown_mb }} МБ{% if filt.view == 'servers' %} · все транспорты в показанных строках{% endif %}</span>
-<a class="button" href="{{ P }}/{{ matrix_back }}">Обновить</a>
+<a class="button" href="{{ P }}/{{ matrix_back }}">{{ icon('sync') }}Обновить</a>
 </div>
 {% if failures %}<details><summary>Повторить отказы и деградации · {{ failures|length }} ячеек</summary>
 {% for channel, items in failures|groupby(0) %}<p>{{ channel }} · {{ items|length }}
@@ -39,11 +39,11 @@
 <button{% if probe_error %} disabled{% endif %}>Проверить только проблемные · мобильные данные до {{ failures_mb }} МБ</button>
 </form></details>{% endif %}
 <div class="matrix-counts" aria-label="Состояния всей матрицы">
-{% for label, value in [('Работает', counts.ok), ('Деградация', counts.degraded), ('Не работает', counts.fail),
-                        ('Блокировка', counts.blocked), ('Не поддерживается', counts.unsupported),
-                        ('Устарело', counts.stale), ('Не проверено', counts.none)] %}
-{% if label == 'Не работает' or label == 'Деградация' %}<a class="button" href="{{ P }}/checks?problems=1">{{ label }} <b>{{ value }}</b></a>
-{% else %}<span aria-label="{{ label|lower }} {{ value }}">{{ label }} <b>{{ value }}</b></span>{% endif %}
+{% for cls, label, value in [('ok', 'Работает', counts.ok), ('deg', 'Деградация', counts.degraded), ('bad', 'Не работает', counts.fail),
+                        ('blk', 'Блокировка', counts.blocked), ('na', 'Не поддерживается', counts.unsupported),
+                        ('stale', 'Устарело', counts.stale), ('none', 'Не проверено', counts.none)] %}
+{% if cls in ('bad','deg') %}<a class="{{ cls }}" href="{{ P }}/checks?problems=1">{{ label }} <b>{{ value }}</b></a>
+{% else %}<span class="{{ cls }}" aria-label="{{ label|lower }} {{ value }}">{{ label }} <b>{{ value }}</b></span>{% endif %}
 {% endfor %}</div>
 <p class="muted" data-poll-status data-active="{{ 1 if refresh else 0 }}" aria-live="polite">
 {% for job in active_jobs %}Задание {{ job.id }} · {{ job.done }}/{{ job.total }}{% if not loop.last %} · {% endif %}

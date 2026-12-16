@@ -1,26 +1,30 @@
 {% extends "base.html" %}
 {% block title %}План проверок{% endblock %}
 {% block heading %}План проверок · {{ group.title }}{% endblock %}
-{% block actions %}<a class="button" href="{{ P }}/settings#checks-settings">Настройки</a>{% endblock %}
+{% block actions %}<a class="button" href="{{ P }}/settings#checks-settings">{{ icon('settings') }}Настройки</a>{% endblock %}
 {% block body %}
 <form class="form-panel" method="get">
 <input type="hidden" name="group" value="{{ group.slug }}">
-<h2>Запуски за неделю</h2>
+<h2>{{ icon('clock') }}Запуски за неделю</h2>
 <p>Расчёт не изменяет расписание. Обычный запуск пропускает блокировки, расширенный включает все ячейки.</p>
-<div class="field-grid">
+<div class="field-grid week-fields">
 {% for key, title, value in [('regular','Обычные',regular),('extended','Расширенные',extended),('changes','Дополнительные после изменений',changes)] %}
 <label>{{ title }}<input type="number" min="0" name="{{ key }}" value="{{ value }}" required></label>{% endfor %}
 </div>
 <fieldset><legend>Мобильные каналы для дополнительных запусков и пополнения покрытия</legend>
+<div class="options">
 {% for ch in mobile %}<label><input type="checkbox" name="mobile" value="{{ ch.name }}"{% if ch.name in selected %} checked{% endif %}>{{ ch.title }}</label>
-{% else %}Включённых мобильных каналов нет.{% endfor %}</fieldset>
-<button>Пересчитать план</button></form>
+{% else %}Включённых мобильных каналов нет.{% endfor %}</div></fieldset>
+<button class="primary">{{ icon('sync') }}Пересчитать план</button></form>
+<div class="panel plan-totals">
+<h2>{{ icon('channels') }}Расход трафика</h2>
 {% for row in week %}
 <p><b>{{ row.title }}</b> · ячеек за обычный запуск {{ row.ordinary }}, за полный {{ row.full }}.
 По расписанию {{ row.scheduled / 1000000 }} МБ, дополнительно {{ row.extra / 1000000 }} МБ, всего {{ row.total / 1000000 }} МБ.</p>
 {% endfor %}
 <p>Итого за неделю {{ (week|sum(attribute='total')) / 1000000 }} МБ полезной нагрузки. Сценарий изменений предполагает замену всех пар. Тарификация, заголовки и повторные запросы могут увеличить расход.</p>
-<section class="form-panel"><h2>Недостающее покрытие</h2>
+</div>
+<section class="form-panel"><h2>{{ icon('checks') }}Недостающее покрытие</h2>
 <p>Проводные каналы и выбранные мобильные. Свежих измерений {{ plan.fresh }}, уже в очереди или выполняются {{ plan.waiting }}, новых {{ plan.cells|length }}.</p>
 {% if not group.published_at %}<p>Сначала опубликуйте группу.</p>{% elif plan.missing %}<p>Пропущено пар без опубликованных ссылок {{ plan.missing }}.</p>{% endif %}
 {% for channel, items in plan.cells|groupby(0) %}<details><summary>{{ channel }} · {{ items|length }}</summary>

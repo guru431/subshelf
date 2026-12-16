@@ -1,11 +1,13 @@
 {% extends "base.html" %}
 {% block title %}Синхронизация{% endblock %}
 {% block heading %}Синхронизация{% endblock %}
-{% block actions %}<a class="button" href="{{ P }}/sync?preview=1">Предпросмотр</a>{% endblock %}
+{% block actions %}
+<a class="button" href="">{{ icon('sync') }}Обновить</a>
+<a class="button" href="{{ P }}/sync?preview=1">Предпросмотр</a>
+{% if local_sync and not polling %}<form method="post" action="{{ P }}/sync/retry"><button class="primary">{{ icon('sync') }}Запустить синхронизацию</button></form>{% endif %}
+{% endblock %}
 {% block body %}
-<a class="button" href="">Обновить</a>
-{% if local_sync and not polling %}<form method="post" action="{{ P }}/sync/retry"><button>Запустить синхронизацию</button></form>
-{% elif not local_sync %}<p>Для запуска нужен Linux. Здесь доступен предпросмотр по снимкам.</p>{% endif %}
+{% if not local_sync %}<p class="notice">Для запуска нужен Linux. Здесь доступен предпросмотр по снимкам.</p>{% endif %}
 {% if show_preview %}
 <section class="panel"><h2>Прогноз по снимкам</h2>
 <p>Сетевые запросы, изменения реестра, очереди и публикации не выполняются.</p>
@@ -15,20 +17,28 @@
 {% if plan.issues %}<ul>{% for issue in plan.issues %}<li>{{ issue }}</li>{% endfor %}</ul>{% endif %}
 {% else %}<p>Включённых групп нет.</p>{% endfor %}
 </section>{% endif %}
-{% if serving_checks %}<details><summary>Последние проверки раздачи</summary>
-{% for row in serving_checks %}<p>{{ row.slug }} · {{ row.client }} · {{ row.checked_at }} · {{ row.result }}</p>{% endfor %}
+{% if serving_checks %}<details class="panel"><summary>Последние проверки раздачи</summary>
+<div class="table-scroll"><table>
+<tr><th>Группа</th><th>Клиент</th><th>Проверено</th><th>Результат</th></tr>
+{% for row in serving_checks %}<tr><td>{{ row.slug }}</td><td>{{ row.client }}</td><td>{{ moment(row.checked_at) }}</td><td>{{ row.result }}</td></tr>{% endfor %}
+</table></div>
 </details>{% endif %}
-<h2>История запусков</h2>
+<h2>{{ icon('clock') }}История запусков</h2>
 {% for run in runs %}<details class="panel"{% if loop.first %} open{% endif %}>
-<summary>{{ run.started_at }} · {{ run.origin }} · {{ run.label }}
+<summary>{{ moment(run.started_at) }} · {{ run.origin }}
+<span class="pill {{ 'off' if not run.finished_at else 'pending' if run.status != 'готово' else '' }}">{{ run.label }}</span>
 {% if run.retry_of %} · повтор запуска {{ run.retry_of }}{% endif %}</summary>
 <details><summary>Обезличенный отчёт</summary>
 <textarea readonly rows="6" id="sync-report-{{ run.id }}">{{ sync_report(run) }}</textarea>
 <button type="button" data-copy="sync-report-{{ run.id }}">Копировать отчёт</button></details>
-<p>Панели</p><ul>{% for name, state in run.detail.get('servers', {}).items() %}
+<div class="run-columns">
+<section><h3>Панели</h3><ul>{% for name, state in run.detail.get('servers', {}).items() %}
 <li><a href="{{ P }}/servers#server-{{ name }}">{{ name }}</a> · {{ state }}</li>{% endfor %}</ul>
-<p>Сборка</p><ul>{% for slug, state in run.detail.get('groups', {}).items() %}
+</section>
+<section><h3>Сборка</h3><ul>{% for slug, state in run.detail.get('groups', {}).items() %}
 <li id="run-{{ run.id }}-{{ slug }}"><a href="{{ P }}/groups/{{ slug }}">{{ slug }}</a> · {{ state }}</li>{% endfor %}</ul>
+</section>
+</div>
 {% for slug, change in run.detail.get('changes', {}).items() %}
 <p>{{ slug }}{% if change.kept %} · сохранена предыдущая выдача{% endif %}</p>
 {% for change_text in change.addresses %}<p>Смена адреса · {{ change_text }}</p>{% endfor %}
@@ -39,5 +49,5 @@
 {% for problem in run.detail.get('problems', []) %}<p class="err">{{ problem }}</p>{% endfor %}
 {% if local_sync and run.finished_at %}<form method="post" action="{{ P }}/sync/retry">
 <button name="run_id" value="{{ run.id }}">Повторить синхронизацию</button></form>{% endif %}
-</details>{% else %}<p>Запусков пока нет.</p>{% endfor %}
+</details>{% else %}<p class="panel empty-row">Запусков пока нет.</p>{% endfor %}
 {% endblock %}

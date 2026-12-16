@@ -11,35 +11,49 @@ document.documentElement.dataset.density = localStorage.getItem('subs-density') 
 {% block head %}{% endblock %}
 <style>
 {% include 'design.html' %}
+{% include 'icons.html' %}
 {% include 'dashboard_styles.html' %}
 </style>
 </head>
 <body>
 {% set route = request.url.path %}
-{% set section = 'names' if '/checks/names' in route else 'channels' if '/checks/channels' in route else 'checks' if '/checks' in route else 'servers' if '/servers' in route else 'settings' if '/settings' in route else 'revocations' if '/revocations' in route else 'groups' %}
+{% set section = 'names' if '/checks/names' in route else 'channels' if '/checks/channels' in route else 'checks' if '/checks' in route else 'servers' if '/servers' in route else 'settings' if '/settings' in route else 'revocations' if '/revocations' in route else 'sync' if '/sync' in route else 'groups' %}
+{% macro icon(name) -%}<span class="icon i-{{ name }}" aria-hidden="true"></span>{%- endmacro %}
+{% macro moment(value) -%}
+{% if value and value[10:11] in ('T', ' ') -%}
+<time datetime="{{ value }}" title="{{ value }}">{{ value[8:10] }}.{{ value[5:7] }}.{{ value[:4] }}, {{ value[11:16] }}</time>
+{%- else %}{{ value or '—' }}{% endif %}
+{%- endmacro %}
 <a class="skip-link" href="#content">Перейти к содержимому</a>
 <aside class="sidebar">
-<a class="brand" href="{{ P }}/"><span class="brand-mark">s↗</span><span>Subshelf</span></a>
+<a class="brand" href="{{ P }}/" aria-label="Subshelf"><img src="{{ P }}/static/icon.svg" width="36" height="36" alt=""><span>Subshelf</span></a>
 <nav aria-label="Основная навигация">
 {% macro nav_item(key, href, label) %}
-<a href="{{ P }}{{ href }}" class="nav-item{% if section == key %} active{% endif %}"{% if section == key %} aria-current="page"{% endif %}>{{ label }}</a>
+<a href="{{ P }}{{ href }}" class="nav-item{% if section == key %} active{% endif %}"{% if section == key %} aria-current="page"{% endif %}>
+{{ icon(key) }}{{ label }}{% if key == 'revocations' and action_count %}<span class="nav-count">{{ action_count }}</span>{% endif %}</a>
 {% endmacro %}
-<div class="desktop-nav">
-<div class="nav-label">Управление</div>
-{{ nav_item('groups', '/', 'Подписки') }}{{ nav_item('servers', '/servers', 'Серверы') }}
-{{ nav_item('revocations', '/revocations', 'Отзыв доступа' ~ (' (' ~ action_count ~ ')' if action_count else '')) }}
-<div class="nav-label">Диагностика</div>
-{{ nav_item('checks', '/checks', 'Проверки') }}{{ nav_item('channels', '/checks/channels', 'Каналы') }}
+{% macro navigation(mobile=false) %}
+{% if not mobile %}<div class="nav-label">Управление</div>{{ nav_item('groups', '/', 'Подписки') }}{% endif %}
+{{ nav_item('servers', '/servers', 'Серверы') }}
+{{ nav_item('sync', '/sync', 'Синхронизация') }}
+{{ nav_item('revocations', '/revocations', 'Отзыв доступа') }}
+{% if not mobile %}<div class="nav-label">Диагностика</div>{{ nav_item('checks', '/checks', 'Проверки') }}{% endif %}
+{{ nav_item('channels', '/checks/channels', 'Каналы') }}
 {{ nav_item('names', '/checks/names', 'Имена Reality') }}
-{{ nav_item('settings', '/settings', 'Настройки') }}
+<div class="nav-footer">
+  {{ nav_item('settings', '/settings', 'Настройки') }}
+  <div class="segmented theme-switch" role="group" aria-label="Тема оформления">
+  {% for value, label in [('light','Светлая'), ('dark','Тёмная'), ('system','Системная')] %}
+    <button type="button" data-theme-option="{{ value }}" aria-label="{{ label }}" title="{{ label }}">{{ icon(value) }}</button>
+  {% endfor %}
+  </div>
 </div>
+{% endmacro %}
+<div class="desktop-nav">{{ navigation() }}</div>
 <div class="mobile-nav">
 {{ nav_item('groups', '/', 'Подписки') }}{{ nav_item('checks', '/checks', 'Проверки') }}
-<details class="action-menu"><summary class="button">Ещё{% if action_count %} ({{ action_count }}){% endif %}</summary><div>
-{{ nav_item('servers', '/servers', 'Серверы') }}{{ nav_item('revocations', '/revocations', 'Отзыв доступа' ~ (' (' ~ action_count ~ ')' if action_count else '')) }}
-{{ nav_item('channels', '/checks/channels', 'Каналы') }}{{ nav_item('names', '/checks/names', 'Имена Reality') }}
-{{ nav_item('settings', '/settings', 'Настройки') }}
-</div></details>
+<details class="action-menu"><summary class="nav-item{% if section not in ('groups','checks') %} active{% endif %}">{{ icon('menu') }}Ещё{% if action_count %}<span class="nav-count">{{ action_count }}</span>{% endif %}</summary>
+<div>{{ navigation(true) }}</div></details>
 </div>
 </nav>
 </aside>

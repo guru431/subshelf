@@ -74,6 +74,7 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
                         page.set_viewport_size({"width": width, "height": height})
                         share = page.get_by_role("button", name="Поделиться")
                         assert share.is_visible() and share.bounding_box()["y"] < height
+                        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                         if width <= 390:
                             page.locator(".mobile-nav summary").click()
                         page.get_by_role("link", name="Настройки", exact=True).click()
@@ -82,6 +83,11 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
                         assert page.locator("body").evaluate("(body) => getComputedStyle(body).backgroundColor") == "rgb(24, 27, 37)"
                         page.locator("[data-preference=theme]").select_option("light")
                         page.goto(origin)
+                    page.locator(".desktop-nav [data-theme-option=dark]").click()
+                    page.get_by_role("link", name="Настройки", exact=True).click()
+                    assert page.locator("[data-preference=theme]").input_value() == "dark"
+                    page.locator(".desktop-nav [data-theme-option=light]").click()
+                    assert page.locator("[data-preference=theme]").input_value() == "light"
                     with closing(db.connect(cfg.db)) as conn:
                         db.create_group(conn, "search", "Поиск", ["pl01"], ["ws"], "", NOW)
                         db.store_serving(conn, group, db.release(conn, group)["version"], ["HTTP 503"], NOW, cfg.public_base)
@@ -99,7 +105,24 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
                     assert "HTTP 503" not in page.get_by_role("dialog").inner_text()
                     page.keyboard.press("Escape")
                     page.locator("#group-search").fill("")
+                    browser_api.expect(page.locator('[data-status="ready"] strong')).to_have_text("1")
+                    page.locator('[data-status="ready"]').click()
+                    assert page.locator('[data-group="my"]').is_visible()
+                    assert not page.locator('[data-group="search"]').is_visible()
+                    page.get_by_role("button", name="Список", exact=True).click()
+                    page.locator(".filter-menu summary").click()
+                    page.locator("#save-view").click()
+                    page.goto(origin + "/settings")
+                    page.evaluate("sessionStorage.clear()")
                     page.goto(origin)
+                    assert page.locator("#group-grid.group-list").is_visible()
+                    assert page.locator("#group-status").input_value() == "ready"
+                    page.locator('[data-status="off"]').click()
+                    page.locator("#clear-filters").click()
+                    assert page.locator("[data-group]:visible").count() == 2
+                    page.locator(".filter-menu summary").click()
+                    page.locator("#reset-view").click()
+                    assert page.locator('[data-view="cards"]').get_attribute("aria-pressed") == "true"
                     page.get_by_role("button", name="Поделиться").focus()
                     page.keyboard.press("Enter")
                     dialog = page.get_by_role("dialog")

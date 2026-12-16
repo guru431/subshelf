@@ -2,7 +2,7 @@
 {% block title %}{{ 'Группа ' ~ group.title if group else self.heading() }}{% endblock %}
 {% block heading %}{{ group.title if group else ('Внешняя подписка' if external else 'Новая группа') }}{% endblock %}
 {% block description %}{% if external %}Импорт ссылок на узлы из внешнего источника.{% else %}Выберите, какие подключения войдут в подписку.{% endif %}{% endblock %}
-{% block actions %}<a class="button" href="{{ P }}/">← Все подписки</a>{% endblock %}
+{% block actions %}<a class="button" href="{{ P }}/">{{ icon('back') }}Все подписки</a>{% endblock %}
 {% block body %}
 <div class="form-panel">
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
@@ -27,12 +27,15 @@
   {% if external %} · источник №{{ group.series }}. Для замены повторно введите адрес.{% endif %}
   <a href="{{ P }}/groups/{{ group.slug }}">Загрузить текущие значения</a></div>
   {% endif %}{% endif %}
-  <p><label>Название в приложении (до 25 символов)<br>
-    <input type="text" name="title" maxlength="25" value="{{ form.title or '' }}" required></label></p>
+  <h2>{{ icon('names' if external else 'groups') }}Параметры подписки</h2>
+  <div class="field-grid">
+  <label>Название в приложении <span class="hint">До 25 символов</span>
+    <input type="text" name="title" maxlength="25" value="{{ form.title or '' }}" required></label>
   {% if not group %}
-  <p><label>Идентификатор (2–20 символов, строчные латинские буквы, цифры и дефис)<br>
-    <input type="text" name="slug" pattern="[a-z0-9\-]{2,20}" value="{{ form.slug or '' }}" required></label></p>
-  {% endif %}
+  <label>Идентификатор <span class="hint">2–20 символов, строчные латинские буквы, цифры и дефис</span>
+    <input type="text" name="slug" pattern="[a-z0-9\-]{2,20}" value="{{ form.slug or '' }}" required></label>
+  {% else %}<label>Идентификатор<input type="text" readonly value="{{ group.slug }}"></label>{% endif %}
+  </div>
   {% if external %}
   <input type="hidden" name="external" value="true">
   {% if form.replacing %}
@@ -75,8 +78,8 @@
   <p id="group-impact" class="notice" role="status"></p>
   <p class="muted">Протоколы задают состав выдачи. Синхронизация обслуживает клиентов группы на всех распознанных входах выбранных серверов.</p>
   {% endif %}
-  <p><label>Метки через запятую<input type="text" name="labels" maxlength="160" value="{{ form.labels or '' }}"></label></p>
-  <p><label>Объявление в Happ (до 200 символов, необязательно)<br>
+  <p><label>Метки <span class="hint">Через запятую</span><input type="text" name="labels" maxlength="160" value="{{ form.labels or '' }}"></label></p>
+  <p><label>Объявление в Happ <span class="hint">До 200 символов, необязательно</span>
     <input type="text" name="announce" maxlength="200" value="{{ form.announce or '' }}"></label></p>
   <p class="form-actions"><button class="primary">{{ 'Применить черновик к текущей группе' if conflict else 'Сохранить группу' }}</button> <a class="button" href="{{ P }}/">Отмена</a></p>
 </form>

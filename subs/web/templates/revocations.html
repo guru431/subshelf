@@ -10,7 +10,7 @@
 {% for w in work %}<p><a href="{{ P }}/servers#server-{{ w.name }}">{{ w.name }}</a> · {{ w.reason }}
 {% if w.count %} · проверить удаление, операций {{ w.count }} · найдено в последнем снимке {{ w.known if w.known is not none else 'неизвестно' }}{% endif %}
 {% if w.restart %} · ожидает перезапуска Xray{% endif %}</p>{% endfor %}{% endif %}
-<h2>Отзыв групп</h2>
+<h2>{{ icon('revocations') }}Отзыв групп</h2>
 {% if retry %}<p class="msg">Синхронизация запущена. Обновите страницу, чтобы увидеть результат.</p>{% endif %}
 {% if unlink_failed %}<p class="err">Сразу снять файлы ссылки не удалось. Синхронизация повторит попытку.</p>{% endif %}
 <form method="get" action="{{ P }}/revocations">
@@ -40,7 +40,7 @@
 </tr>
 {% endfor %}
 </table></div>
-{% else %}<p class="muted">Операций в выбранном состоянии нет.</p>{% endif %}{% endmacro %}
+{% else %}<p class="panel empty-row">Операций в выбранном состоянии нет.</p>{% endif %}{% endmacro %}
 {{ revocations(operations) }}
 {% if archive %}<details><summary>Завершённые операции ({{ archive|length }})</summary>{{ revocations(archive) }}</details>{% endif %}
 {% endblock %}

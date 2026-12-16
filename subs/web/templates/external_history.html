@@ -1,15 +1,15 @@
 {% extends "base.html" %}
 {% block title %}Импорты {{ group.title }}{% endblock %}
 {% block heading %}Импорты · {{ group.title }}{% endblock %}
-{% block actions %}<a class="button" href="{{ P }}/">К подпискам</a>{% endblock %}
+{% block actions %}<a class="button" href="{{ P }}/">{{ icon('back') }}К подпискам</a>{% endblock %}
 {% block body %}
-{% if comparison.alert_id %}<form method="post"><input type="hidden" name="version" value="{{ group.version }}">
+{% if comparison.alert_id %}<form class="err toolbar" method="post"><input type="hidden" name="version" value="{{ group.version }}">
 Резкое сокращение · {{ comparison.previous_count }} → {{ comparison.reduced_count }} узлов
 <button name="seen" value="{{ comparison.alert_id }}">Просмотрено</button></form>{% endif %}
 {% if comparison.baseline %}<p>Эталон №{{ comparison.baseline }} · {{ comparison.baseline_count }} узлов</p>{% endif %}
 {% for entry in rows %}
 {% set previous = rows[loop.index0 + 1] if not loop.last else none %}
-<details class="panel"{% if loop.first %} open{% endif %}><summary>{{ entry.imported_at }} · {{ entry.unique_count }} уникальных узлов</summary>
+<details class="panel"{% if loop.first %} open{% endif %}><summary>{{ moment(entry.imported_at) }} · {{ entry.unique_count }} уникальных узлов</summary>
 <p>Строк в выдаче {{ entry.lines }} · неподходящих ссылок {{ entry.rejected }}</p>
 <p>{% for scheme, count in entry.formats.items() %}{{ scheme }} · {{ count }}{% if not loop.last %}, {% endif %}{% endfor %}</p>
 {% if entry.rejections %}<ul>{% for reason, count in entry.rejections.items() %}<li>{{ reason }} · {{ count }}</li>{% endfor %}</ul>{% endif %}
@@ -21,8 +21,8 @@
 <button name="baseline" value="{{ entry.id }}">Сделать эталоном</button></form>{% endif %}
 {% else %}<p>Предыдущий источник</p>{% endif %}
 {% if previous and previous.series != entry.series %}<p>Начало новой серии после смены источника.</p>
-{% elif previous %}<p>Сравнение с {{ previous.imported_at }} · {{ previous.unique_count }} → {{ entry.unique_count }} узлов.
+{% elif previous %}<p>Сравнение с {{ moment(previous.imported_at) }} · {{ previous.unique_count }} → {{ entry.unique_count }} узлов.
 Добавилось {{ entry.added }}, исчезло {{ entry.removed }}, осталось {{ entry.retained }}.</p>
 {% if entry.unique_count * 2 < previous.unique_count %}<p class="err">Количество узлов сократилось больше чем наполовину.</p>{% endif %}{% endif %}
-</details>{% else %}<p>История импортов пока пуста.</p>{% endfor %}
+</details>{% else %}<p class="panel empty-row">История импортов пока пуста.</p>{% endfor %}
 {% endblock %}

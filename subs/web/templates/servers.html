@@ -1,28 +1,34 @@
 {% extends "base.html" %}
 {% block title %}Серверы{% endblock %}
 {% block heading %}Серверы{% endblock %}
-{% block actions %}<a class="button primary" href="#add-server">Добавить сервер</a>{% endblock %}
+{% block description %}Последняя синхронизация · {{ moment(last_sync) if last_sync else "ещё не было" }}{% endblock %}
+{% block actions %}{% if servers %}<a class="button primary" href="#add-server">{{ icon('plus') }}Добавить сервер</a>{% endif %}{% endblock %}
 {% block body %}
 <div id="sync-problems">
 {% if not local_sync %}<p class="notice">Локальная синхронизация недоступна на этой платформе. Запустите её на Linux.</p>{% endif %}
-<p class="muted">Последняя синхронизация · {{ last_sync or "ещё не было" }}</p>
 {% if problems %}<ul class="err">{% for p in problems %}<li>{{ p }}</li>{% endfor %}</ul>{% endif %}
 </div>
+<div class="resource-grid">
 {% for s in servers %}
 {% set values = draft if draft and editing == s.name else s %}
 <article class="panel" id="server-{{ s.name }}">
-<div class="toolbar"><h2>{{ s.name }}</h2><span class="pill{{ ' off' if not s.enabled else '' }}">{{ 'Включён' if s.enabled else 'Выключен' }}</span></div>
+<div class="toolbar"><h2>{{ icon('servers') }}{{ s.name }}{% if s.country %} <code>{{ s.country }}</code>{% endif %}</h2><span class="pill{{ ' off' if not s.enabled else '' }}">{{ 'Включён' if s.enabled else 'Выключен' }}</span></div>
 {% if msg and not editing and msg.startswith(s.name ~ ":") %}<p class="msg" role="status">{{ msg }}</p>{% endif %}
-<p>{{ s.domain }} · {% if s.snapshot_at %}снимок {{ s.snapshot_at }}{% else %}снимка нет{% endif %}</p>
+<div class="fact"><span>Домен</span><strong>{{ s.domain }}</strong></div>
+<div class="fact"><span>Снимок</span>{{ moment(s.snapshot_at) if s.snapshot_at else 'снимка нет' }}</div>
 {% if s.last_error %}<p class="err">Ошибка {{ s.last_try_at }} · {{ s.last_error }}</p>{% endif %}
-<p>Группы ({{ associated[s.name]|length }}) ·
+<div class="fact"><span>Группы ({{ associated[s.name]|length }})</span><div>
 {% for g in associated[s.name] %}<a href="{{ P }}/groups/{{ g.slug }}">{{ g.title }}</a>{% if g.servers|length == 1 %} (единственный сервер){% endif %}{% if not loop.last %}, {% endif %}
-{% else %}связей нет{% endfor %}</p>
-{% if s.enabled and s.snapshot and s.snapshot != "{}" %}<a class="button" href="{{ P }}/groups/new?server={{ s.name }}">Создать группу с этим сервером</a>{% elif not s.api_token %}<p>Сервер выключен до ввода API-токена и явного включения.</p>{% endif %}
-<button type="button" data-open-dialog="edit-server-{{ s.name }}">Изменить {{ s.name }}</button>
+{% else %}связей нет{% endfor %}</div></div>
+{% if not s.api_token %}<p class="notice">Сервер выключен до ввода API-токена и явного включения.</p>{% endif %}
+<div class="form-actions">
+<button type="button" data-open-dialog="edit-server-{{ s.name }}" aria-label="Изменить {{ s.name }}">{{ icon('edit') }}Изменить</button>
+<form method="post" action="{{ P }}/servers/{{ s.name }}/check"><button title="Проверить сохранённые настройки" aria-label="Проверить сохранённые настройки {{ s.name }}">{{ icon('checks') }}Проверить</button></form>
+{% if s.enabled and s.snapshot and s.snapshot != "{}" %}<a class="button" href="{{ P }}/groups/new?server={{ s.name }}" title="Создать группу с этим сервером">{{ icon('plus') }}Создать группу</a>{% endif %}
+</div>
 <dialog class="editor-sheet" id="edit-server-{{ s.name }}" aria-labelledby="edit-server-title-{{ s.name }}"
         {% if editing == s.name %}data-open-on-load{% endif %}>
-<h2 id="edit-server-title-{{ s.name }}">Изменить {{ s.name }}</h2>
+<h2 id="edit-server-title-{{ s.name }}">{{ icon('servers') }}Изменить {{ s.name }}</h2>
 {% if editing == s.name and error %}<p class="err" role="alert">{{ error }}</p>{% endif %}
 {% if editing == s.name and msg %}<p class="msg" role="status">{{ msg }}</p>{% endif %}
 <form method="post" action="{{ P }}/servers/{{ s.name }}">
@@ -40,8 +46,7 @@
 <div class="form-actions"><button class="primary">Сохранить</button>
 <button formaction="{{ P }}/servers/{{ s.name }}/check" name="preview" value="1">Проверить введённые данные</button></div>
 </form>
-<form method="dialog"><button>Закрыть</button></form></dialog>
-<form method="post" action="{{ P }}/servers/{{ s.name }}/check" class="form-actions"><button>Проверить сохранённые настройки</button></form>
+<form method="dialog"><button class="close-dialog" aria-label="Закрыть">{{ icon('close') }}</button></form></dialog>
 {% if associated[s.name] %}
 <details><summary>Вывести из состава групп</summary>
 <ul>{% for g in associated[s.name] %}<li>{{ g.title }} · {{ g.servers|length - 1 }} серверов после исключения
@@ -53,19 +58,20 @@
 {% endif %}
 </article>
 {% endfor %}
-<div class="form-panel" id="add-server"><h2>Новый сервер</h2>
+</div>
+<div class="form-panel" id="add-server"><h2>{{ icon('servers') }}Новый сервер</h2>
 {% if editing == "new" and error %}<p class="err" role="alert">{{ error }}</p>{% endif %}
 {% set values = draft if editing == "new" else none %}
 <form method="post" action="{{ P }}/servers/new">
   <div class="field-grid">
-  <label>Имя (2–20 символов, строчные латинские буквы, цифры и дефис)
+  <label>Имя <span class="hint">2–20 символов, строчные латинские буквы, цифры и дефис</span>
   <input type="text" name="name" pattern="[a-z0-9\-]{2,20}" value="{{ values.name or '' }}" required></label>
   <label>Страна<input type="text" name="country" value="{{ values.country or '' }}" maxlength="2"></label>
   <label>Внутренний адрес панели<input type="text" name="panel_url" value="{{ values.panel_url or '' }}" placeholder="https://адрес:порт/путь" required></label>
   <label>Домен подключения<input type="text" name="domain" value="{{ values.domain or '' }}" placeholder="node.example.org" required></label>
   </div>
   <p><label>API-токен панели (без него сервер сохранится выключенным)<input type="password" name="api_token" autocomplete="new-password"></label></p>
-  <p><button class="primary">Добавить сервер</button></p>
+  <p><button class="primary">{{ icon('plus') }}Добавить сервер</button></p>
 </form>
 </div>
 {% endblock %}

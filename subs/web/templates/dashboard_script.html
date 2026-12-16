@@ -26,13 +26,24 @@ for (const point of document.querySelectorAll('.history-axis a')) point.addEvent
   measurement.querySelector('summary').focus();
 });
 document.querySelector('dialog[data-open-on-load]')?.showModal();
-for (const field of document.querySelectorAll('[data-preference]')) {
-  const key = field.dataset.preference;
-  field.value = document.documentElement.dataset[key];
-  field.addEventListener('change', () => {
-    localStorage.setItem('subs-' + key, field.value);
-    document.documentElement.dataset[key] = field.value;
-  });
+const preferences = document.querySelectorAll('[data-preference]');
+const themeButtons = document.querySelectorAll('[data-theme-option]');
+function showPreferences() {
+  const {dataset} = document.documentElement;
+  for (const field of preferences) field.value = dataset[field.dataset.preference];
+  for (const button of themeButtons) button.setAttribute('aria-pressed', button.dataset.themeOption === dataset.theme);
+}
+function setPreference(key, value) {
+  localStorage.setItem('subs-' + key, value);
+  document.documentElement.dataset[key] = value;
+  showPreferences();
+}
+showPreferences();
+for (const field of preferences) {
+  field.addEventListener('change', () => setPreference(field.dataset.preference, field.value));
+}
+for (const button of themeButtons) {
+  button.addEventListener('click', () => setPreference('theme', button.dataset.themeOption));
 }
 document.addEventListener('click', event => {
   for (const menu of menus) {
@@ -101,7 +112,7 @@ async function validateShare(dialog) {
 }
 for (const dialog of document.querySelectorAll('[data-share]')) {
   dialog.querySelector('[data-verify]').addEventListener('click', async event => {
-    const button = event.target;
+    const button = event.currentTarget;
     button.disabled = true;
     try {
       const response = await fetch(dialog.dataset.share + '/verify', {method:'POST',
@@ -113,18 +124,23 @@ for (const dialog of document.querySelectorAll('[data-share]')) {
         'HTTP 200, файл и заголовки совпадают' : row.result)).join(' / ');
       const materials = dialog.querySelector('[data-materials]');
       materials.hidden = true;
-      if (!data.ok) return;
       const refreshed = await fetch(location.href, {cache:'no-store'});
       const doc = new DOMParser().parseFromString(await refreshed.text(), 'text/html');
       const current = doc.getElementById(dialog.id);
       if (!refreshed.ok || current?.dataset.version !== dialog.dataset.version ||
-          !current.querySelector('[data-materials] [download]')) return expired(dialog);
-      if (!await validateShare(dialog)) return;
+          data.ok !== !!current.querySelector('[data-materials] [download]')) return expired(dialog);
+      if (data.ok && !await validateShare(dialog)) return;
+      dialog.querySelector('[data-check-results]').replaceWith(current.querySelector('[data-check-results]'));
       materials.replaceWith(current.querySelector('[data-materials]'));
       const card = dialog.closest('[data-group]');
       const updated = current.closest('[data-group]');
-      card.querySelector('.card-status').replaceWith(updated.querySelector('.card-status'));
-      card.querySelector('[data-open-dialog]').textContent = updated.querySelector('[data-open-dialog]').textContent;
+      card.dataset.state = updated.dataset.state;
+      for (const selector of ['.card-status', '.pill']) {
+        card.querySelector(selector).replaceWith(updated.querySelector(selector));
+      }
+      card.querySelector('.share-button').replaceChildren(...updated.querySelector('.share-button').childNodes);
+      if (dialog.open) dialog.addEventListener('close', showGroupsAfterCheck, {once:true});
+      else showGroupsAfterCheck();
       if (!current.querySelector('[data-warning]')) dialog.querySelector('[data-warning]')?.remove();
       dialog.querySelector('[data-refresh]').hidden = true;
     } catch { expired(dialog); }
@@ -205,25 +221,43 @@ document.addEventListener('toggle', event => {
     img.addEventListener('error', () => expired(details.closest('dialog')), {once:true});
 }, true);
 const groupFilter = document.getElementById('group-search');
+function showGroupsAfterCheck() {
+  groupFilter.dispatchEvent(new Event('input'));
+}
 if (groupFilter) {
   const grid = document.getElementById('group-grid');
   const items = Array.from(grid.children);
   const fields = ['search', 'status', 'view', 'sort'].map(id => document.getElementById('group-' + id));
+  const [, statusField, viewField] = fields;
+  const totals = document.querySelectorAll('.group-totals button');
+  const views = document.querySelectorAll('.view-switch button');
+  const filterMenu = statusField.closest('details');
   const defaults = fields.map(field => field.value);
+  let currentSort = 'default';
   function showGroups() {
     const [query, status, view, sort] = fields.map(field => field.value);
     const word = query.trim().toLocaleLowerCase('ru');
-    const ordered = sort === 'latest' ? items.slice().sort((a, b) =>
-      b.dataset.published.localeCompare(a.dataset.published)) : items;
+    if (sort !== currentSort) {
+      const ordered = sort === 'latest' ? items.slice().sort((a, b) =>
+        b.dataset.published.localeCompare(a.dataset.published)) : items;
+      grid.append(...ordered);
+      currentSort = sort;
+    }
     grid.classList.toggle('group-list', view === 'list');
+    for (const button of totals) {
+      const state = button.dataset.status;
+      button.setAttribute('aria-pressed', state === status);
+      button.querySelector('strong').textContent = state ? items.filter(item => item.dataset.state === state).length : items.length;
+    }
+    for (const button of views) button.setAttribute('aria-pressed', button.dataset.view === view);
+    filterMenu.querySelector('[data-filter-label]').textContent = status === 'external' ? 'Внешние' : 'Фильтры';
     let visible = 0;
-    for (const item of ordered) {
+    for (const item of items) {
       const stateOK = !status || (status === 'external' ? item.dataset.external === '1' : item.dataset.state === status);
       item.hidden = !stateOK || !item.dataset.keywords.toLocaleLowerCase('ru').includes(word);
       if (!item.hidden) visible++;
-      grid.append(item);
     }
-    document.getElementById('group-count').textContent = 'Найдено ' + visible + ' из ' + items.length;
+    document.getElementById('group-count').textContent = word || status ? visible + ' из ' + items.length : '';
     document.getElementById('group-empty').hidden = visible > 0;
   }
   const storageKey = location.pathname + ':group-view';
@@ -235,13 +269,32 @@ if (groupFilter) {
     if (stored.values) field.value = stored.values[index] ?? defaults[index];
     field.addEventListener('input', showGroups);
   }
+  for (const button of totals) button.addEventListener('click', () => {
+    statusField.value = button.dataset.status;
+    showGroups();
+  });
+  for (const button of views) button.addEventListener('click', () => {
+    viewField.value = button.dataset.view;
+    showGroups();
+  });
+  function closeFilters() {
+    filterMenu.open = false;
+    filterMenu.querySelector('summary').focus();
+  }
   document.getElementById('save-view').addEventListener('click', () => {
     localStorage.setItem(storageKey, JSON.stringify({values: selection()}));
+    closeFilters();
     notify('Вид сохранён');
+  });
+  document.getElementById('clear-filters').addEventListener('click', () => {
+    groupFilter.value = statusField.value = '';
+    showGroups();
+    groupFilter.focus();
   });
   document.getElementById('reset-view').addEventListener('click', () => {
     fields.forEach((field, index) => { field.value = defaults[index]; });
     localStorage.removeItem(storageKey);
+    closeFilters();
     showGroups();
     saveSession();
   });
@@ -252,7 +305,7 @@ if (groupFilter) {
     if (!target) return;
     target.hidden = false;
     document.getElementById('group-count').textContent =
-      'Показано ' + items.filter(item => !item.hidden).length + ' из ' + items.length;
+      items.filter(item => !item.hidden).length + ' из ' + items.length;
     document.getElementById('group-empty').hidden = true;
     target.scrollIntoView({block:'center'});
   }

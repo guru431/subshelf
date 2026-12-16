@@ -2,14 +2,16 @@
 {% block title %}{{ server }} · {{ label }}{% endblock %}
 {% block heading %}{{ server }} · {{ label }}{% endblock %}
 {% block description %}{{ chan.title }} / {{ client.label }} ({{ client.key }}) — подробности проверки.{% endblock %}
-{% block actions %}<a class="button" href="{{ P }}/{{ matrix_back }}">К матрице</a>{% endblock %}
+{% block actions %}<a class="button" href="{{ P }}/{{ matrix_back }}">{{ icon('back') }}К матрице</a>{% endblock %}
 {% block body %}
 {% if msg %}<p class="msg">{{ msg }}</p>{% endif %}
 <div class="panel">
 {% if missing %}<p class="err">Ссылки нет в текущей публикации.</p>{% endif %}
 {% if run and not run.egress_ok %}<p class="err">Последняя проверка выхода не прошла · {{ run.at }} · {{ run.detail }}</p>{% endif %}
 {% if state %}
-<p>Последнее измерение · <b>{{ status_ru.get(state.status, state.status) }}</b> с {{ state.since }} · {{ state.last_at }} ({{ state.reason }}){% if 'stale' in state_class %} · устарело{% endif %}</p>
+<div class="measurement"><h2>{{ icon('checks') }}Последнее измерение</h2>
+<b class="{{ state_class }}">{{ status_ru.get(state.status, state.status) }}{% if 'stale' in state_class %} · устарело{% endif %}</b></div>
+<p class="muted">Состояние с {{ moment(state.since) }} · проверено {{ moment(state.last_at) }} ({{ state.reason }})</p>
 {% else %}<p class="muted">Ещё не проверялась.</p>{% endif %}
 <dl>
 {% if observed.group %}<dt>Группа и версия выдачи</dt><dd>{{ observed.group }} · {{ observed.publication or "время сборки неизвестно" }}</dd>{% endif %}
@@ -22,15 +24,17 @@
 {% if result %}
 <table>
 <tr><th>Стадия отказа</th><td>{{ stage_ru.get(result.stage, result.stage) if result.stage else "—" }}</td></tr>
-<tr><th>Тайминги, с</th><td>{% for k, v in timings.items() %}{{ k }} {{ v }}{% if not loop.last %} · {% endif %}{% endfor %}</td></tr>
-<tr><th>Параметры из подписки</th><td>{% for k, v in params.items() if k not in ("unknown", "ignored") %}{{ k }}=<code>{{ v if v else "(нет)" }}</code> {% endfor %}
+<tr><th>Тайминги, с</th><td>{% for k, v in timings.items() %}{{ k }} {{ v }}{% if not loop.last %} · {% endif %}{% else %}—{% endfor %}</td></tr>
+<tr><th>Параметры из подписки</th><td>{% for k, v in params.items() if k not in ("unknown", "ignored") %}{{ k }}=<code>{{ v if v else "(нет)" }}</code> {% else %}—{% endfor %}
 {% if params.unknown %}<div class="err">незнакомые параметры ссылки: {{ params.unknown }} — проверка их не понимает</div>{% endif %}
 {% if params.ignored %}<div class="err">ядро проверки не применяет: {{ params.ignored }} — у клиента ссылка может вести себя иначе</div>{% endif %}</td></tr>
-<tr><th>Ядро</th><td>{{ result.core_version }}</td></tr>
-<tr><th>Журнал</th><td><pre style="white-space: pre-wrap">{{ result.detail }}</pre></td></tr>
+<tr><th>Ядро</th><td>{{ result.core_version or '—' }}</td></tr>
+<tr><th>Журнал</th><td>{% if result.detail %}<pre>{{ result.detail }}</pre>{% else %}—{% endif %}</td></tr>
 </table>
 {% endif %}
-<h3>История измерений</h3>
+</div>
+<div class="panel">
+<h2>{{ icon('clock') }}История измерений</h2>
 {% if last_ok %}<p>Последний успех · {{ last_ok.at }}</p>{% endif %}
 {% if state and state.status in ("degraded", "fail") %}<p>Длительность текущего отклонения · {{ hours_since }} ч</p>{% endif %}
 <label>Период <select data-history-interval>{% for hours, name in [(0,'Вся история'),(24,'Сутки'),(168,'Неделя')] %}<option value="{{ hours }}"{% if period == hours %} selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>
@@ -61,7 +65,9 @@
 <input type="hidden" name="channel" value="{{ chan.name }}"><input type="hidden" name="client" value="{{ client.key }}">
 <input type="hidden" name="server" value="{{ server }}"><input type="hidden" name="transport" value="{{ transport }}">
 <input type="hidden" name="back_to" value="{{ back_to }}"><button>Проверить ячейку</button></form>
-<h3>Отметки</h3>
+</div>
+<div class="panel">
+<h2>{{ icon('filters') }}Отметки</h2>
 <ul>{% for m in marks %}<li>{{ "блокирует провайдер" if m.kind == "block" else "заглушено" }} · {{ m.channel or "все каналы" }} · {{ m.server or "все серверы" }} · {{ m.transport or "все протоколы" }} · {{ m.client or "все приложения" }} · {{ m.comment }}
 {% if m.until %} · {{ "истекло" if m.until <= stamp else "до" }} {{ m.until }}{% endif %}
 <form class="inline" method="post" action="{{ P }}/checks/marks/{{ m.id }}/delete"><input type="hidden" name="back_to" value="{{ back_to }}"><button>Снять</button></form></li>
@@ -69,10 +75,12 @@
 <form method="post" action="{{ P }}/checks/marks">
 <input type="hidden" name="generation" value="{{ chan.generation }}">
 {% if draft %}<p role="alert" class="err" tabindex="-1" autofocus>{{ draft.error }}</p>{% endif %}
+<div class="field-grid">
 <label>Тип <select name="kind"><option value="block">блокирует провайдер</option><option value="mute"{% if draft and draft.kind == "mute" %} selected{% endif %}>заглушить</option></select></label>
 <label>Область <select name="area"><option value="cell">только эта ячейка</option><option value="server"{% if draft and draft.area == "server" %} selected{% endif %}>весь сервер на этом канале</option><option value="transport"{% if draft and draft.area == "transport" %} selected{% endif %}>этот транспорт на этом канале</option></select></label>
-<input type="text" name="comment" value="{{ draft.comment if draft else '' }}" placeholder="почему (обязательно)">
+<label>Комментарий<input type="text" name="comment" value="{{ draft.comment if draft else '' }}" placeholder="Укажите причину (обязательно)"></label>
 <label>Срок заглушения<input type="date" name="until" value="{{ draft.until if draft else '' }}" min="{{ stamp[:10] }}"></label>
+</div>
 <input type="hidden" name="channel" value="{{ chan.name }}"><input type="hidden" name="client" value="{{ client.key }}">
 <input type="hidden" name="server" value="{{ server }}"><input type="hidden" name="transport" value="{{ transport }}">
 <input type="hidden" name="back_to" value="{{ back_to }}"><button>Отметить</button></form>
