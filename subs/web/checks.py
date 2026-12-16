@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Literal
 from urllib.parse import quote, urlencode
@@ -21,6 +22,7 @@ from ..checks.changes import link_index
 from ..checks.alerts import STAGE_RU, STATUS_RU
 from ..checks.cores import BY_CLIENT, CLIENTS
 from ..checks.proc import SubprocessExec
+from ..checks.proxy import HTTP_KINDS, http_proxy
 from ..transports import BY_KEY, TRANSPORTS
 
 STALE_HOURS = {"wired": 2, "mobile": 26}
@@ -322,25 +324,50 @@ def add_direct(conn, title, name, expect):
     return ch
 
 
-def new_socks_channel(curl, title: str, name: str, address: str, klass: str, expect: str) -> cdb.Channel:
-    """Проверка формы «Добавить socks-канал». Пустой expect — выход определяется через сам socks:
+def proxy_form_address(kind: str, address: str, username: str, password: str, *,
+                       current: cdb.Channel | None = None, clear_auth: bool = False) -> str:
+    if "@" in address:
+        raise ValueError("Укажите логин и пароль прокси в отдельных полях")
+    if kind not in HTTP_KINDS:
+        if username or password:
+            raise ValueError("Авторизация доступна для HTTP- и HTTPS-прокси")
+        return chan.normalize_address(kind, address)
+    proxy = http_proxy(kind, address)
+    if clear_auth and (username or password):
+        raise ValueError("Выберите удаление авторизации или укажите новый логин и пароль")
+    if username or password:
+        return replace(proxy, username=username, password=password).url
+    if current and current.proxy_auth and not clear_auth:
+        previous = http_proxy(current.kind, current.address)
+        if previous.kind != kind or previous.endpoint != proxy.endpoint:
+            raise ValueError("Для нового адреса укажите логин и пароль или удалите авторизацию")
+        return previous.url
+    return proxy.url
+
+
+def new_proxy_channel(curl, title: str, name: str, kind: str, address: str, klass: str, expect: str,
+                      username: str, password: str) -> cdb.Channel:
+    """Пустой expect — выход определяется через прокси:
     у проводного канала ожидается адрес, у мобильного — AS оператора (адрес у SIM меняется)."""
     title, name, address, expect = title.strip(), name.strip(), address.strip(), expect.strip()
     if not title:
         raise ValueError("нужно название")
     if not SLUG.fullmatch(name):
         raise ValueError("имя: строчная латиница, цифры, «_» и «-», до 20 знаков")
-    address = chan.normalize_address("socks", address)
+    if kind not in cdb.PROXY_KINDS:
+        raise ValueError("Выберите SOCKS, HTTP или HTTPS")
+    address = proxy_form_address(kind, address, username, password)
     if klass not in cdb.KLASSES:
         raise ValueError("класс канала: wired (проводной) или mobile (мобильный)")
+    ch = cdb.Channel(name, title, kind, address, expect, klass)
     if not expect:
-        e = chan.check_egress(curl, "socks", address, "")
+        e = chan.check_egress(curl, kind, address, "")
         if not e.ip:
-            raise ValueError(f"выход через {address} определить не удалось: {e.detail}")
+            raise ValueError(f"выход через {ch.display_address} определить не удалось: {e.detail}")
         if klass == "mobile" and not e.asn:
             raise ValueError(f"выход {e.ip}: сервис не назвал AS — укажите ожидаемый выход вручную")
-        expect = f"ip:{e.ip}" if klass == "wired" else f"asn:{e.asn}"
-    return cdb.validate_channel(cdb.Channel(name, title, "socks", address, expect, klass))
+        ch.expect = f"ip:{e.ip}" if klass == "wired" else f"asn:{e.asn}"
+    return cdb.validate_channel(ch)
 
 
 def _safe(back_to: str) -> str:
@@ -855,7 +882,7 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
                 reaches[ch.name] = reach.status_text(data)
         return page(request, "check_channels.html", 400 if error else 200, msg=msg, error=error,
                     new=new, editing=editing, draft=draft, chans=chans, runs=runs, reaches=reaches,
-                    notices=notices, mail=mail)
+                    notices=notices, mail=mail, kinds=cdb.KINDS, proxy_kinds=cdb.PROXY_KINDS)
 
     @app.post("/checks/channels/{name}/reach")
     def reach_channel(name: str):
@@ -901,31 +928,38 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
 
     @app.post("/checks/channels")
     def add_channel(request: Request, title: str = Form(""), name: str = Form(""), address: str = Form(""),
-                    klass: str = Form("wired"), expect: str = Form("")):
+                    klass: str = Form("wired"), expect: str = Form(""), kind: str = Form("socks"),
+                    proxy_username: str = Form(""), proxy_password: str = Form("")):
         with cconn() as c:
             try:
                 if cdb.get_channel(c, name.strip()) is not None:     # до сверки выхода: она идёт до 30 с
                     raise ValueError(f"канал с именем «{name.strip()}» уже есть")
-                ch = new_socks_channel(egress_curl, title, name, address, klass, expect)
+                ch = new_proxy_channel(egress_curl, title, name, kind, address, klass, expect,
+                                       proxy_username, proxy_password)
                 cdb.add_channel(c, ch)
                 text = f"канал «{ch.title}» добавлен: выход {ch.expect}"
             except ValueError as e:
-                return channel_form(request, error=str(e), new=dict(title=title, name=name, address=address,
+                return channel_form(request, error=str(e), new=dict(title=title, name=name, kind=kind,
+                                                                    address=address.rpartition("@")[2],
                                                                     klass=klass, expect=expect))
         return back(_with_msg("checks/channels", text))
 
     @app.post("/checks/channels/{name}/edit")
     def edit_channel(request: Request, name: str, title: str = Form(""), kind: str = Form("socks"),
                      address: str = Form(""), klass: str = Form("wired"), expect: str = Form(""),
-                     note: str = Form(""), enabled: bool = Form(False), version: str = Form(...)):
+                     note: str = Form(""), enabled: bool = Form(False), version: str = Form(...),
+                     proxy_username: str = Form(""), proxy_password: str = Form(""),
+                     clear_proxy_auth: bool = Form(False)):
         with cconn() as c:
             current = cdb.get_channel(c, name)
             if current is None:
                 return back(_with_msg("checks/channels", "Канал удалён", error=True))
-            ch = cdb.Channel(name, title, kind, address, expect, klass, note=note,
+            ch = cdb.Channel(name, title, kind, address.rpartition("@")[2], expect, klass, note=note,
                              enabled=enabled, position=current.position)
             try:
-                cdb.upsert_channel(c, ch, version=version)
+                route = proxy_form_address(kind, address, proxy_username, proxy_password,
+                                           current=current, clear_auth=clear_proxy_auth)
+                cdb.upsert_channel(c, replace(ch, address=route), version=version)
             except ValueError as error:
                 if cdb.get_channel(c, name) != current or version != current.version:
                     return channel_form(request, error="Канал изменился. Откройте актуальные настройки.")

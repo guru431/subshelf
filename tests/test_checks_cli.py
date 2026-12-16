@@ -74,6 +74,19 @@ def test_channels_set_enables_with_expectation(home, seed_args):
     assert cli.main(["check", "channels", "set", "nope", "--enable"]) == 1
 
 
+def test_https_proxy_inventory_does_not_print_credentials(home, tmp_path, capsys):
+    inventory = tmp_path / "proxy.json"
+    address = "https://operator:secret%40proxy@proxy.example.org:8443"
+    inventory.write_text(json.dumps([dict(name="proxy", title="Proxy", kind="https", address=address,
+                                          expect="ip:192.0.2.10", klass="wired")]), encoding="utf-8")
+    assert cli.main(["check", "channels", "seed", "--inventory", str(inventory)]) == 0
+    with closing(cdb.connect(home.checks_db)) as c:
+        assert cdb.get_channel(c, "proxy").address == address
+    assert cli.main(["check", "channels", "list"]) == 0
+    output = capsys.readouterr().out
+    assert "proxy.example.org:8443" in output and "operator" not in output and "secret" not in output
+
+
 def test_channels_set_alerts_off_and_on(home, seed_args, capsys):
     cli.main(seed_args)
     assert cli.main(["check", "channels", "set", "backup", "--alerts", "off"]) == 0

@@ -359,6 +359,35 @@ def test_add_channel_with_given_expect_skips_egress(web, monkeypatch):
     assert curl.calls == [] and cdb.get_channel(c, "dacha").expect == "asn:AS12389"
 
 
+def test_https_proxy_auth_can_be_saved_replaced_and_cleared_without_echo(web):
+    client, _, c = web
+    add(client, kind="https", address="PROXY.example.org:8443", expect="ip:192.0.2.10",
+        proxy_username="operator-login", proxy_password="secret@proxy")
+    ch = cdb.get_channel(c, "dacha")
+    assert ch.address == "https://operator-login:secret%40proxy@proxy.example.org:8443"
+    html = client.get("/checks/channels").text
+    assert "proxy.example.org:8443" in html and "с авторизацией" in html
+    assert all(value not in html for value in ("operator-login", "secret@proxy", "secret%40proxy"))
+    edit = {"kind": "https", "title": "Дача", "address": "proxy.example.org:8443", "expect": ch.expect,
+            "version": ch.version, "enabled": "true"}
+    path = "/checks/channels/dacha/edit"
+    assert client.post(path, data=edit, follow_redirects=False).is_redirect
+    assert cdb.get_channel(c, ch.name).address == ch.address
+    wrong = client.post(path, data=dict(edit, address="other.example.org:8443"))
+    assert wrong.status_code == 400
+    assert "secret" not in wrong.text and cdb.get_channel(c, ch.name).address == ch.address
+    new = client.post(path, data=dict(edit, proxy_username="new-operator", proxy_password="new-secret"),
+                      follow_redirects=False)
+    assert new.is_redirect
+    updated = cdb.get_channel(c, ch.name)
+    assert updated.generation != ch.generation and updated.address.startswith("https://new-operator:new-secret@")
+    cleared = client.post(path, data=dict(edit, version=updated.version, clear_proxy_auth="true"),
+                          follow_redirects=False)
+    assert cleared.is_redirect
+    assert cdb.get_channel(c, ch.name).address == "https://proxy.example.org:8443"
+    assert "удалён" in post(client, "/checks/channels/dacha/delete", confirm="1")
+
+
 @pytest.mark.parametrize("form, error", [
     (dict(name="Dacha"), "имя"), (dict(name="a" * 21), "имя"), (dict(name="mts"), "уже есть"),
     (dict(title=" "), "название"), (dict(address="10.0.0.1"), "адрес"), (dict(address="10.0.0.1:0"), "адрес"),
@@ -389,7 +418,7 @@ def test_delete_channel_from_dashboard(web):
     assert cdb.get_channel(c, "mts") is not None
     assert post(client, "/checks/channels/mts/delete", confirm="1") == "канал «МТС» удалён"
     assert cdb.get_channel(c, "mts") is None and cdb.states(c) == {}
-    assert "только socks" in post(client, "/checks/channels/home/delete", confirm="1")
+    assert "только прокси" in post(client, "/checks/channels/home/delete", confirm="1")
     cells = jobs.cells_for(c, s, T0, channels=["site2"])
     selection = web_checks.slice_id({"site2": cdb.get_channel(c, "site2").generation},
                                     jobs.versions(s), cells, settings.probe(s))

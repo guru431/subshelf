@@ -140,7 +140,7 @@ def test_delete_socks_channel_with_everything_it_owns(conn):
 
 
 def test_delete_channel_refuses_direct_unknown_and_busy(conn):
-    with pytest.raises(ValueError, match="только socks"):
+    with pytest.raises(ValueError, match="только прокси"):
         cdb.delete_channel(conn, "home")
     with pytest.raises(ValueError, match="нет канала"):
         cdb.delete_channel(conn, "nope")

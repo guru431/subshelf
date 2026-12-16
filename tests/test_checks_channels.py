@@ -4,7 +4,8 @@ from unittest.mock import Mock
 import pytest
 
 from subs.checks.channels import (SocksError, check_egress, curl_route, expect_matches, fetch_subscription,
-                                  parse_egress, socks5_connect)
+                                  normalize_address, parse_egress, socks5_connect)
+from subs.checks.proxy import http_proxy
 
 IPINFO = json.dumps({"ip": "198.51.100.151", "org": "AS64496 MTS PJSC"})
 IPSB = json.dumps({"ip": "198.51.100.207", "asn": 64497, "asn_organization": "JSC ER-Telecom Holding"})
@@ -27,6 +28,31 @@ def test_curl_route():
     assert curl_route("socks", "192.0.2.20:43132") == ["--proxy", "socks5h://192.0.2.20:43132"]
     assert curl_route("bind", "192.0.2.21") == ["--interface", "192.0.2.21"]
     assert curl_route("direct", "") == []
+
+
+@pytest.mark.parametrize(("kind", "address"), [
+    ("http", "http://operator:p%40ss%3Aword@proxy.example.org:3128"),
+    ("https", "https://operator:p%40ss%3Aword@[2001:db8::8]:8443"),
+])
+def test_http_proxy_egress_and_subscription_use_proxy_credentials_on_stdin(kind, address):
+    curl = Curl([("ipinfo", (0, IPINFO, "", 0.1)), ("subscriptions.example.org", (0, "body", "", 0.1))])
+    assert check_egress(curl, kind, address, "ip:198.51.100.151").ok
+    assert fetch_subscription(curl, kind, address, "https://subscriptions.example.org/token", "Happ") == ("body", "")
+    for args, stdin in zip(curl.calls, curl.stdins):
+        assert "--proxytunnel" in args and args[args.index("--noproxy") + 1] == ""
+        assert not any("operator" in arg or "p%40ss" in arg for arg in args)
+        assert f'proxy = "{address}"' in stdin
+    assert http_proxy(kind, address).password == "p@ss:word"
+
+
+@pytest.mark.parametrize("address", [
+    "http://proxy.example.org", "proxy.example.org:0", "proxy.example.org/extra", "u:bad%0A@proxy.example.org",
+    "u%3Ax:pass@proxy.example.org", "user:pass@[invalid]:443",
+])
+def test_https_proxy_rejects_invalid_addresses_without_echoing_them(address):
+    with pytest.raises(ValueError) as error:
+        normalize_address("https", address)
+    assert address not in str(error.value)
 
 
 @pytest.mark.parametrize(("host", "encoded"), [

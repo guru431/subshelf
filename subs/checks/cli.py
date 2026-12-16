@@ -190,7 +190,7 @@ def _channels(cconn, args) -> int:
         return 0
     if args.channels_cmd == "list":
         for ch in cdb.list_channels(cconn):
-            print(f"{ch.name:8} {'вкл ' if ch.enabled else 'выкл'} {ch.kind:6} {ch.address:22} {ch.expect:22} "
+            print(f"{ch.name:8} {'вкл ' if ch.enabled else 'выкл'} {ch.kind:6} {ch.display_address:22} {ch.expect:22} "
                   f"{ch.klass:6} алерты={_alert_status(ch)}  {ch.title}")
         return 0
     ch = cdb.get_channel(cconn, args.name)

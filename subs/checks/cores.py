@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .parse import LinkSpec
+from .proxy import HTTP_KINDS, http_proxy
 
 
 @dataclass(frozen=True)
@@ -94,6 +95,17 @@ def xray_config(spec: LinkSpec, kind: str, address: str, port: int, user: str, p
         stream["sockopt"] = {"dialerProxy": "channel"}
         outbounds.append({"tag": "channel", "protocol": "socks",
                           "settings": {"servers": [{"address": host, "port": sport}]}})
+    elif kind in HTTP_KINDS:
+        endpoint = http_proxy(kind, address)
+        settings = {"address": endpoint.host, "port": endpoint.port}
+        if endpoint.username:
+            settings.update({"user": endpoint.username, "pass": endpoint.password})
+        channel = {"tag": "channel", "protocol": "http", "settings": settings}
+        if kind == "https":
+            channel["streamSettings"] = {
+                "security": "tls", "tlsSettings": {"serverName": endpoint.host, "alpn": ["http/1.1"]}}
+        stream["sockopt"] = {"dialerProxy": "channel"}
+        outbounds.append(channel)
     elif kind == "bind":
         proxy["sendThrough"] = address
     return {"log": {"loglevel": "warning"},
@@ -135,6 +147,15 @@ def singbox_config(spec: LinkSpec, kind: str, address: str, port: int, user: str
         proxy["detour"] = "channel"
         outbounds.append({"type": "socks", "tag": "channel", "server": host, "server_port": sport,
                           "version": "5"})
+    elif kind in HTTP_KINDS:
+        endpoint = http_proxy(kind, address)
+        channel = {"type": "http", "tag": "channel", "server": endpoint.host, "server_port": endpoint.port}
+        if endpoint.username:
+            channel.update(username=endpoint.username, password=endpoint.password)
+        if kind == "https":
+            channel["tls"] = {"enabled": True, "server_name": endpoint.host}
+        proxy["detour"] = "channel"
+        outbounds.append(channel)
     elif kind == "bind":
         proxy["inet4_bind_address"] = address
     return {"log": {"level": "warn"},

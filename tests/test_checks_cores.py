@@ -29,6 +29,24 @@ def sb(s, kind="direct", address=""):
     return singbox_config(s, kind, address, 20000, "u", "p")
 
 
+@pytest.mark.parametrize("kind", ["http", "https"])
+def test_http_proxy_detour_matches_both_core_formats(kind):
+    address = f"{kind}://operator:p%40ss@proxy.example.org:8443"
+    xray, xray_detour = xr(spec("tcp-tls"), kind, address)["outbounds"]
+    singbox, singbox_detour = sb(spec("tcp-tls"), kind, address)["outbounds"]
+    assert xray["streamSettings"]["sockopt"]["dialerProxy"] == singbox["detour"] == "channel"
+    assert xray_detour["protocol"] == singbox_detour["type"] == "http"
+    assert xray_detour["settings"] == {"address": "proxy.example.org", "port": 8443,
+                                     "user": "operator", "pass": "p@ss"}
+    assert (singbox_detour["server"], singbox_detour["server_port"],
+            singbox_detour["username"], singbox_detour["password"]) == ("proxy.example.org", 8443, "operator", "p@ss")
+    if kind == "https":
+        assert xray_detour["streamSettings"]["tlsSettings"]["serverName"] == "proxy.example.org"
+        assert singbox_detour["tls"] == {"enabled": True, "server_name": "proxy.example.org"}
+    else:
+        assert "streamSettings" not in xray_detour and "tls" not in singbox_detour
+
+
 def test_xray_tcp_tls_direct_exact():
     assert xr(spec("tcp-tls")) == {
         "log": {"loglevel": "warning"},

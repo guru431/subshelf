@@ -1,7 +1,11 @@
 {% extends "base.html" %}
 {% block title %}Каналы проверок{% endblock %}
 {% block heading %}Каналы проверок{% endblock %}
-{% block actions %}<a class="button" href="#direct-channel">{{ icon('plus') }}Прямой канал</a> <a class="button primary" href="#add-channel">{{ icon('plus') }}SOCKS-канал</a>{% endblock %}
+{% block actions %}<a class="button" href="#direct-channel">{{ icon('plus') }}Прямой канал</a> <a class="button primary" href="#add-channel">{{ icon('plus') }}Прокси-канал</a>{% endblock %}
+{% macro proxy_fields() %}
+<label>Логин HTTP(S)-прокси<input name="proxy_username" type="text" autocomplete="off"></label>
+<label>Пароль HTTP(S)-прокси<input name="proxy_password" type="password" autocomplete="new-password"></label>
+{% endmacro %}
 {% block body %}
 {% if msg %}<p class="msg" role="status">{{ msg }}</p>{% endif %}
 {% if error and not editing %}<p class="err" role="alert">{{ error }}</p>{% endif %}
@@ -13,7 +17,7 @@
 <div class="toolbar"><h2>{{ icon('channels') }}{{ ch.title }} <code>{{ ch.name }}</code></h2>
 <span class="pill{{ ' off' if not ch.enabled else '' }}">{{ "Включён" if ch.enabled else "Выключен" }}</span></div>
 <div class="fact"><span>Канал</span><strong>{{ ch.kind }} · {{ "мобильный" if ch.klass == "mobile" else "проводной" }}</strong></div>
-<div class="fact"><span>Адрес</span><strong>{{ ch.address or "без прокси" }}</strong></div>
+<div class="fact"><span>Адрес</span><strong>{{ ch.display_address or "без прокси" }}{% if ch.proxy_auth %} · с авторизацией{% endif %}</strong></div>
 <div class="fact"><span>Выход</span><strong>{{ ch.expect or "не задан" }}</strong></div>
 {% if ch.note %}<p class="muted">{{ ch.note }}</p>{% endif %}
 <p class="muted">{{ runs.get(ch.name, "ещё не проверялся") }} · {{ reaches[ch.name] }}</p>
@@ -29,12 +33,17 @@
 <input type="hidden" name="version" value="{{ ch.version }}">
 <div class="field-grid">
 <label>Название<input name="title" type="text" value="{{ values.title }}" required></label>
-<label>Вид <select name="kind">{% for kind in ['direct','socks','bind'] %}<option{% if values.kind == kind %} selected{% endif %}>{{ kind }}</option>{% endfor %}</select></label>
-<label>Адрес<input name="address" type="text" value="{{ values.address }}"></label>
+<label>Вид <select name="kind">{% for kind in kinds %}<option{% if values.kind == kind %} selected{% endif %}>{{ kind }}</option>{% endfor %}</select></label>
+<label>Адрес<input name="address" type="text" value="{{ draft.address if editing == ch.name else ch.display_address }}"></label>
 <label>Ожидаемый выход<input name="expect" type="text" value="{{ values.expect }}"></label>
 <label>Класс <select name="klass"><option value="wired"{% if values.klass == 'wired' %} selected{% endif %}>Проводной</option><option value="mobile"{% if values.klass == 'mobile' %} selected{% endif %}>Мобильный</option></select></label>
 <label>Заметка<input name="note" type="text" value="{{ values.note }}"></label>
+{{ proxy_fields() }}
 </div>
+{% if ch.proxy_auth %}
+<p class="muted">Пустые поля сохраняют авторизацию для текущего адреса.</p>
+<label><input type="checkbox" name="clear_proxy_auth" value="true"> Удалить авторизацию</label>
+{% endif %}
 <label><input type="checkbox" name="enabled" value="true"{% if values.enabled %} checked{% endif %}> Включён</label>
 <p><button class="primary">Сохранить</button></p></form>
 <form method="dialog"><button class="close-dialog" aria-label="Закрыть">{{ icon('close') }}</button></form></dialog>
@@ -46,7 +55,7 @@
 <button name="state" value="{{ 'on' if ch.alerts_off else 'off' }}">{{ 'Включить письма' if ch.alerts_off else 'Выключить письма' }}</button></form>
 <a href="{{ P }}/settings?preview_mail=1#mail">Предпросмотр сводки</a>
 </details>
-{% if ch.kind == "socks" %}<details><summary>Удаление канала</summary>
+{% if ch.kind in proxy_kinds %}<details><summary>Удаление канала</summary>
 <form method="post" action="{{ P }}/checks/channels/{{ ch.name }}/delete">
 <label><input type="checkbox" name="confirm" value="1" required>Удалить {{ ch.title }} с измерениями и отметками</label>
 <button class="danger">Удалить</button></form></details>{% endif %}
@@ -59,16 +68,18 @@
 <label>Имя<input name="name" placeholder="home"></label>
 <label>Ожидаемый выход<input name="expect" placeholder="ip:192.0.2.10 или asn:AS64496"></label>
 <button>Проверить выход и добавить канал</button></form></details>
-<div class="form-panel" id="add-channel"><h2>{{ icon('channels') }}Новый SOCKS-канал</h2>
+<div class="form-panel" id="add-channel"><h2>{{ icon('channels') }}Новый прокси-канал</h2>
 <form method="post" action="{{ P }}/checks/channels">
 <div class="field-grid">
 <label>Название<input type="text" name="title" value="{{ new.title if new else '' }}" required></label>
 <label>Имя<input type="text" name="name" value="{{ new.name if new else '' }}" pattern="[a-z0-9_\-]{1,20}" required></label>
-<label>Адрес SOCKS<input type="text" name="address" value="{{ new.address if new else '' }}" placeholder="proxy.example.org:1080" required></label>
+<label>Вид <select name="kind">{% for kind in proxy_kinds %}<option{% if new and new.kind == kind %} selected{% endif %}>{{ kind }}</option>{% endfor %}</select></label>
+<label>Адрес прокси<input type="text" name="address" value="{{ new.address if new else '' }}" placeholder="proxy.example.org:8080" required></label>
 <label>Класс <select name="klass"><option value="wired">Проводной</option><option value="mobile"{% if new and new.klass == 'mobile' %} selected{% endif %}>Мобильный</option></select></label>
 <label>Ожидаемый выход<input type="text" name="expect" value="{{ new.expect if new else '' }}" placeholder="ip:192.0.2.10 или asn:AS64496"></label>
+{{ proxy_fields() }}
 </div>
-<p class="muted">Если выход пуст, Subshelf проверит его через этот SOCKS. Для мобильного канала он сохранит AS, для проводного — IP.</p>
+<p class="muted">Если выход пуст, Subshelf определит его через прокси и сохранит AS для мобильного канала или IP для проводного.</p>
 <button class="primary">Добавить канал</button>
 </form></div>
 {% endblock %}

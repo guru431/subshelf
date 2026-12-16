@@ -17,8 +17,10 @@ from typing import Callable
 from ..model import snapshot_from_json
 from ..publish import write_atomic
 from ..transports import TRANSPORTS
+from .channels import curl_proxy_config, curl_route
 from .cores import BY_CLIENT, build_config
 from .proc import CoreNotReady, SubprocessExec, curl_config, ready_core
+from .proxy import HTTP_KINDS, authority
 
 MAX_NAMES = 20
 SCOPES = ("ru", "foreign", "all")
@@ -127,16 +129,19 @@ def _num(text: str) -> int:
 def dpi_route(kind: str, address: str) -> list[str]:
     """Как channels.curl_route, но socks5, а не socks5h: адрес сервера задаёт --resolve, а при socks5h имя
     резолвил бы хост канала и --resolve не действовал бы."""
-    if kind == "socks":
-        return ["--proxy", f"socks5://{address}"]
-    if kind == "bind":
-        return ["--interface", address]
-    return []
+    return curl_route(kind, address, remote_dns=False)
 
 
-def handshake_args(route: list[str], name: str, ip: str) -> list[str]:
+def handshake_args(route: list[str], name: str, ip: str, *, connect_to=False) -> list[str]:
     return ["-k", "-sS", "--http2", "-o", "/dev/null", "-w", "%{http_code} %{size_download}", "--max-time", "8",
-            "--resolve", f"{name}:443:{ip}", *route, f"https://{name}/x0"]
+            *dpi_destination(name, ip, connect_to), *route, f"https://{name}/x0"]
+
+
+def dpi_destination(name: str, ip: str, connect_to: bool) -> list[str]:
+    # Для HTTP CONNECT адрес назначения должен увидеть прокси. SNI и Host остаются именем из URL.
+    if connect_to:
+        return ["--connect-to", f"{name}:443:{authority(ip, 443)}"]
+    return ["--resolve", f"{name}:443:{ip}"]
 
 
 def classify_handshake(rc: int, err: str, secs: float) -> NameResult | None:
@@ -151,10 +156,11 @@ def classify_handshake(rc: int, err: str, secs: float) -> NameResult | None:
     return NameResult("reset", f"рукопожатие оборвано: {why}", t)
 
 
-def volume_config(name: str, ip: str, n: int) -> str:
+def volume_config(name: str, ip: str, n: int, *, connect_to=False) -> str:
     """Конфиг curl -K: n запросов подряд в одном вызове — curl ведёт их по одному соединению (h2 или
     keep-alive). Не --parallel: на HTTP/1.1 это десятки TLS и заморозка ТСПУ по числу соединений."""
-    lines = [f'resolve = "{name}:443:{ip}"']
+    option, value = dpi_destination(name, ip, connect_to)
+    lines = [f'{option[2:]} = "{value}"']
     for i in range(1, n + 1):
         lines += [f'url = "https://{name}/x{i}"', 'output = "/dev/null"']
     return "\n".join(lines) + "\n"
@@ -191,7 +197,9 @@ def classify_volume(rc: int, out: str, err: str, n: int, secs: float) -> NameRes
 def run_dpi(curl, kind: str, address: str, name: str, ip: str) -> NameResult:
     """Путь «имя → адрес сервера» через канал: рукопожатие, затем объём в одном соединении."""
     route = dpi_route(kind, address)
-    rc, out, err, secs = curl(handshake_args(route, name, ip), 15)
+    config = curl_proxy_config(kind, address)
+    connect_to = kind in HTTP_KINDS
+    rc, out, err, secs = curl(handshake_args(route, name, ip, connect_to=connect_to), 15, config)
     bad = classify_handshake(rc, err, secs)
     if bad is not None:
         return bad
@@ -204,7 +212,8 @@ def run_dpi(curl, kind: str, address: str, name: str, ip: str) -> NameResult:
         return NameResult("skipped", f"Недостаточно данных: {size} байт × {n} запросов ниже порога",
                           {"handshake": round(secs, 2)})
     # потолок процесса — по числу запросов: 150 подряд по мобильному каналу идут десятки секунд
-    rc2, out2, err2, secs2 = curl(volume_args(route), 30 + n * 0.5, volume_config(name, ip, n))
+    rc2, out2, err2, secs2 = curl(volume_args(route), 30 + n * 0.5,
+                                config + volume_config(name, ip, n, connect_to=connect_to))
     res = classify_volume(rc2, out2, err2, n, secs2)
     res.timings["handshake"] = round(secs, 2)
     return res

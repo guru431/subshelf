@@ -1,7 +1,16 @@
 import json
 import socket
+import ssl
 import threading
 import time
+from datetime import datetime, timezone
+from ipaddress import ip_address
+
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 from subs.checks.reach import (CONTROLS, Reach, Target, probe_all, report, summary, targets, tls_probe,
                                verdict, write_status)
@@ -133,6 +142,71 @@ def test_tls_probe_reports_socks_refusal_and_hung_proxy():
     t0 = time.monotonic()
     r = tls_probe("socks", socks_server(hang=True), "vtt.es02.nodes.example.org", 443, timeout=0.4)
     assert not r.ok and "не открылось" in r.detail and time.monotonic() - t0 < 2
+
+
+@pytest.fixture
+def proxy_tls(tmp_path):
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "proxy.example.org")])
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(1).not_valid_before(datetime(2024, 1, 1, tzinfo=timezone.utc))
+            .not_valid_after(datetime(2100, 1, 1, tzinfo=timezone.utc))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip_address("127.0.0.1"))]), False)
+            .sign(key, hashes.SHA256()))
+    certfile, keyfile = tmp_path / "proxy.pem", tmp_path / "proxy.key"
+    certfile.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    keyfile.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                          serialization.NoEncryption()))
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(certfile, keyfile)
+    return server, ssl.create_default_context(cafile=str(certfile))
+
+
+@pytest.mark.parametrize(("kind", "reply", "trusted"), [
+    ("http", 200, True), ("https", 200, True), ("http", 407, True), ("https", 200, False),
+])
+def test_tls_probe_through_http_connect(kind, reply, trusted, proxy_tls, monkeypatch):
+    server, client = proxy_tls
+    if kind == "https" and trusted:
+        monkeypatch.setattr(ssl, "create_default_context", lambda: client)
+    captured = {}
+
+    def serve(listener):
+        conn, _ = listener.accept()
+        with conn:
+            conn.settimeout(0.75)
+            try:
+                proxy_socket = server.wrap_socket(conn, server_side=True) if kind == "https" else conn
+            except OSError:
+                if trusted:
+                    raise
+                return
+            with proxy_socket, proxy_socket.makefile("rb") as request:
+                captured["connect"] = request.readline().strip()
+                headers = {}
+                for line in iter(request.readline, b"\r\n"):
+                    if not line:
+                        return
+                    key, _, value = line.partition(b":")
+                    headers[key.lower()] = value.strip()
+                captured["authorization"] = headers.get(b"proxy-authorization")
+                proxy_socket.sendall(f"HTTP/1.1 {reply} Proxy\r\n\r\n".encode())
+                if reply == 200:
+                    captured["hello"] = request.read(1)
+                    proxy_socket.sendall(b"\x15\x03\x03\x00\x02\x02\x28")
+
+    host, port, listener = _server(serve)
+    with listener:
+        result = tls_probe(kind, f"user:p%40ss@{host}:{port}", "target.example.org", 443, timeout=0.6)
+    if not trusted:
+        assert not result.ok and result.issue == "connect" and captured == {}
+        return
+    assert captured["connect"] == b"CONNECT target.example.org:443 HTTP/1.1"
+    assert captured["authorization"] == b"Basic dXNlcjpwQHNz"
+    if reply == 200:
+        assert result.ok and captured["hello"] == b"\x16"
+    else:
+        assert not result.ok and result.issue == "connect" and "407" in result.detail
 
 
 def test_summary_counts_only_servers():

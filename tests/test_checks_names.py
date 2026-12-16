@@ -80,13 +80,13 @@ def test_pair_cost():
 
 
 def fake_curl(handshake=(0, "404 280", ""), volume=None, calls=None):
-    """Рукопожатие — вызов без stdin; объём — с конфигом -K на stdin (по url = … на запрос)."""
+    """Объём — с конфигом -K на stdin (по url = … на запрос)."""
     def curl(args, timeout, stdin=""):
         if calls is not None:
             calls.append((args, stdin))
-        if not stdin:
-            return (*handshake, 0.2)
         n = stdin.count("url = ")
+        if not n:
+            return (*handshake, 0.2)
         if volume is not None:
             return (*volume(n), 3.0)
         return 0, "404 280 1\n" + "404 280 0\n" * (n - 1), "", 3.0
@@ -103,6 +103,20 @@ def test_run_dpi_ok_one_connection_socks5_and_resolve():
     assert conf.count("url = ") == math.ceil(48 * 1024 / 280) + 1
     assert 'resolve = "strm.yandex.ru:443:198.51.100.108"' in conf
     assert "--parallel" not in vol and "-Z" not in vol and "socks5://192.0.2.24:34032" in vol
+
+
+def test_run_dpi_pins_connect_target_for_https_proxy():
+    calls = []
+    address = "https://operator:p%40ss@proxy.example.org:8443"
+    result = names.run_dpi(fake_curl(calls=calls), "https", address, "target.example.org", "192.0.2.10")
+    assert result.status == "ok"
+    (hs, hs_conf), (vol, vol_conf) = calls
+    target = "target.example.org:443:192.0.2.10:443"
+    assert hs[hs.index("--connect-to") + 1] == target
+    assert hs[-1] == "https://target.example.org/x0"
+    assert f'connect-to = "{target}"' in vol_conf and 'url = "https://target.example.org/x1"' in vol_conf
+    assert f'proxy = "{address}"' in hs_conf and f'proxy = "{address}"' in vol_conf
+    assert all("p%40ss" not in arg for arg in hs + vol)
 
 
 @pytest.mark.parametrize("rc,status", [(28, "blocked"), (35, "reset"), (56, "reset"), (7, "skipped"),

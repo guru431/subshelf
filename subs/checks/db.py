@@ -8,9 +8,11 @@ import json
 import re
 import sqlite3
 from contextlib import closing, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
+
+from .proxy import HTTP_KINDS, http_proxy
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS channels (
@@ -193,7 +195,8 @@ CREATE INDEX IF NOT EXISTS name_cells_test ON name_cells (test_id);
 """
 
 Cell = tuple[str, str, str, str]  # канал, клиент, сервер, транспорт
-KINDS = ("direct", "socks", "bind")
+PROXY_KINDS = ("socks", *HTTP_KINDS)
+KINDS = ("direct", *PROXY_KINDS, "bind")
 KLASSES = ("wired", "mobile")
 MARK_KINDS = ("block", "mute")
 CHANNEL_FIELDS = {"title", "kind", "address", "expect", "klass", "note", "enabled", "position",
@@ -228,8 +231,8 @@ _WHERE_CELL = "channel=? AND client=? AND server=? AND transport=?"
 class Channel:
     name: str
     title: str
-    kind: str       # direct | socks | bind
-    address: str    # socks: host:port Dante; bind: адрес-источник; direct: ""
+    kind: str       # direct | socks | http | https | bind
+    address: str = field(repr=False)   # SOCKS: хост:порт, HTTP(S): URL, bind: IP, direct: ""
     expect: str     # ip:<адрес> | asn:AS<номер>
     klass: str      # wired | mobile
     note: str = ""
@@ -245,6 +248,16 @@ class Channel:
     @property
     def version(self):
         return hashlib.sha256(json.dumps([self.generation, _ch_values(self)]).encode()).hexdigest()
+
+    @property
+    def display_address(self) -> str:
+        if self.kind in HTTP_KINDS:
+            return http_proxy(self.kind, self.address).endpoint
+        return self.address
+
+    @property
+    def proxy_auth(self) -> bool:
+        return self.kind in HTTP_KINDS and bool(http_proxy(self.kind, self.address).username)
 
 
 @dataclass
@@ -416,15 +429,15 @@ def add_channel(conn, ch: Channel) -> None:
 
 
 def delete_channel(conn, name: str, *, clear_status=None) -> None:
-    """Удалить socks-канал со всем, что к нему относится; отправленные письма остаются историей.
+    """Удалить прокси-канал со всем, что к нему относится; отправленные письма остаются историей.
     Канал с ячейками в очереди или в работе не удаляется: исполнитель записал бы результаты в никуда."""
     with conn:
         conn.execute("BEGIN IMMEDIATE")          # проверка и удаление — без окна для take_cells исполнителя
         ch = get_channel(conn, name)
         if ch is None:
             raise ValueError(f"нет канала {name}")
-        if ch.kind != "socks":
-            raise ValueError("из дашборда удаляются только socks-каналы")
+        if ch.kind not in PROXY_KINDS:
+            raise ValueError("из дашборда удаляются только прокси-каналы")
         for table in ("job_cells", "name_cells"):
             if conn.execute(f"SELECT 1 FROM {table} WHERE channel=? AND state IN ('queued', 'running') LIMIT 1",
                             (name,)).fetchone():

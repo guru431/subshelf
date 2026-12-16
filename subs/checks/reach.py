@@ -14,7 +14,8 @@ from typing import Callable, Iterable
 from ..publish import write_atomic
 from ..model import snapshot_from_json
 from ..transports import BY_KEY
-from .channels import SocksError, socks5_connect, socks_address
+from .channels import SocksError, http_connect, socks5_connect, socks_address
+from .proxy import HTTP_KINDS, http_proxy
 from .runner import Stage
 
 PORT = 443          # у всех наших серверов на 443 стоит SSLH, он же точка входа всех транспортов
@@ -84,6 +85,20 @@ def _connect(kind: str, address: str, host: str, port: int, timeout: float) -> s
             s.close()                   # отказ или молчание прокси: сокет не висит до сборщика мусора
             raise
         return s
+    if kind in HTTP_KINDS:
+        proxy = http_proxy(kind, address)
+        try:
+            s = socket.create_connection((proxy.host, proxy.port), timeout)
+        except socket.gaierror as error:
+            raise OSError(f"имя прокси {proxy.host} не резолвится: {error}") from error
+        try:
+            if kind == "https":
+                s = ssl.create_default_context().wrap_socket(s, server_hostname=proxy.host)
+            http_connect(s, proxy, host, port)
+        except BaseException:
+            s.close()
+            raise
+        return s
     source = (address, 0) if kind == "bind" else None
     s = socket.create_connection((host, port), timeout, source_address=source)
     s.settimeout(timeout)
@@ -96,6 +111,37 @@ def _is_ip(host: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _tls_over_tls(sock: socket.socket, ctx: ssl.SSLContext, name: str | None, timeout: float) -> None:
+    """Рукопожатие с целью внутри уже шифрованного туннеля HTTPS-прокси."""
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    tls = ctx.wrap_bio(incoming, outgoing, server_hostname=name)
+    deadline = time.monotonic() + timeout
+    while True:
+        done = False
+        try:
+            tls.do_handshake()
+        except ssl.SSLWantReadError:
+            pass
+        else:
+            done = True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        sock.settimeout(remaining)
+        try:
+            pending = outgoing.read()
+            if pending:
+                sock.sendall(pending)
+            if done:
+                return
+            data = sock.recv(16384)
+        except ssl.SSLError as error:
+            raise OSError(f"TLS до прокси: {error.reason or error}") from error
+        if not data:
+            raise ssl.SSLEOFError("туннель закрыт до ответа цели")
+        incoming.write(data)
 
 
 def tls_probe(kind: str, address: str, host: str, port: int, timeout: float = TIMEOUT) -> Stage:
@@ -117,8 +163,12 @@ def tls_probe(kind: str, address: str, host: str, port: int, timeout: float = TI
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False                       # проверяем путь, а не сертификат
         ctx.verify_mode = ssl.CERT_NONE
-        with ctx.wrap_socket(sock, server_hostname=None if _is_ip(host) else host):
-            pass
+        name = None if _is_ip(host) else host
+        if kind == "https":
+            _tls_over_tls(sock, ctx, name, timeout)
+        else:
+            with ctx.wrap_socket(sock, server_hostname=name):
+                pass
     except TimeoutError:
         return Stage(False, time.monotonic() - t0, "таймаут ответа на ClientHello", "timeout")
     except ssl.SSLError as e:

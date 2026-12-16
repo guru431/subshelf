@@ -6,7 +6,7 @@ Subshelf is a self-hosted subscription manager for VPN setups using 3x-ui. Share
 - Serve subscriptions for Happ and other Base64 clients, with a NekoBox variant selected by User-Agent.
 - Import external subscriptions into separate groups. Subshelf imports supported node links and discards provider routing directives.
 - Preserve a complete previous publication during qualifying temporary failures and export active URLs and QR codes. The [publication rules](docs/deployment.md#publication-results) describe when old files are removed.
-- Check subscriptions from direct, SOCKS or source-bound connections using Xray and sing-box.
+- Check subscriptions from direct, SOCKS, HTTP(S) CONNECT or source-bound connections using Xray and sing-box.
 
 ## Quick start
 

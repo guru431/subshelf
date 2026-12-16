@@ -1,6 +1,8 @@
-"""Канал: самопроверка выхода, подписка через канал, вход в SOCKS5 канала (проба сети — reach.tls_probe)."""
+"""Канал: самопроверка выхода, подписка через канал и туннель для пробы сети."""
 from __future__ import annotations
 
+import base64
+import http.client
 import ipaddress
 import json
 import re
@@ -9,6 +11,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .proc import curl_config
+from .proxy import HTTP_KINDS, HTTPProxy, authority, http_proxy
 
 Curl = Callable[..., tuple[int, str, str, float]]   # (args, timeout, stdin="") — как Exec.curl
 EGRESS_URLS = ("https://ipinfo.io/json", "https://api.ip.sb/geoip")
@@ -34,12 +37,20 @@ class SocksError(Exception):
     pass
 
 
-def curl_route(kind: str, address: str) -> list[str]:
+def curl_route(kind: str, address: str, *, remote_dns: bool = True) -> list[str]:
     if kind == "socks":
-        return ["--proxy", f"socks5h://{address}"]  # имя резолвит хост канала — как у человека в той сети
+        scheme = "socks5h" if remote_dns else "socks5"
+        return ["--proxy", f"{scheme}://{address}"]
+    if kind in HTTP_KINDS:
+        return ["--noproxy", "", "--proxytunnel", "--proxy-basic"]
     if kind == "bind":
         return ["--interface", address]
     return []
+
+
+def curl_proxy_config(kind: str, address: str) -> str:
+    # URI экранирует логин и пароль, конфиг передаёт его через stdin.
+    return curl_config({"proxy": http_proxy(kind, address).url}) if kind in HTTP_KINDS else ""
 
 
 def expect_matches(expect: str, ip: str, asn: str) -> bool:
@@ -87,6 +98,8 @@ def normalize_address(kind: str, address: str) -> str:
     if kind == "socks":
         host, port = socks_address(address)
         return f"[{host}]:{port}" if ":" in host else f"{host.lower()}:{port}"
+    if kind in HTTP_KINDS:
+        return http_proxy(kind, address).url
     if kind == "bind":
         return str(ipaddress.ip_address(address))
     if address:
@@ -106,11 +119,12 @@ def parse_egress(body: str) -> tuple[str, str, str]:
     return ip, asn, org
 
 
-def _ask(curl: Curl, route: list[str], urls, errors: list[str], *, need_asn=False, same_ip="") -> tuple[str, str, str] | None:
+def _ask(curl: Curl, route: list[str], urls, errors: list[str], *, config="", need_asn=False,
+         same_ip="") -> tuple[str, str, str] | None:
     """Первый сервис, ответивший адресом: (ip, asn, org)."""
     partial = None
     for url in urls:
-        rc, out, err, _ = curl(["-sS", "--fail", "--max-time", "10", *route, url], 15)
+        rc, out, err, _ = curl(["-sS", "--fail", "--max-time", "10", *route, url], 15, config)
         if rc != 0:
             errors.append(f"{url}: curl rc={rc} {err.strip()}")
             continue
@@ -134,8 +148,8 @@ def _ask(curl: Curl, route: list[str], urls, errors: list[str], *, need_asn=Fals
     return partial
 
 
-def _zone_ip(curl: Curl, route: list[str], errors: list[str]) -> str:
-    rc, out, err, _ = curl(["-sS", "--fail", "--max-time", "10", *route, ZONE_IP_URL], 15)
+def _zone_ip(curl: Curl, route: list[str], errors: list[str], config: str) -> str:
+    rc, out, err, _ = curl(["-sS", "--fail", "--max-time", "10", *route, ZONE_IP_URL], 15, config)
     if rc != 0:
         errors.append(f"{ZONE_IP_URL}: curl rc={rc} {err.strip()}")
         return ""
@@ -157,10 +171,11 @@ def check_egress(curl: Curl, kind: str, address: str, expect: str) -> Egress:
             return Egress(False, detail=str(error))
     errors: list[str] = []
     route = curl_route(kind, address)
+    config = curl_proxy_config(kind, address)
     need_asn = expect.startswith("asn:")
-    found = _ask(curl, route, EGRESS_URLS, errors, need_asn=need_asn)
+    found = _ask(curl, route, EGRESS_URLS, errors, config=config, need_asn=need_asn)
     if found is None:
-        ip = _zone_ip(curl, route, errors)
+        ip = _zone_ip(curl, route, errors, config)
         if not ip:
             return Egress(False, detail="; ".join(errors))
         found = ip, "", ""
@@ -181,12 +196,33 @@ def check_egress(curl: Curl, kind: str, address: str, expect: str) -> Egress:
 
 
 def fetch_subscription(curl: Curl, kind: str, address: str, url: str, user_agent: str) -> tuple[str | None, str]:
-    # URL с токеном и User-Agent — в конфиге на stdin, не в argv; адрес канала секретом не является
+    config = curl_proxy_config(kind, address) + curl_config({"url": url, "user-agent": user_agent})
     rc, out, err, _ = curl(["-sS", "--fail", "--max-time", "20", *curl_route(kind, address)], 25,
-                           curl_config({"url": url, "user-agent": user_agent}))
+                           config)
     if rc == 0 and out.strip():
         return out, ""
     return None, f"curl rc={rc} {err.strip()}".strip()
+
+
+def http_connect(sock: socket.socket, proxy: HTTPProxy, host: str, port: int) -> None:
+    target = authority(host.strip("[]").encode("idna").decode("ascii"), port)
+    if not re.fullmatch(r"[A-Za-z0-9.:[\]%-]+", target):
+        raise OSError("CONNECT: неверный адрес цели")
+    request = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
+    if proxy.username:
+        credentials = f"{proxy.username}:{proxy.password}".encode()
+        request += f"Proxy-Authorization: Basic {base64.b64encode(credentials).decode('ascii')}\r\n"
+    sock.sendall((request + "\r\n").encode("ascii"))
+    try:
+        with http.client.HTTPResponse(sock, method="CONNECT") as response:
+            response.begin()
+            status = response.status
+    except http.client.HTTPException:
+        raise OSError("CONNECT: некорректный ответ прокси") from None
+    if status == 407:
+        raise OSError("CONNECT: прокси требует действительный логин и пароль (HTTP 407)")
+    if not 200 <= status < 300:
+        raise OSError(f"CONNECT: прокси отклонил туннель (HTTP {status})")
 
 
 def _recv(s: socket.socket, n: int) -> bytes:
