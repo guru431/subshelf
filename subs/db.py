@@ -12,7 +12,7 @@ from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .external import source_url
+from .external import node_addresses, source_url
 from .model import client_id
 from .transports import BY_KEY, GROUP_PREFIX, TRANSPORTS, client_email
 
@@ -29,6 +29,10 @@ CREATE TABLE IF NOT EXISTS servers (
     snapshot_at TEXT,
     last_error TEXT,
     last_try_at TEXT
+);
+CREATE TABLE IF NOT EXISTS server_titles (
+    name TEXT PRIMARY KEY REFERENCES servers(name) ON DELETE CASCADE,
+    title TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS groups (
     slug TEXT PRIMARY KEY,
@@ -62,6 +66,10 @@ CREATE TABLE IF NOT EXISTS external_imports (
     added INTEGER NOT NULL,
     removed INTEGER NOT NULL,
     retained INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS external_import_nodes (
+    slug TEXT PRIMARY KEY REFERENCES external_imports(slug) ON DELETE CASCADE,
+    nodes TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pending_deletes (
@@ -223,11 +231,16 @@ class Server:
     last_error: str | None = None
     last_try_at: str | None = None
     revision: int = 0
+    title: str | None = None
+
+    @property
+    def display_name(self) -> str:
+        return self.title or self.name
 
     @property
     def version(self):
         return fingerprint(json.dumps([self.name, self.panel_url, self.revision, self.domain,
-                                       self.country, self.enabled, self.position]))
+                                       self.country, self.enabled, self.position, self.title]))
 
 
 @dataclass
@@ -403,8 +416,9 @@ def _group(row: sqlite3.Row, server_order: dict[str, int]) -> Group:
 
 # --- серверы ---------------------------------------------------------------
 
-SERVER_SELECT = ("SELECT s.*, COALESCE(r.revision, 0) AS revision FROM servers AS s "
-                 "LEFT JOIN server_connection_revisions AS r USING (name)")
+SERVER_SELECT = ("SELECT s.*, COALESCE(r.revision, 0) AS revision, t.title FROM servers AS s "
+                 "LEFT JOIN server_connection_revisions AS r USING (name) "
+                 "LEFT JOIN server_titles AS t USING (name)")
 
 
 def normalize_domain(domain: str) -> str:
@@ -467,6 +481,9 @@ def detach_version(groups):
 
 def upsert_server(conn, s: Server, *, version=None) -> None:
     validate_server_name(s.name)
+    title = s.title.strip() if s.title is not None else None
+    if title and (len(title) > 80 or any(ord(c) < 32 for c in title)):
+        raise ValueError("Название сервера должно занимать не более 80 символов и помещаться в одну строку")
     with write_transaction(conn):
         domain = check_domain(conn, s.name, s.domain)
         current = get_server(conn, s.name)
@@ -485,6 +502,11 @@ def upsert_server(conn, s: Server, *, version=None) -> None:
                  enabled=excluded.enabled, position=excluded.position""",
             (s.name, s.panel_url, s.api_token, domain, s.country,
              int(s.enabled), s.position))
+        if title:
+            conn.execute("INSERT INTO server_titles VALUES (?,?) ON CONFLICT(name) DO UPDATE SET title=excluded.title",
+                         (s.name, title))
+        elif title == "":
+            conn.execute("DELETE FROM server_titles WHERE name=?", (s.name,))
 
 
 def save_snapshot(conn, name: str, snapshot_json: str, at: str, *, revision: int | None = None) -> bool:
@@ -727,6 +749,10 @@ def record_external_import(conn, slug: str, links: set[str], timestamp: str, *, 
         (slug, json.dumps(sorted(links)), timestamp,
          len(links - previous), len(previous - links), len(links & previous)),
     )
+    if rows is not None:
+        conn.execute("INSERT INTO external_import_nodes VALUES (?,?) "
+                     "ON CONFLICT(slug) DO UPDATE SET nodes=excluded.nodes",
+                     (slug, json.dumps(node_addresses(rows))))
     latest = conn.execute(
         """INSERT INTO external_import_history
            (slug, imported_at, unique_count, lines, rejected, formats, added, removed, retained)
@@ -749,6 +775,11 @@ def record_external_import(conn, slug: str, links: set[str], timestamp: str, *, 
 def import_comparison(conn, slug):
     row = conn.execute("SELECT * FROM import_comparison WHERE slug=?", (slug,)).fetchone()
     return dict(row) if row else {}
+
+
+def external_import_nodes(conn, slug):
+    row = conn.execute("SELECT nodes FROM external_import_nodes WHERE slug=?", (slug,)).fetchone()
+    return json.loads(row["nodes"]) if row else None
 
 
 def external_import_history(conn, slug: str) -> list[dict]:

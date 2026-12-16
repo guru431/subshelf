@@ -1,7 +1,9 @@
+import base64
 import json
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from html import escape
 
 import png
 import pytest
@@ -10,10 +12,13 @@ from fastapi.testclient import TestClient
 
 from conftest import basic
 from factory import server_inbounds
-from subs import db
+from subs import db, external
 from subs.checks import db as cdb
 from subs.config import Config
-from subs.transports import TRANSPORTS
+from subs.export import qr_png
+from subs.model import parse_inbounds, snapshot_to_json
+from subs.publish import render_body
+from subs.transports import TRANSPORTS, client_email
 from subs.web.app import create_app
 
 T0 = "2026-09-29T12:00:00"
@@ -190,6 +195,42 @@ def test_external_group_form_lifecycle(web, tmp_path):
     assert triggered == [1] * 6
 
 
+def test_external_section_displays_imported_addresses_without_credentials(web, tmp_path):
+    client, conn, _ = web
+    client.post("/groups/new", data=FORM)
+    group = db.create_group(conn, "source", "Внешняя", [], [], "", T0,
+                            upstream="https://provider.example/private-token")
+    listing = client.get("/external")
+    assert listing.status_code == 200
+    assert '/subs/external/source' in listing.text and '/subs/groups/source' in listing.text
+    assert 'Семья' not in listing.text and 'private-token' not in listing.text
+    assert client.get("/external/family").status_code == 404
+    assert "Источник ещё не импортирован" in client.get("/external/source").text
+
+    vmess = base64.b64encode(b'{"add":"vmess.example","port":"8443","id":"other-secret"}').decode()
+    links = ["trojan://node-secret@node.example:443#Label", "vmess://" + vmess]
+    pub = tmp_path / "pub"
+    pub.mkdir()
+    (pub / group.token).write_text(render_body(links), encoding="utf-8")
+    with conn:
+        db.set_group_status(conn, group.slug, "published 2/2", T0)
+    legacy = client.get("/external/source")
+    assert legacy.headers["Cache-Control"] == "no-store"
+    assert all(detail in legacy.text for detail in ("node.example", "TROJAN", "vmess.example", "8443", "VMESS"))
+    assert all(secret not in legacy.text for secret in (vmess, "node-secret", "private-token"))
+
+    with conn:
+        db.record_external_import(conn, group.slug, external.node_fingerprints(links), T0, rows=links)
+    client.post("/groups/source/toggle", data={"version": group.version, "enabled": "0"})
+    assert "vmess.example" in client.get("/external/source").text and not (pub / group.token).exists()
+    current = db.get_group(conn, group.slug)
+    response = client.post("/groups/source", data={"version": current.version, "title": "Новый источник",
+                                                  "source_url": "https://next.example/sub"}, follow_redirects=False)
+    assert response.headers["location"] == "/subs/external/source?saved=1"
+    detail = client.get("/external/source").text
+    assert "Новый источник" in detail and "next.example" in detail and "vmess.example" not in detail
+
+
 def test_dashboard_at_domain_root_without_prefix(tmp_path, web_auth):
     """Прод с 2026-10-21: дашборд — корень dashboard.example.org (SUBS_ROOT_PATH не задан), ссылки без //."""
     cfg = replace(make_cfg(tmp_path, web_auth[0]), root_path="")
@@ -343,6 +384,53 @@ def test_server_check_saves_snapshot(web):
     c, conn, _ = web
     r = c.post("/servers/pl01/check", follow_redirects=False)
     assert r.status_code == 303 and db.get_server(conn, "pl01").snapshot
+
+
+def test_server_title_is_editable_without_changing_group_membership_or_snapshot(web):
+    client, conn, triggered = web
+    client.post("/groups/new", data=FORM)
+    client.post("/servers/pl01/check")
+    server = db.get_server(conn, "pl01")
+    triggered.clear()
+    form = {"version": server.version, "enabled": "1", "country": server.country, "title": "Варшава <1>"}
+    assert client.post("/servers/pl01", data=form, follow_redirects=False).status_code == 303
+    renamed = db.get_server(conn, "pl01")
+    assert renamed.display_name == "Варшава <1>" and renamed.snapshot == server.snapshot
+    assert renamed.revision == server.revision and db.get_group(conn, "family").servers == FORM["servers"]
+    assert not triggered and not db.pending_deletes(conn)
+    for path in ("/servers", "/groups/family", "/"):
+        assert "Варшава &lt;1&gt;" in client.get(path).text
+    assert client.post("/servers/pl01", data=form).status_code == 409
+    assert client.post("/servers/pl01", data={**form, "version": renamed.version, "title": ""},
+                       follow_redirects=False).status_code == 303
+    assert db.get_server(conn, "pl01").display_name == "pl01"
+
+
+def test_server_protocol_qr_encodes_only_the_selected_connection(web):
+    client, conn, _ = web
+    client.post("/groups/new", data=FORM)
+    group = db.get_group(conn, "family")
+    transports = ("tcp-reality", "ws", "grpc-tls")
+    clients = {key: [(client_email(group.slug, key), group.uuid), ("unmanaged", "unmanaged-secret")]
+               for key in transports}
+    db.save_snapshot(conn, "pl01", snapshot_to_json(parse_inbounds(server_inbounds(clients))), T0)
+    panel = client.get("/servers")
+    assert panel.headers["Cache-Control"] == "no-store"
+    assert all(f"VLESS · {transport.label}" in panel.text for transport in TRANSPORTS)
+    assert "unmanaged-secret" not in panel.text and "/protocols/grpc-tls/family/" not in panel.text
+    link = (f"vless://{group.uuid}@xr.pl01.nodes.example.org:443/?type=ws&path=%2Fvless-ws-vpn"
+            "&security=tls&fp=firefox#%F0%9F%87%B5%F0%9F%87%B1%20pl01%20%C2%B7%20WS")
+    version = db.fingerprint(link)
+    path = "/servers/pl01/protocols/ws/family/qr.png"
+    assert escape(link) in panel.text and f'{path}?version={version}' in panel.text
+    response = client.get(path, params={"version": version})
+    assert response.content == qr_png(link)
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Content-Disposition"] == 'attachment; filename="subs-pl01-ws-family.png"'
+    assert client.get(path, params={"version": version}, headers=basic("admin", "wrong")).status_code == 401
+    assert client.get(path.replace("/ws/", "/tcp-reality/"), params={"version": version}).status_code == 409
+    db.rotate_group(conn, group.slug)
+    assert client.get(path, params={"version": version}).status_code == 409
 
 
 def test_add_server(web):

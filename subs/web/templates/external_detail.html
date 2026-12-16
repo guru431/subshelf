@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}{{ group.title }} · Внешние подписки{% endblock %}
+{% block heading %}{{ group.title }}{% endblock %}
+{% block description %}{{ source_host }}{% if not group.enabled %} · выключена{% endif %}{% endblock %}
+{% block actions %}
+<a class="button" href="{{ P }}/external">{{ icon('back') }}Внешние подписки</a>
+<a class="button primary" href="{{ P }}/groups/{{ group.slug }}">{{ icon('edit') }}Изменить</a>
+{% endblock %}
+{% block body %}
+{% if saved %}<p class="msg" role="status">Подписка сохранена.</p>{% endif %}
+<section class="panel" aria-labelledby="subscription-servers">
+<div class="toolbar">
+<h2 id="subscription-servers">{{ icon('servers') }}Серверы последнего импорта</h2>
+<a href="{{ P }}/groups/{{ group.slug }}/imports">История импортов</a>
+</div>
+{% if group.imported_at %}<p>Последний успешный импорт · {{ moment(group.imported_at) }}</p>{% endif %}
+{% if nodes %}
+<div class="table-scroll" tabindex="0" aria-labelledby="subscription-servers">
+<table><thead><tr><th scope="col">Адрес</th><th scope="col">Порт</th><th scope="col">Протокол</th></tr></thead>
+<tbody>{% for host, port, protocol in nodes %}
+<tr><td>{{ host }}</td><td>{{ port }}</td><td>{{ protocol|upper }}</td></tr>
+{% endfor %}</tbody></table>
+</div>
+{% elif group.imported_at %}<p>Список серверов появится после следующего успешного импорта.</p>
+{% else %}<p>Источник ещё не импортирован.</p>{% endif %}
+</section>
+{% endblock %}

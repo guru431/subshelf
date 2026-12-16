@@ -62,33 +62,37 @@ def _decode(value: str) -> str:
     return base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True).decode()
 
 
-def _valid_share(scheme: str, target: str) -> bool:
+def _share_endpoint(scheme: str, target: str) -> tuple[str, int] | None:
     try:
         if scheme == "vmess" and "@" not in target:
             data = json.loads(_decode(target))
-            return (isinstance(data, dict) and bool(data.get("add") and data.get("id"))
+            if (isinstance(data, dict) and isinstance(data.get("add"), str) and data["add"] and data.get("id")
                     and (type(data["port"]) is int or (isinstance(data["port"], str)
                          and data["port"].isascii() and data["port"].isdecimal()))
-                    and 1 <= int(data["port"]) <= 65535)
+                    and 1 <= int(data["port"]) <= 65535):
+                return data["add"], int(data["port"])
+            return None
         if scheme == "ssr":
             host, port, protocol, method, obfs, password = _decode(target).partition("/?")[0].rsplit(":", 5)
-            return bool(host and protocol and method and obfs and _decode(password)
-                        and 1 <= int(port) <= 65535)
+            if host and protocol and method and obfs and _decode(password) and 1 <= int(port) <= 65535:
+                return host, int(port)
+            return None
         if scheme == "ss" and "@" not in target:
             target = _decode(target)
         url = urlsplit(f"{scheme}://{target}")
         if not url.hostname or url.port is None or not 1 <= url.port <= 65535 or not url.username:
-            return False
+            return None
         if scheme == "ss":
             credentials = (f"{unquote(url.username)}:{unquote(url.password)}" if url.password is not None
                            else _decode(unquote(url.username)))
             method, _, password = credentials.partition(":")
-            return bool(method and password)
-        if scheme == "tuic":
-            return bool(url.password)
-        return True
+            if not (method and password):
+                return None
+        if scheme == "tuic" and not url.password:
+            return None
+        return url.hostname, url.port
     except (ValueError, KeyError, TypeError):
-        return False
+        return None
 
 
 def _share_links(text: str) -> LinkBatch:
@@ -106,7 +110,7 @@ def _share_links(text: str) -> LinkBatch:
         if any(c.isspace() for c in address) or any(ord(c) < 32 for c in line):
             links.reject("пробелы или управляющие символы")
             continue
-        if not _valid_share(scheme, address):
+        if _share_endpoint(scheme, address) is None:
             links.reject(f"неполная или недопустимая ссылка {scheme}")
             continue
         if line not in seen:
@@ -114,6 +118,18 @@ def _share_links(text: str) -> LinkBatch:
             links.append(line)
             links.formats[scheme] = links.formats.get(scheme, 0) + 1
     return links
+
+
+def node_addresses(links: list[str]) -> list[tuple[str, int, str]]:
+    """Адреса последнего импорта без строк подключения и учётных данных."""
+    nodes = {}
+    for link in links:
+        scheme, _, target = link.partition("://")
+        scheme = scheme.lower()
+        if scheme in SHARE_SCHEMES and (endpoint := _share_endpoint(scheme, target.partition("#")[0])):
+            host, port = endpoint
+            nodes[(host.lower(), port, scheme)] = None
+    return list(nodes)
 
 
 def extract_links(body: bytes) -> list[str]:

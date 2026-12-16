@@ -76,7 +76,9 @@
 {% for g, url, ready, state, badge in rows %}
 {% set item = info[g.slug] %}
 {% set published = (g.pairs|length - missing[g.slug]|length) if g.published_at else 0 %}
-<article id="card-{{ g.slug }}" class="group-card" data-group="{{ g.slug }}" data-keywords="{{ g.title }} {{ g.slug }} {{ g.servers|join(' ') }} {{ g.labels }}"
+{% set shown_servers = [] %}
+{% for name in g.servers %}{% set _ = shown_servers.append(server_titles.get(name, name)) %}{% endfor %}
+<article id="card-{{ g.slug }}" class="group-card" data-group="{{ g.slug }}" data-keywords="{{ g.title }} {{ g.slug }} {{ g.servers|join(' ') }} {{ shown_servers|join(' ') }} {{ g.labels }}"
          data-state="{{ state }}" data-external="{{ 1 if g.source_url else 0 }}" data-published="{{ g.published_at or '' }}">
   <div class="card-top">
     <span class="avatar tone-{{ loop.index0 % 6 }}" aria-hidden="true">{{ icon('names') if g.source_url else g.title[0]|upper }}</span>
@@ -88,7 +90,7 @@
     <div class="fact"><span>{{ icon('names') }}Источник</span><strong>Внешняя подписка</strong></div>
     <div class="fact"><span>{{ icon('link') }}Уникальные узлы</span><strong>{{ item.history[0].unique_count if item.history else '—' }}</strong></div>
     {% else %}
-    <div class="fact"><span>{{ icon('servers') }}Серверы</span><strong>{{ g.servers|join(', ') or '—' }}</strong></div>
+    <div class="fact"><span>{{ icon('servers') }}Серверы</span><strong>{{ shown_servers|join(', ') or '—' }}</strong></div>
     <div class="fact"><span>{{ icon('link') }}Подключения</span>
       <strong>{% if g.pairs %}<meter value="{{ published }}" max="{{ g.pairs|length }}" aria-label="Опубликовано подключений"></meter>{% endif %}
       {{ published }} <span class="total">из {{ g.pairs|length }}</span></strong>
@@ -110,7 +112,7 @@
       {% if g.enabled and state == 'pending' %}
         {% if not g.status or g.status == 'pending' %}<a href="{{ P }}/sync">Ход сборки</a>
         {% else %}<a href="{{ P }}/sync{% if item.report %}#run-{{ item.report }}-{{ g.slug }}{% endif %}">Отчёт по группе</a>{% endif %}
-      {% elif g.source_url %}<a href="{{ P }}/groups/{{ g.slug }}/imports">Сравнить импорты</a>
+      {% elif g.source_url %}<a href="{{ P }}/external/{{ g.slug }}">Серверы подписки</a>
       {% elif ready and not item.checks and (saved == g.slug or rows|length == 1) %}
         <a href="#share-{{ g.slug }}" data-open-dialog="share-{{ g.slug }}">Проверить клиентскую ссылку</a>
       {% endif %}
@@ -138,7 +140,7 @@
           </ul></details>{% endif %}
           {% if g.live_scope and g.live_scope|length != g.pairs|length %}
           <details><summary>Состав текущей выдачи</summary>
-          <p>Запрошены {{ g.servers | join(', ') }} · {{ g.transports | join(', ') }}</p>
+          <p>Запрошены {{ shown_servers | join(', ') }} · {{ g.transports | join(', ') }}</p>
           <ul>{% for server, transport in g.live_scope %}<li>{{ server }} · {{ transport }}</li>{% endfor %}</ul></details>{% endif %}
         {% elif not g.enabled %}<div>Раздача остановлена.</div>{% endif %}
         {% if badge %}<div>{{ badge }}</div>{% endif %}
@@ -188,9 +190,9 @@
   {% if first_server %}
     {% if not first_server.snapshot or first_server.snapshot == "{}" %}
     <p>Проверьте сервер, чтобы увидеть доступные подключения при создании группы.</p>
-    <a class="button" href="{{ P }}/servers#server-{{ first_server.name }}">Проверить первый сервер {{ first_server.name }}</a>
+    <a class="button" href="{{ P }}/servers#server-{{ first_server.name }}">Проверить первый сервер {{ first_server.display_name }}</a>
     {% else %}<p>Сервер уже добавлен. Выберите подключения для первой подписки.</p>
-    <a class="button primary" href="{{ P }}/groups/new?server={{ first_server.name }}">{{ icon('plus') }}Создать группу с {{ first_server.name }}</a>{% endif %}
+    <a class="button primary" href="{{ P }}/groups/new?server={{ first_server.name }}">{{ icon('plus') }}Создать группу с {{ first_server.display_name }}</a>{% endif %}
   {% else %}
     <p>Добавьте сервер для первой группы или импортируйте готовую подписку по ссылке.</p>
   {% endif %}

@@ -12,7 +12,7 @@
 {% for s in servers %}
 {% set values = draft if draft and editing == s.name else s %}
 <article class="panel" id="server-{{ s.name }}">
-<div class="toolbar"><h2>{{ icon('servers') }}{{ s.name }}{% if s.country %} <code>{{ s.country }}</code>{% endif %}</h2><span class="pill{{ ' off' if not s.enabled else '' }}">{{ 'Включён' if s.enabled else 'Выключен' }}</span></div>
+<div class="toolbar"><h2>{{ icon('servers') }}{{ s.display_name }}{% if s.country %} <code>{{ s.country }}</code>{% endif %}</h2><span class="pill{{ ' off' if not s.enabled else '' }}">{{ 'Включён' if s.enabled else 'Выключен' }}</span></div>
 {% if msg and not editing and msg.startswith(s.name ~ ":") %}<p class="msg" role="status">{{ msg }}</p>{% endif %}
 <div class="fact"><span>Домен</span><strong>{{ s.domain }}</strong></div>
 <div class="fact"><span>Снимок</span>{{ moment(s.snapshot_at) if s.snapshot_at else 'снимка нет' }}</div>
@@ -20,20 +20,44 @@
 <div class="fact"><span>Группы ({{ associated[s.name]|length }})</span><div>
 {% for g in associated[s.name] %}<a href="{{ P }}/groups/{{ g.slug }}">{{ g.title }}</a>{% if g.servers|length == 1 %} (единственный сервер){% endif %}{% if not loop.last %}, {% endif %}
 {% else %}связей нет{% endfor %}</div></div>
+<section class="server-protocols" aria-label="Протоколы {{ s.display_name }}">
+<h3>Протоколы</h3>
+{% for transport, links in protocols[s.name] %}
+<details>
+<summary>VLESS · {{ transport.label }}</summary>
+{% for group, link, version in links %}
+{% set link_id = 'protocol-' ~ s.name ~ '-' ~ transport.key ~ '-group-' ~ group.slug %}
+{% set qr_url = P ~ '/servers/' ~ s.name ~ '/protocols/' ~ transport.key ~ '/' ~ group.slug ~ '/qr.png?version=' ~ version %}
+<div class="protocol-connection">
+<label for="{{ link_id }}">{{ group.title }}</label>
+<input type="text" id="{{ link_id }}" value="{{ link }}" readonly spellcheck="false">
+<div class="form-actions">
+<button type="button" data-copy="{{ link_id }}">{{ icon('copy') }}Копировать ссылку</button>
+<button type="button" data-copy-qr="{{ qr_url }}&amp;inline=1">{{ icon('copy') }}Копировать QR</button>
+<a class="button" href="{{ qr_url }}" download>Скачать PNG</a>
+</div>
+<details data-protocol-qr="{{ qr_url }}&amp;inline=1"><summary>Показать QR-код</summary><img alt="QR-код · {{ group.title }} · {{ transport.label }}" hidden></details>
+</div>
+{% else %}<p class="muted">{{ 'Нет активного подключения для этого протокола.' if s.enabled else 'Сервер выключен.' }}</p>{% endfor %}
+</details>
+{% else %}<p class="muted">{{ 'Поддерживаемые входы не найдены.' if s.snapshot else 'Проверьте сервер, чтобы получить список протоколов.' }}</p>{% endfor %}
+</section>
 {% if not s.api_token %}<p class="notice">Сервер выключен до ввода API-токена и явного включения.</p>{% endif %}
 <div class="form-actions">
-<button type="button" data-open-dialog="edit-server-{{ s.name }}" aria-label="Изменить {{ s.name }}">{{ icon('edit') }}Изменить</button>
-<form method="post" action="{{ P }}/servers/{{ s.name }}/check"><button title="Проверить сохранённые настройки" aria-label="Проверить сохранённые настройки {{ s.name }}">{{ icon('checks') }}Проверить</button></form>
+<button type="button" data-open-dialog="edit-server-{{ s.name }}" aria-label="Изменить {{ s.display_name }}">{{ icon('edit') }}Изменить</button>
+<form method="post" action="{{ P }}/servers/{{ s.name }}/check"><button title="Проверить сохранённые настройки" aria-label="Проверить сохранённые настройки {{ s.display_name }}">{{ icon('checks') }}Проверить</button></form>
 {% if s.enabled and s.snapshot and s.snapshot != "{}" %}<a class="button" href="{{ P }}/groups/new?server={{ s.name }}" title="Создать группу с этим сервером">{{ icon('plus') }}Создать группу</a>{% endif %}
 </div>
 <dialog class="editor-sheet" id="edit-server-{{ s.name }}" aria-labelledby="edit-server-title-{{ s.name }}"
         {% if editing == s.name %}data-open-on-load{% endif %}>
-<h2 id="edit-server-title-{{ s.name }}">{{ icon('servers') }}Изменить {{ s.name }}</h2>
+<h2 id="edit-server-title-{{ s.name }}">{{ icon('servers') }}Изменить {{ s.display_name }}</h2>
 {% if editing == s.name and error %}<p class="err" role="alert">{{ error }}</p>{% endif %}
 {% if editing == s.name and msg %}<p class="msg" role="status">{{ msg }}</p>{% endif %}
 <form method="post" action="{{ P }}/servers/{{ s.name }}">
 <input type="hidden" name="version" value="{{ s.version }}">
 <div class="field-grid">
+<label>Название в панели<input name="title" type="text" maxlength="80" placeholder="{{ s.name }}" value="{{ values.title or '' }}"></label>
+<label>Идентификатор<input type="text" readonly value="{{ s.name }}"></label>
 <label>Внутренний адрес панели<input name="panel_url" type="text" value="{{ values.panel_url }}" required></label>
 {% if editing == s.name and reenter %}<input type="hidden" name="reenter" value="1">
 <label>Повторите новый API-токен перед сохранением<input name="api_token" type="password" autocomplete="new-password" required></label>
@@ -52,7 +76,7 @@
 <ul>{% for g in associated[s.name] %}<li>{{ g.title }} · {{ g.servers|length - 1 }} серверов после исключения
 {% if g.servers|length == 1 %} · раздача остановится{% endif %}</li>{% endfor %}</ul>
 <p>Текущая публикация затронутых групп снимается. Запланированные удаления клиентов будут видны в синхронизации, сервер останется в реестре.</p>
-<form method="post" action="{{ P }}/servers/{{ s.name }}/detach" data-confirm="Исключить {{ s.name }} из {{ associated[s.name]|length }} групп?">
+<form method="post" action="{{ P }}/servers/{{ s.name }}/detach" data-confirm="Исключить {{ s.display_name }} из {{ associated[s.name]|length }} групп?">
 <input type="hidden" name="version" value="{{ plans[s.name] }}">
 <button class="danger">Исключить сервер из групп</button></form></details>
 {% endif %}
@@ -64,8 +88,9 @@
 {% set values = draft if editing == "new" else none %}
 <form method="post" action="{{ P }}/servers/new">
   <div class="field-grid">
-  <label>Имя <span class="hint">2–20 символов, строчные латинские буквы, цифры и дефис</span>
+  <label>Идентификатор <span class="hint">2–20 символов, строчные латинские буквы, цифры и дефис</span>
   <input type="text" name="name" pattern="[a-z0-9\-]{2,20}" value="{{ values.name or '' }}" required></label>
+  <label>Название в панели<input type="text" name="title" maxlength="80" value="{{ values.title or '' }}"></label>
   <label>Страна<input type="text" name="country" value="{{ values.country or '' }}" maxlength="2"></label>
   <label>Внутренний адрес панели<input type="text" name="panel_url" value="{{ values.panel_url or '' }}" placeholder="https://адрес:порт/путь" required></label>
   <label>Домен подключения<input type="text" name="domain" value="{{ values.domain or '' }}" placeholder="node.example.org" required></label>

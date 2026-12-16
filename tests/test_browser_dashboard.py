@@ -11,13 +11,13 @@ import pytest
 import uvicorn
 
 from factory import check_channels
-from subs import db, webauth
+from subs import db, external, webauth
 from subs.checks import db as cdb
 from subs.checks.runner import CellResult
 from subs.config import from_env
 from subs.publish import render_body
 from subs.model import Endpoint, snapshot_to_json
-from subs.transports import TRANSPORTS
+from subs.transports import TRANSPORTS, client_email
 from subs.web.app import create_app
 
 NOW = "2026-12-15T12:00:00"
@@ -143,6 +143,7 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
                     page.get_by_role("button", name="Изменить pl01").click()
                     editor = page.locator("#edit-server-pl01")
                     token = editor.locator("[name=api_token]")
+                    editor.get_by_label("Название в панели").fill("Варшава")
                     token.fill("replaced-test-value")
                     editor.get_by_text("Проверить введённые данные").click()
                     browser_api.expect(editor.get_by_text("Повторите новый", exact=False)).to_be_visible()
@@ -151,12 +152,40 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
                     editor.get_by_role("button", name="Сохранить", exact=True).click()
                     browser_api.expect(editor).not_to_be_visible()
                     with closing(db.connect(cfg.db)) as conn:
-                        assert db.get_server(conn, "pl01").api_token == "replaced-test-value"
-                    with closing(db.connect(cfg.db)) as conn:
+                        saved = db.get_server(conn, "pl01")
+                        assert saved.api_token == "replaced-test-value" and saved.display_name == "Варшава"
                         db.upsert_server(conn, db.Server("se02", "https://panel.example.org", "test-token",
                                                          "se02.example.org", "SE"))
-                        for i, (n, k) in enumerate(zip(("pl01", "de02", "se02"), ("tcp-tls", "ws", "grpc-tls"))):
-                            db.save_snapshot(conn, n, snapshot_to_json({k: Endpoint(k, i, path="/test")}), NOW)
+                        for i, (name, key) in enumerate(zip(("pl01", "de02", "se02"), ("tcp-tls", "ws", "grpc-tls"))):
+                            endpoint = Endpoint(key, i, path="/test", clients={client_email(group.slug, key): group.uuid})
+                            db.save_snapshot(conn, name, snapshot_to_json({key: endpoint}), NOW)
+                        db.create_group(conn, "provider", "Тест импорта", [], [], "", NOW,
+                                        upstream="https://provider.example/secret")
+                        links = ["trojan://test-secret@imported.example:443"]
+                        with conn:
+                            db.record_external_import(conn, "provider", external.node_fingerprints(links), NOW, rows=links)
+                    page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
+                    page.set_viewport_size({"width": 320, "height": 844})
+                    page.goto(origin + "/servers")
+                    protocol = page.locator("#server-pl01 .server-protocols")
+                    protocol.get_by_text("VLESS · TCP TLS", exact=True).click()
+                    protocol.get_by_role("button", name="Копировать ссылку").click()
+                    browser_api.expect(page.locator("#toast")).to_have_text("Ссылка скопирована")
+                    assert page.evaluate("navigator.clipboard.readText()") == protocol.get_by_role("textbox").input_value()
+                    protocol.get_by_role("button", name="Копировать QR", exact=True).click()
+                    browser_api.expect(page.locator("#toast")).to_have_text("QR-код скопирован")
+                    assert "image/png" in page.evaluate("async () => (await navigator.clipboard.read())[0].types")
+                    protocol.get_by_text("Показать QR-код", exact=True).click()
+                    browser_api.expect(protocol.get_by_role("img")).to_be_visible()
+                    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                    page.locator(".mobile-nav summary").click()
+                    page.get_by_role("link", name="Внешние подписки", exact=True).click()
+                    page.get_by_role("link", name="Посмотреть серверы").click()
+                    assert page.get_by_role("cell", name="imported.example").is_visible()
+                    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                    page.get_by_role("link", name="Изменить", exact=True).click()
+                    assert page.locator("[name=title]").input_value() == "Тест импорта"
+                    page.set_viewport_size({"width": 1440, "height": 900})
                     page.goto(origin + "/groups/new")
                     for n in ("pl01", "de02", "se02"):
                         page.locator(f'[name=servers][value="{n}"]').check()

@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Внешние подписки{% endblock %}
+{% block heading %}Внешние подписки{% endblock %}
+{% block actions %}<a class="button primary" href="{{ P }}/groups/new?external=1">{{ icon('plus') }}Импортировать подписку</a>{% endblock %}
+{% block body %}
+{% if sources %}<div class="resource-grid">
+{% for group, host in sources %}
+<article class="panel">
+<div class="toolbar"><h2><a href="{{ P }}/external/{{ group.slug }}">{{ group.title }}</a></h2>
+<span class="pill{{ ' off' if not group.enabled else '' }}">{{ 'Выключена' if not group.enabled else 'Импортирована' if group.imported_at else 'Ожидает импорта' }}</span></div>
+<div class="fact"><span>Источник</span><strong>{{ host }}</strong></div>
+<div class="fact"><span>Последний импорт</span>{{ moment(group.imported_at) }}</div>
+<div class="form-actions">
+<a class="button" href="{{ P }}/external/{{ group.slug }}">{{ icon('servers') }}Посмотреть серверы</a>
+<a class="button" href="{{ P }}/groups/{{ group.slug }}">{{ icon('edit') }}Изменить</a>
+</div>
+</article>
+{% endfor %}
+</div>{% else %}<p class="panel empty-row">Внешних подписок пока нет.</p>{% endif %}
+{% endblock %}

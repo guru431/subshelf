@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Импорты {{ group.title }}{% endblock %}
 {% block heading %}Импорты · {{ group.title }}{% endblock %}
-{% block actions %}<a class="button" href="{{ P }}/">{{ icon('back') }}К подпискам</a>{% endblock %}
+{% block actions %}<a class="button" href="{{ P }}/external/{{ group.slug }}">{{ icon('back') }}К подписке</a>{% endblock %}
 {% block body %}
 {% if comparison.alert_id %}<form class="err toolbar" method="post"><input type="hidden" name="version" value="{{ group.version }}">
 Резкое сокращение · {{ comparison.previous_count }} → {{ comparison.reduced_count }} узлов

@@ -17,7 +17,7 @@ document.documentElement.dataset.density = localStorage.getItem('subs-density') 
 </head>
 <body>
 {% set route = request.url.path %}
-{% set section = 'names' if '/checks/names' in route else 'channels' if '/checks/channels' in route else 'checks' if '/checks' in route else 'servers' if '/servers' in route else 'settings' if '/settings' in route else 'revocations' if '/revocations' in route else 'sync' if '/sync' in route else 'groups' %}
+{% set section = 'external' if external else 'names' if '/checks/names' in route else 'channels' if '/checks/channels' in route else 'checks' if '/checks' in route else 'servers' if '/servers' in route else 'settings' if '/settings' in route else 'revocations' if '/revocations' in route else 'sync' if '/sync' in route else 'groups' %}
 {% macro icon(name) -%}<span class="icon i-{{ name }}" aria-hidden="true"></span>{%- endmacro %}
 {% macro moment(value) -%}
 {% if value and value[10:11] in ('T', ' ') -%}
@@ -34,6 +34,7 @@ document.documentElement.dataset.density = localStorage.getItem('subs-density') 
 {% endmacro %}
 {% macro navigation(mobile=false) %}
 {% if not mobile %}<div class="nav-label">Управление</div>{{ nav_item('groups', '/', 'Подписки') }}{% endif %}
+{{ nav_item('external', '/external', 'Внешние подписки') }}
 {{ nav_item('servers', '/servers', 'Серверы') }}
 {{ nav_item('sync', '/sync', 'Синхронизация') }}
 {{ nav_item('revocations', '/revocations', 'Отзыв доступа') }}

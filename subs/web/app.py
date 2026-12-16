@@ -18,7 +18,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.concurrency import run_in_threadpool
 
 from .. import db, external as sources, webauth
-from ..links import missing_parameters
+from ..links import ServerView, group_links, missing_parameters
 from ..checks import db as cdb
 from ..checks import names as check_names
 from ..checks import jobs
@@ -80,6 +80,22 @@ def published_token_hashes(pub_dir: Path) -> set[str] | None:
     except OSError:
         return None
     return {db.fingerprint(name) for name in names if TOKEN_RE.fullmatch(name)}
+
+
+def server_snapshot(server):
+    try:
+        return snapshot_from_json(server.snapshot or "{}")
+    except (ValueError, TypeError, AttributeError):
+        return {}
+
+
+def protocol_link(server, snapshot, transport, group):
+    if not (server.enabled and group and group.enabled and group.source_url is None
+            and (server.name, transport) in group.pairs and transport in snapshot):
+        return None
+    view = ServerView(server.name, server.domain, server.country, snapshot)
+    links, _, _ = group_links(group.slug, group.uuid, [view], [transport])
+    return next(iter(links), None)
 
 
 def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lookup=None) -> FastAPI:
@@ -305,6 +321,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
             stamp = now()
             response = page(request, "groups.html", registry=c, rows=rows, info=info, saved=saved,
                             first_server=next((s for s in servers.values() if s.enabled), None),
+                            server_titles={s.name: s.display_name for s in servers.values()},
                             polling=any(not r["finished_at"] for r in runs),
                             missing=missing, monitored=set(jobs.versions(c)),
                             ages={g.slug: age_text(g.published_at, stamp) for g in groups if g.published_at},
@@ -365,6 +382,33 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                 if not missing_parameters(ep) and
                 (not group or client_email(group.slug, key) not in ep.disabled_clients)]
 
+    @app.get("/external", response_class=HTMLResponse)
+    def external_list(request: Request):
+        with conn() as c:
+            groups = [(g, urlsplit(g.source_url).hostname) for g in db.list_groups(c) if g.source_url is not None]
+            return page(request, "external.html", registry=c, sources=groups, external=True)
+
+    @app.get("/external/{slug}", response_class=HTMLResponse)
+    def external_detail(request: Request, slug: str, saved: bool = False):
+        with conn() as c:
+            group = db.get_group(c, slug)
+            if not group or group.source_url is None:
+                return PlainTextResponse("Внешняя подписка не найдена", 404)
+            nodes = db.external_import_nodes(c, slug)
+            if nodes is None and group.enabled and group.published_at:
+                # У импортов из старых версий адреса доступны из сохранённой публикации.
+                try:
+                    body = (cfg.pub_dir / group.token).read_text(encoding="utf-8")
+                    checksum = db.get_setting(c, f"body:{slug}:", "")
+                    if not checksum or db.fingerprint(body) == checksum:
+                        nodes = sources.node_addresses(sources.extract_links(body.encode()))
+                except (OSError, ValueError):
+                    pass
+            response = page(request, "external_detail.html", registry=c, group=group, nodes=nodes,
+                            source_host=urlsplit(group.source_url).hostname, external=True, saved=saved)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+
     def form_page(request, c, group, form, error="", status_code=200, *, external=False, template=None):
         servers = [] if external else db.list_servers(c)
         known = {srv.name: usable(srv, group) for srv in servers if srv.snapshot}
@@ -404,7 +448,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                                 selection=form["selection"])
             except ValueError as e:
                 return form_page(request, c, None, form, str(e), 400, external=external)
-        return sync_after_save("?saved=" + slug.strip())
+        return sync_after_save(f"external/{slug.strip()}?saved=1" if external else "?saved=" + slug.strip())
 
     @app.get("/groups/{slug}", response_class=HTMLResponse)
     def edit_group(request: Request, slug: str):
@@ -423,7 +467,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
             if g is None or g.source_url is None:
                 return back()
             return page(request, "external_history.html", group=g, rows=db.external_import_history(c, slug),
-                        comparison=db.import_comparison(c, slug))
+                        comparison=db.import_comparison(c, slug), external=True)
 
     @app.post("/groups/{slug}/imports")
     def compare_import(slug: str, version: str = Form(...), baseline: int = Form(0), seen: int = Form(0)):
@@ -504,7 +548,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                 form["replacing"] = bool(source_url.strip() or (replacing and not keep_source))
                 return form_page(request, c, current, form, str(e), 409 if isinstance(e, db.EditConflict) else 400,
                                  external=g.source_url is not None)
-        return sync_after_save("?saved=" + slug)
+        return sync_after_save(f"external/{slug}?saved=1" if g.source_url is not None else "?saved=" + slug)
 
     @app.post("/groups/{slug}/toggle")
     def toggle_group(slug: str, version: str = Form(...), enabled: str = Form("")):
@@ -611,17 +655,41 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
         groups = db.list_groups(c)
         servers = db.list_servers(c)
         associated = {s.name: [g for g in groups if s.name in g.servers] for s in servers}
-        return page(request, "servers.html", status, servers=servers, msg=msg, error=error,
-                    plans={name: db.detach_version(items) for name, items in associated.items()},
-                    draft=draft, editing=editing, associated=associated, local_sync=local_sync,
-                    reenter=bool(draft and any(s.name == editing and s.api_token != draft.api_token for s in servers)),
-                    last_sync=last_sync, problems=problems if isinstance(problems, list) else [])
+        protocols = {}
+        for server in servers:
+            snapshot = server_snapshot(server)
+            protocols[server.name] = [
+                (transport, [(g, link, db.fingerprint(link)) for g in associated[server.name]
+                             if (link := protocol_link(server, snapshot, transport.key, g))])
+                for transport in TRANSPORTS if transport.key in snapshot
+            ]
+        response = page(request, "servers.html", status, registry=c, servers=servers, msg=msg, error=error,
+                        plans={name: db.detach_version(items) for name, items in associated.items()},
+                        draft=draft, editing=editing, associated=associated, protocols=protocols,
+                        reenter=bool(draft and any(s.name == editing and s.api_token != draft.api_token for s in servers)),
+                        last_sync=last_sync, problems=problems if isinstance(problems, list) else [])
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.get("/servers/{name}/protocols/{transport}/{slug}/qr.png")
+    def protocol_qr_png(name: str, transport: str, slug: str, version: str, inline: bool = False):
+        with conn() as c:
+            server = db.get_server(c, name)
+            group = db.get_group(c, slug)
+        link = protocol_link(server, server_snapshot(server), transport, group) if server else None
+        if not link or db.fingerprint(link) != version:
+            return PlainTextResponse("Подключение изменилось. Обновите список серверов.", 409,
+                                     headers={"Cache-Control": "no-store"})
+        disposition = "inline" if inline else "attachment"
+        return Response(qr_png(link), media_type="image/png",
+                        headers={"Content-Disposition": f'{disposition}; filename="subs-{name}-{transport}-{slug}.png"',
+                                 "Cache-Control": "no-store"})
 
     @app.post("/servers/new")
     def add_server(request: Request, name: str = Form(""), panel_url: str = Form(""), api_token: str = Form(""),
-                   domain: str = Form(""), country: str = Form("")):
+                   domain: str = Form(""), country: str = Form(""), title: str = Form("")):
         candidate = db.Server(name.strip(), panel_url.strip(), api_token.strip(),
-                              domain.strip(), country.strip().upper(), bool(api_token.strip()))
+                              domain.strip(), country.strip().upper(), bool(api_token.strip()), title=title.strip())
         with conn() as c:
             try:
                 db.validate_server_name(candidate.name)
@@ -637,28 +705,30 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
     @app.post("/servers/{name}")
     def save_server(request: Request, name: str, panel_url: str = Form(""), api_token: str = Form(""),
                     domain: str = Form(""), country: str = Form(""), enabled: str = Form(""),
-                    reenter: str = Form(""), version: str = Form(...)):
+                    reenter: str = Form(""), version: str = Form(...), title: str = Form("")):
         with conn() as c:
             s = db.get_server(c, name)
             if s is None:
                 return back("servers")
             if version != s.version:
                 return servers_form(request, c, 409, error="Сервер изменился. Проверьте текущие настройки.", editing=name)
-            s.panel_url, s.domain = panel_url.strip() or s.panel_url, domain.strip() or s.domain
-            s.country, s.enabled = country.strip().upper(), enabled == "1"
             if reenter and not api_token.strip():
                 return PlainTextResponse("Введите проверенный токен повторно", 400)
-            if api_token.strip():
-                s.api_token = api_token.strip()
+            candidate = replace(s, panel_url=panel_url.strip() or s.panel_url, domain=domain.strip() or s.domain,
+                                country=country.strip().upper(), enabled=enabled == "1",
+                                api_token=api_token.strip() or s.api_token,
+                                title=title.strip())
             try:
-                if s.enabled and not s.api_token:
+                if candidate.enabled and not candidate.api_token:
                     raise ValueError("Для включения укажите API-токен")
-                db.validate_panel_url(s.panel_url)
-                db.upsert_server(c, s, version=version)
+                db.validate_panel_url(candidate.panel_url)
+                db.upsert_server(c, candidate, version=version)
             except db.EditConflict as e:
                 return servers_form(request, c, 409, error=str(e), editing=name)
             except ValueError as e:
-                return servers_form(request, c, 400, error=str(e), draft=s, editing=name)
+                return servers_form(request, c, 400, error=str(e), draft=candidate, editing=name)
+        if replace(candidate, title=s.title) == s:
+            return back(f"servers?msg={quote(name + ': Настройки сохранены.')}#server-{name}")
         return sync_after_save("servers")
 
     @app.post("/servers/{name}/detach")
@@ -676,7 +746,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
     @app.post("/servers/{name}/check")
     def check_server(request: Request, name: str, panel_url: str = Form(""), api_token: str = Form(""),
                      domain: str = Form(""), country: str = Form(""), enabled: str = Form(""),
-                     preview: str = Form(""), version: str = Form("")):
+                     preview: str = Form(""), version: str = Form(""), title: str = Form("")):
         with conn() as c:
             s = db.get_server(c, name)
             if s is None:
@@ -684,7 +754,8 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
             if preview and version != s.version:
                 return servers_form(request, c, 409, error="Сервер изменился. Проверьте текущие настройки.", editing=name)
             candidate = (replace(s, panel_url=panel_url.strip(), api_token=api_token.strip() or s.api_token,
-                                 domain=domain.strip(), country=country.strip(), enabled=enabled == "1")
+                                 domain=domain.strip(), country=country.strip(), enabled=enabled == "1",
+                                 title=title.strip())
                          if preview else s)
             try:
                 db.validate_panel_url(candidate.panel_url)

@@ -2,7 +2,7 @@
 {% block title %}{{ 'Группа ' ~ group.title if group else self.heading() }}{% endblock %}
 {% block heading %}{{ group.title if group else ('Внешняя подписка' if external else 'Новая группа') }}{% endblock %}
 {% block description %}{% if external %}Импорт ссылок на узлы из внешнего источника.{% else %}Выберите, какие подключения войдут в подписку.{% endif %}{% endblock %}
-{% block actions %}<a class="button" href="{{ P }}/">{{ icon('back') }}Все подписки</a>{% endblock %}
+{% block actions %}<a class="button" href="{{ P }}{{ '/external/' ~ group.slug if external and group else '/external' if external else '/' }}">{{ icon('back') }}{{ 'К подписке' if external and group else 'Внешние подписки' if external else 'Все подписки' }}</a>{% endblock %}
 {% block body %}
 <div class="form-panel">
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
@@ -53,10 +53,10 @@
   <fieldset><legend>Серверы</legend>
   <div class="choice-grid">{% for s in servers %}
     <label class="cb"><input type="checkbox" name="servers" value="{{ s.name }}" {% if s.name in form.servers %}checked{% endif %} {% if not s.enabled %}disabled{% endif %}>
-      {{ s.name }} <span class="muted">{% if not s.enabled %}выключен{% elif s.name in known %}входов {{ known[s.name]|length }}{% else %}входы неизвестны{% endif %}</span></label>
+      {{ s.display_name }} <span class="muted">{% if not s.enabled %}выключен{% elif s.name in known %}входов {{ known[s.name]|length }}{% else %}входы неизвестны{% endif %}</span></label>
     {% if not s.enabled and group and s.name in group.servers %}
     <input type="hidden" name="servers" value="{{ s.name }}">
-    <label><input type="checkbox" name="exclude" value="{{ s.name }}"{% if s.name not in form.servers %} checked{% endif %}> Исключить {{ s.name }} только из этой группы. Выдача будет снята, удаление клиентов поставлено в очередь.</label>{% endif %}
+    <label><input type="checkbox" name="exclude" value="{{ s.name }}"{% if s.name not in form.servers %} checked{% endif %}> Исключить {{ s.display_name }} только из этой группы. Выдача будет снята, удаление клиентов поставлено в очередь.</label>{% endif %}
   {% endfor %}</div>
   </fieldset>
   <label><input type="checkbox" name="individual" value="1"{% if form.selection is not none %} checked{% endif %}> Свой набор протоколов для каждого сервера</label>
@@ -67,7 +67,7 @@
   </fieldset>
   <div id="pair-keys" hidden>
     <button type="button" id="fill-pairs">Заполнить по снимкам</button>
-    {% for s in servers %}<fieldset data-server="{{ s.name }}"><legend>{{ s.name }}</legend>
+    {% for s in servers %}<fieldset data-server="{{ s.name }}"><legend>{{ s.display_name }}</legend>
       <div class="choice-grid">{% for t in transports %}
       <label class="cb"><input type="checkbox" name="pairs" value="{{ s.name }}:{{ t.key }}"
         {% if s.name ~ ':' ~ t.key in (form.selection or []) %}checked{% endif %}> {{ t.label }}</label>

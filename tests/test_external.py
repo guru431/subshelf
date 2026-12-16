@@ -181,6 +181,7 @@ def test_sync_publishes_only_nodes_handles_stale_and_unavailable_source(tmp_path
         assert all(secret not in htaccess for secret in ("routing", "provider.example", "private-token"))
         first = db.get_group(c, "other")
         assert (first.imported_at, first.added, first.removed, first.retained) == (NOW, 1, 0, 0)
+        assert db.external_import_nodes(c, g.slug) == [["node.example", 443, "vless"]]
 
         renamed = NODE.partition("#")[0] + "#Renamed"
         second_node = NODE.replace("node.example", "second.example")
@@ -200,6 +201,7 @@ def test_sync_publishes_only_nodes_handles_stale_and_unavailable_source(tmp_path
         assert (path / g.token).is_file()
         assert "private-token" not in repr(report)
         assert db.get_group(c, "other").imported_at == imported
+        assert db.external_import_nodes(c, g.slug) == [["second.example", 443, "vless"], ["node.example", 443, "vless"]]
 
         def unavailable(_):
             raise external.SourceError("HTTP 403", keep_previous=False)

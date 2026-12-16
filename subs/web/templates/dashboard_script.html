@@ -56,7 +56,22 @@ document.addEventListener('click', event => {
   }
   const copy = event.target.closest('[data-copy]');
   if (copy) copyLink(copy.dataset.copy);
+  const qr = event.target.closest('[data-copy-qr]');
+  if (qr) copyQr(qr.dataset.copyQr);
 });
+async function copyQr(url) {
+  try {
+    if (!navigator.clipboard?.write || !window.ClipboardItem) throw new Error();
+    const png = fetch(url, {cache:'no-store'}).then(response => {
+      if (!response.ok) throw new Error();
+      return response.blob();
+    });
+    await navigator.clipboard.write([new ClipboardItem({'image/png': png})]);
+    notify('QR-код скопирован');
+  } catch {
+    notify('Не удалось скопировать QR-код. Можно скачать PNG или обновить страницу.');
+  }
+}
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape') return;
   const menu = menus.find(item => item.open && item.contains(document.activeElement));
@@ -213,6 +228,15 @@ if (progress) {
 }
 document.addEventListener('toggle', event => {
     const details = event.target;
+    if (details.matches('[data-protocol-qr]')) {
+      if (details.open) {
+        const img = details.querySelector('img');
+        img.onload = () => { img.hidden = false; };
+        img.onerror = () => { img.hidden = true; notify('QR-код недоступен. Обновите страницу.'); };
+        img.src = details.dataset.protocolQr;
+      }
+      return;
+    }
     if (!details.matches('[data-show-qr]')) return;
     const img = details.querySelector('img');
     if (!details.open) { img.removeAttribute('src'); return; }
