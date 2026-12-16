@@ -96,6 +96,11 @@
       {{ published }} <span class="total">из {{ g.pairs|length }}</span></strong>
     </div>
     {% endif %}
+    {% set counters = usage[g.slug] %}
+    <div class="fact">
+      <span>{{ icon('traffic') }}<a href="{{ P }}/traffic?group={{ g.slug }}">Трафик</a></span>
+      <strong>{% if counters.known and (counters.online or counters.known == counters.count) %}{{ '≥' if counters.known < counters.count else '' }}{{ counters.online }} онлайн · {% endif %}{{ size(counters.up + counters.down) if counters.counted else '—' }}{% if counters.counted and counters.counted < counters.count %} <span class="total">(частично)</span>{% endif %}</strong>
+    </div>
     <div class="fact"><span>{{ icon('clock') }}Последняя сборка</span>
       {% if g.published_at %}<time datetime="{{ g.published_at }}" title="{{ g.published_at }}">{{ ages[g.slug] }}</time>
       {% else %}<strong>—</strong>{% endif %}

@@ -9,11 +9,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Protocol
 
-from . import db, external
+from . import db, external, traffic
 from .checks.changes import link_index
 from .file_batch import file_batch, recover_publication
 from .links import ServerView, group_links
-from .model import Endpoint, client_id, parse_panel_snapshot, snapshot_from_json, snapshot_to_json, vless_client_ids
+from .model import client_id, snapshot_from_json, snapshot_to_json, vless_client_ids
 from .ownership import ensure_owner
 from .publish import GroupOutput, predict_outcome, publish, without_fp, render_htaccess
 from .transports import BY_KEY, GROUP_PREFIX, TRANSPORTS, VISION, client_email
@@ -23,6 +23,7 @@ MAX_PARALLEL = 5  # как New-MonitoringRunspacePool: не больше 5 од�
 
 class Panel(Protocol):
     def list_inbounds(self) -> list[dict]: ...
+    def online_clients(self) -> set[str]: ...
     def add_client(self, email: str, uuid: str, inbound_id: int, flow: str = "") -> None: ...
     def del_client(self, email: str) -> None: ...
     def restart_xray(self) -> None: ...
@@ -37,9 +38,6 @@ class SyncReport:
     changes: dict[str, dict] = field(default_factory=dict)
     serving: str = "нет опубликованных файлов"
     delivery: dict[str, dict] = field(default_factory=dict)
-
-
-Snapshot = dict[str, Endpoint]
 
 
 def run_sync(conn, panel_for: Callable[[db.Server], Panel], pub_dir: Path,
@@ -69,15 +67,20 @@ def run_sync(conn, panel_for: Callable[[db.Server], Panel], pub_dir: Path,
                 db.save_error(conn, n, str(e)[:500], now(), revision=servers[n].revision)
                 report.servers[n] = f"ошибка: {e}"
                 report.problems.append(f"{n}: {e}")
-        emails: dict[str, set[str]] = {}
-        fresh = _fetch_all(conn, panels, servers, emails, now, report)
-        _process_deletes(conn, db.pending_deletes(conn), fresh, emails, panels, servers, now, report)
+        sampled_at = now()
+        fresh = _fetch_all(conn, panels, servers, now, report)
+        _process_deletes(conn, db.pending_deletes(conn), fresh, panels, servers, now, report)
         restart = db.get_setting(conn, "restart_after_add", "0") == "1"
         groups = db.list_groups(conn, enabled_only=True)
-        _ensure_clients(conn, groups, fresh, emails, panels, servers, now, report, restart)
+        _ensure_clients(conn, groups, fresh, panels, servers, now, report, restart)
         _confirm_revocations(conn, revocations, servers, fresh, panels, now, report)
         db.finish_panel_work(conn)
-        _report_unknown(conn, fresh, emails, report)
+        _report_unknown(conn, fresh, report)
+        try:
+            traffic.collect(conn, sampled_at, servers, groups, lambda s:
+                            traffic.poll(panels[s.name], fresh[s.name]) if s.name in fresh else None)
+        except Exception as e:
+            report.problems.append(f"Не удалось сохранить статистику трафика ({type(e).__name__})")
         upstream = _fetch_external(db.list_groups(conn, enabled_only=True))
         # Сериализуем чтение групп и запись файлов с отзывом в дашборде.
         # Все сетевые запросы выполняются до взятия этой блокировки.
@@ -142,7 +145,7 @@ def _fetch_external(groups: list[db.Group]) -> dict[tuple[str, str], list[str] |
 
 def _snapshot(inbounds, name, report):
     invalid = []
-    result = parse_panel_snapshot(inbounds, invalid)
+    result = traffic.PanelData.parse(inbounds, invalid)
     for key in invalid:
         detail = f"{name} {key}: недопустимый тип параметра входа"
         if detail not in report.problems:
@@ -150,34 +153,33 @@ def _snapshot(inbounds, name, report):
     return result
 
 
-def _fetch_all(conn, panels: dict[str, Panel], servers, emails, now, report) -> dict[str, Snapshot]:
-    fresh: dict[str, Snapshot] = {}
+def _fetch_all(conn, panels: dict[str, Panel], servers, now, report) -> dict[str, traffic.PanelData]:
+    fresh = {}
     with ThreadPoolExecutor(max_workers=MAX_PARALLEL) as ex:
         futures = {ex.submit(p.list_inbounds): n for n, p in panels.items()}
         for fut in as_completed(futures):
             name = futures[fut]
             revision = servers[name].revision
             try:
-                snap, found = _snapshot(fut.result(), name, report)
+                data = _snapshot(fut.result(), name, report)
             except Exception as e:  # сеть, панель, разбор — сервер живёт на прошлом снимке
                 db.save_error(conn, name, str(e)[:500], now(), revision=revision)
                 report.servers[name] = f"ошибка: {e}"
                 report.problems.append(f"{name}: {e}")
                 continue
-            if not db.save_snapshot(conn, name, snapshot_to_json(snap), now(), revision=revision):
+            if not db.save_snapshot(conn, name, snapshot_to_json(data.endpoints), now(), revision=revision):
                 report.servers[name] = "настройки панели изменились во время запроса"
                 report.problems.append(f"{name}: ответ до изменения настроек панели отброшен")
                 continue
-            fresh[name] = snap
-            emails[name] = found
+            fresh[name] = data
             report.servers[name] = "ok"
     return fresh
 
 
-def _refresh(conn, name: str, panels, servers, fresh, emails, now, report) -> None:
+def _refresh(conn, name: str, panels, servers, fresh, now, report) -> None:
     try:
-        snap, found = _snapshot(panels[name].list_inbounds(), name, report)
-        if not db.save_snapshot(conn, name, snapshot_to_json(snap), now(), revision=servers[name].revision):
+        data = _snapshot(panels[name].list_inbounds(), name, report)
+        if not db.save_snapshot(conn, name, snapshot_to_json(data.endpoints), now(), revision=servers[name].revision):
             raise ValueError("настройки панели изменились во время запроса")
     except Exception as e:
         error = f"не удалось перечитать входы: {e}"
@@ -188,20 +190,18 @@ def _refresh(conn, name: str, panels, servers, fresh, emails, now, report) -> No
                          "WHERE name=? AND COALESCE((SELECT revision FROM server_connection_revisions "
                          "WHERE name=?),0)=?", (error, now(), name, name, servers[name].revision))
         fresh.pop(name, None)  # клиентов по устаревшим данным не трогаем
-        emails.pop(name, None)
         return
-    fresh[name] = snap
-    emails[name] = found
+    fresh[name] = data
 
 
-def _process_deletes(conn, pending, fresh, emails, panels, servers, now, report) -> None:
+def _process_deletes(conn, pending, fresh, panels, servers, now, report) -> None:
     touched: dict[str, list[tuple[int, str]]] = {}
     waiting: dict[str, int] = {}
     for item_id, server, email in pending:
         if server not in fresh:  # сервер не ответил или выключен — удаление ждёт следующего прогона
             waiting[server] = waiting.get(server, 0) + 1
             continue
-        if email not in emails.get(server, set()):  # сырой список: включая выключенные и неопознанные входы
+        if email not in fresh[server].emails:  # сырой список: включая выключенные и неопознанные входы
             db.done_delete(conn, item_id)
             continue
         try:
@@ -213,11 +213,11 @@ def _process_deletes(conn, pending, fresh, emails, panels, servers, now, report)
     for server, n in sorted(waiting.items()):  # отзыв не должен застревать молча
         report.problems.append(f"{server}: ждут удаления или проверки отсутствия: {n} операций — сервер не ответил или выключен")
     for name, items in sorted(touched.items()):
-        _refresh(conn, name, panels, servers, fresh, emails, now, report)
+        _refresh(conn, name, panels, servers, fresh, now, report)
         if name not in fresh:
             continue
         for item_id, email in items:
-            if email in emails[name]:
+            if email in fresh[name].emails:
                 report.problems.append(f"{name}: {email} ещё в панели после запроса удаления")
             else:
                 db.done_delete(conn, item_id)
@@ -270,22 +270,22 @@ def _confirm_revocations(conn, revocations, servers, fresh, panels, now, report)
                 report.servers[server] = detail
 
 
-def _report_unknown(conn, fresh, emails, report) -> None:
+def _report_unknown(conn, fresh, report) -> None:
     """Чужие cl_g-* — в журнал и дашборд, но никогда не удаляем."""
     groups = db.list_groups(conn)  # все, включая выключенные: их клиенты легитимны
     queued = db.pending_deletes(conn)
     for name in sorted(fresh):
         expected = {client_email(g.slug, t.key) for g in groups if name in g.servers for t in TRANSPORTS}
         expected |= {e for _, s, e in queued if s == name}
-        for email in sorted(emails.get(name, set())):
+        for email in sorted(fresh[name].emails):
             if email.startswith(GROUP_PREFIX) and email not in expected:
                 report.problems.append(f"{name}: незнакомый клиент {email} (не удаляется)")
 
 
-def _ensure_clients(conn, groups, fresh, emails, panels, servers, now, report, restart: bool) -> None:
+def _ensure_clients(conn, groups, fresh, panels, servers, now, report, restart: bool) -> None:
     changed: set[str] = set()
     for name in sorted(fresh):
-        snap = fresh[name]
+        snap = fresh[name].endpoints
         for g in groups:
             if name not in g.servers:
                 continue
@@ -325,7 +325,7 @@ def _ensure_clients(conn, groups, fresh, emails, panels, servers, now, report, r
             report.servers[name] = "ожидается перезапуск Xray"
             report.problems.append(f"{name}: перезапуск Xray: {e}")
     for name in sorted(changed):
-        _refresh(conn, name, panels, servers, fresh, emails, now, report)
+        _refresh(conn, name, panels, servers, fresh, now, report)
 
 
 def managed_output(group, servers, *, forecast=None):

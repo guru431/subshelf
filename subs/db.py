@@ -59,6 +59,32 @@ CREATE TABLE IF NOT EXISTS group_pairs (
     slug TEXT PRIMARY KEY REFERENCES groups(slug) ON DELETE CASCADE,
     selection TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS traffic_current (
+    slug TEXT REFERENCES groups(slug) ON DELETE CASCADE,
+    server TEXT, transport TEXT,
+    checked_at TEXT NOT NULL, counted_at TEXT,
+    up INTEGER, down INTEGER, online INTEGER, last_online INTEGER,
+    issue TEXT NOT NULL,
+    PRIMARY KEY(slug, server, transport)
+);
+CREATE TABLE IF NOT EXISTS traffic_daily (
+    slug TEXT REFERENCES groups(slug) ON DELETE CASCADE,
+    server TEXT, transport TEXT, day TEXT,
+    up INTEGER, down INTEGER, online INTEGER,
+    PRIMARY KEY(slug, server, transport, day)
+);
+CREATE INDEX IF NOT EXISTS traffic_by_day ON traffic_daily(day);
+CREATE TRIGGER IF NOT EXISTS reset_group_counters AFTER UPDATE OF uuid, enabled ON groups
+WHEN OLD.uuid != NEW.uuid OR OLD.enabled != NEW.enabled
+BEGIN
+    DELETE FROM traffic_current WHERE slug=NEW.slug AND server!='';
+END;
+CREATE TRIGGER IF NOT EXISTS reset_server_counters AFTER UPDATE OF panel_url, api_token, domain, enabled ON servers
+WHEN OLD.panel_url != NEW.panel_url OR OLD.api_token != NEW.api_token OR OLD.enabled != NEW.enabled
+     OR lower(rtrim(OLD.domain, '.')) != lower(rtrim(NEW.domain, '.'))
+BEGIN
+    DELETE FROM traffic_current WHERE server=NEW.name;
+END;
 CREATE TABLE IF NOT EXISTS external_imports (
     slug TEXT PRIMARY KEY NOT NULL REFERENCES external_sources(slug) ON DELETE CASCADE,
     fingerprints TEXT NOT NULL,
@@ -632,10 +658,14 @@ def update_group(conn, slug: str, title: str, servers: list[str], transports: li
         _set_pairs(conn, slug, servers, transports, selection)
         requested = set(selection if selection is not None else [f"{s}:{t}" for s in servers for t in transports])
         previous = {f"{s}:{t}" for s, t in old.pairs}
+        conn.executemany("DELETE FROM traffic_current WHERE slug=? AND server=? AND transport=?",
+                         [(slug, *pair.split(":")) for pair in previous - requested])
         conn.execute("UPDATE groups SET title=?, servers=?, transports=?, announce=? WHERE slug=?",
                      (title.strip(), json.dumps(servers), json.dumps(transports),
                       announce, slug))
         if current_source != old.source_url:
+            conn.execute("DELETE FROM traffic_current WHERE slug=?", (slug,))
+            conn.execute("DELETE FROM traffic_daily WHERE slug=?", (slug,))
             conn.execute("UPDATE external_sources SET url=? WHERE slug=?", (current_source, slug))
             conn.execute("DELETE FROM import_comparison WHERE slug=?", (slug,))
             conn.execute("DELETE FROM external_imports WHERE slug=?", (slug,))
@@ -674,6 +704,7 @@ def detach_server(conn, name: str, *, version=None, unpublish=None) -> list[tupl
         require_version(version, detach_version(groups))
         for group in groups:
             remaining = [server for server in group.servers if server != name]
+            conn.execute("DELETE FROM traffic_current WHERE slug=? AND server=?", (group.slug, name))
             conn.execute("UPDATE groups SET servers=?, enabled=?, status='pending', published_at=NULL WHERE slug=?",
                          (json.dumps(remaining), int(bool(remaining) and group.enabled), group.slug))
             if group.selection:
@@ -738,6 +769,43 @@ def set_publication_revision(conn, revision: str) -> None:
                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (revision,))
 
 
+def record_traffic(conn, slug, server, transport, at, *, up=None, down=None, online=None,
+                   last_online=None, issue="") -> None:
+    """Внутри транзакции опроса. Пропуск сохраняет базу счётчиков, но не прежний статус онлайн."""
+    key = (slug, server, transport)
+    old = conn.execute("SELECT * FROM traffic_current WHERE slug=? AND server=? AND transport=?", key).fetchone()
+    if old and old["checked_at"] >= at:
+        return
+    sent = received = None
+    counted = None
+    if up is not None and down is not None:
+        counted = at
+        if old and old["counted_at"]:
+            # После сброса учитываем только байты, уже видимые на новом счётчике.
+            sent = up - old["up"] if up >= old["up"] else up
+            received = down - old["down"] if down >= old["down"] else down
+    elif old:
+        counted, up, down = old["counted_at"], old["up"], old["down"]
+    else:
+        up = down = None
+    if old and not last_online:
+        last_online = old["last_online"]
+    conn.execute("INSERT OR REPLACE INTO traffic_current VALUES (?,?,?,?,?,?,?,?,?,?)",
+                 (*key, at, counted, up, down, online, last_online, issue))
+    if sent is not None or online is not None:
+        conn.execute(
+            """INSERT INTO traffic_daily VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(slug, server, transport, day) DO UPDATE SET
+               up=COALESCE(up+excluded.up, up, excluded.up),
+               down=COALESCE(down+excluded.down, down, excluded.down),
+               online=CASE WHEN excluded.online=1 THEN 1 ELSE COALESCE(online, excluded.online) END""",
+            (*key, at[:10], sent, received, online))
+
+
+def prune_traffic(conn, at):
+    conn.execute("DELETE FROM traffic_daily WHERE day < date(?, '-29 days')", (at[:10],))
+
+
 def record_external_import(conn, slug: str, links: set[str], timestamp: str, *, rows=None) -> None:
     row = conn.execute("SELECT fingerprints FROM external_imports WHERE slug=?", (slug,)).fetchone()
     previous = set(json.loads(row["fingerprints"])) if row else set()
@@ -753,6 +821,10 @@ def record_external_import(conn, slug: str, links: set[str], timestamp: str, *, 
         conn.execute("INSERT INTO external_import_nodes VALUES (?,?) "
                      "ON CONFLICT(slug) DO UPDATE SET nodes=excluded.nodes",
                      (slug, json.dumps(node_addresses(rows))))
+        # У провайдера один счётчик на всю подписку. total — лимит.
+        usage = getattr(rows, "provider", {}).get("traffic", {})
+        record_traffic(conn, slug, "", "", timestamp, up=usage.get("upload"), down=usage.get("download"),
+                       issue="" if {"upload", "download"} <= usage.keys() else "Нет полных счётчиков у провайдера")
     latest = conn.execute(
         """INSERT INTO external_import_history
            (slug, imported_at, unique_count, lines, rejected, formats, added, removed, retained)

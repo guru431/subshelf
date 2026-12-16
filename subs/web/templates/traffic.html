@@ -1,0 +1,210 @@
+{% extends "base.html" %}
+{% set provider = selected and selected.source_url is not none %}
+{% set period = 'Сегодня' if days == 1 else 'За ' ~ days ~ ' дней' %}
+{% block title %}Трафик{% if selected %} · {{ selected.title }}{% endif %}{% endblock %}
+{% block heading %}Трафик{% endblock %}
+{% block description %}
+{% if selected %}{{ selected.title }} · {% endif %}{% if transport %}{{ protocols[transport].label }} · {% endif %}
+{% if latest %}{{ 'Последний опрос' if managed else 'Импорт' }} {{ moment(latest) }}{% else %}Пока нет данных{% endif %}
+{% endblock %}
+{% block actions %}
+{% if provider %}
+<a href="{{ P }}/external/{{ group }}" class="button">{{ icon('external') }}Данные провайдера</a>
+{% elif managed %}
+<form method="post" action="{{ P }}/traffic/refresh">
+  <input type="hidden" name="group" value="{{ group }}"><input type="hidden" name="transport" value="{{ transport }}">
+  <input type="hidden" name="days" value="{{ days }}">
+  <button class="primary">{{ icon('sync') }}Опросить панели</button>
+</form>
+{% endif %}
+{% endblock %}
+{% block head %}
+<style>
+.usage-summary {display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:var(--gap)}
+.usage-summary .panel {padding:17px 19px; font-size:13px; color:var(--muted)}
+.usage-summary strong {display:block; font-size:clamp(21px,2vw,30px); letter-spacing:-.03em; color:var(--ink); margin:4px 0}
+.usage-summary a {color:inherit}
+.usage-summary .period-total {border-color:var(--accent); background:var(--soft)}
+.period-total strong {color:var(--accent)}
+.usage-chart {display:flex; gap:4px; height:136px; margin:18px 0 10px; align-items:stretch}
+.usage-bar {display:flex; flex:1; flex-direction:column; justify-content:flex-end; align-items:center; min-width:0}
+.usage-bar i {width:100%; max-width:76px; background:var(--accent)}
+.usage-bar .sent {background:var(--green); border-radius:4px 4px 0 0}
+.usage-bar .no-sample {background:var(--edge); height:2px}
+.usage-bar b {font-size:11px; font-weight:550; margin-bottom:4px; white-space:nowrap}
+.usage-bar small {display:block; color:var(--muted); font-size:11px; margin:6px 0 0; white-space:nowrap}
+.usage-key {display:flex; flex-wrap:wrap; gap:6px 16px; font-size:13px}
+.usage-key span::before {content:""; display:inline-block; width:9px; height:9px; border-radius:3px; margin-right:6px; background:var(--accent)}
+.usage-key span+span::before {background:var(--green)}
+.usage-data :is(td,th):not(:first-child) {text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap}
+.usage-data td:first-child {min-width:132px; overflow-wrap:anywhere}
+.usage-data .muted {font-size:12px}
+.usage-data .table-scroll {margin:12px 0 0}
+.usage-section {margin:26px 0 12px}
+.usage-section h2 {margin:0}
+.usage-data:has(#only-online:checked) tr[data-connected="0"] {display:none}
+@media(max-width:1100px) {
+  .usage-summary {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .usage-summary .panel {margin:0; padding:13px}
+  .usage-summary {margin-bottom:var(--gap)}
+}
+@media(max-width:700px) {
+  .usage-bar b {display:none}
+  .usage-data thead {position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%)}
+  .usage-data :is(table,tbody) {display:block}
+  .usage-data tbody tr {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px 4px; padding:13px 10px; align-items:center}
+  .usage-data tbody tr+tr {border-top:1px solid var(--line)}
+  .usage-data table tbody tr td {min-width:0; border:0; white-space:normal; overflow-wrap:anywhere; padding:0; font-size:12px}
+  .usage-data td[data-label]::before {content:attr(data-label); display:block; font-size:11px; color:var(--muted)}
+  .usage-data tbody tr td:nth-last-child(3) {text-align:left}
+  .usage-data tbody tr td:nth-last-child(2) {text-align:center}
+  .usage-data .usage-days td:first-child {grid-column:1 / 3}
+  .usage-data .usage-days td:first-child:nth-last-child(4) {grid-column:1 / -1}
+  .usage-data .usage-clients td:nth-child(2) {text-align:center}
+  .usage-data .usage-clients td:nth-child(4),.usage-data .usage-clients td:last-child {
+    grid-column:1 / -1; display:flex; justify-content:space-between; order:1; color:var(--muted)
+  }
+  .usage-data .usage-clients td:nth-child(5) {text-align:left}
+  .usage-data .usage-clients td:nth-child(6) {text-align:center}
+  .usage-data .usage-clients td:nth-child(7) {text-align:right}
+  .usage-data .pill {padding:4px 7px; font-size:11px}
+}
+@media(max-width:540px) {
+  .usage-summary .panel {font-size:12px; padding:12px 10px}
+  .usage-summary strong {font-size:19px}
+  .usage-bar small {font-size:10px}
+  .usage-chart {gap:2px}
+}
+</style>
+{% endblock %}
+{% macro amount(t) -%}{{ size(t.up + t.down) if t.counted else '—' }}{%- endmacro %}
+{% macro online(t) -%}
+{% if t.known %}{{ t.online }}{% if t.known < t.count %} <span class="muted" title="Получены не все статусы">(частично)</span>{% endif %}{% else %}—{% endif %}
+{%- endmacro %}
+{% macro volumes(t, label='Всего') -%}
+<td data-label="Получено">{{ size(t.down) if t.counted else '—' }}</td>
+<td data-label="Отправлено">{{ size(t.up) if t.counted else '—' }}</td>
+<td data-label="{{ label }}"><strong>{{ amount(t) }}</strong></td>
+{%- endmacro %}
+{% macro breakdown(caption, rows, subscriptions) %}
+<h2 class="usage-section">{{ caption }}</h2>
+<div class="table-scroll" tabindex="0">
+<table aria-label="{{ caption }}"><thead><tr>
+  <th>{{ 'Подписка' if subscriptions else 'Протокол' }}</th><th>Онлайн</th><th>Счётчики</th>
+  <th>Получено</th><th>Отправлено</th><th>{{ period }}</th>
+</tr></thead><tbody>
+{% for item, summary in rows %}
+<tr>
+  <td>{% if subscriptions %}
+    <a href="{{ P }}/traffic?group={{ item.slug }}&amp;transport={{ transport }}&amp;days={{ days }}">{{ item.title }}</a>
+    <div class="muted">{{ item.slug }}{% if item.source_url %} · Внешняя{% endif %}{% if not item.enabled %} · Выключена{% endif %}</div>
+  {% else %}
+    <a href="{{ P }}/traffic?group={{ group }}&amp;transport={{ item.key }}&amp;days={{ days }}">{{ item.label }}</a>
+  {% endif %}</td>
+  <td data-label="Онлайн">{{ online(summary.current) }}</td><td data-label="Счётчики">{{ amount(summary.current) }}</td>
+  {{ volumes(summary.period, period) }}
+</tr>
+{% endfor %}
+</tbody></table>
+</div>
+{% endmacro %}
+{% block body %}
+{% if not groups %}
+<section class="panel"><h2>Подписок пока нет</h2><a href="{{ P }}/">К созданию подписки</a></section>
+{% else %}
+<form method="get" action="{{ P }}/traffic">
+  <label>Подписка<select name="group"><option value="">Все подписки</option>
+  {% for g in groups %}<option value="{{ g.slug }}" {% if group == g.slug %}selected{% endif %}>{{ g.title }} · {{ g.slug }}</option>{% endfor %}
+  </select></label>
+  {% if not provider %}
+  <label>Протокол<select name="transport"><option value="">Все протоколы</option>
+  {% for t in transports %}<option value="{{ t.key }}" {% if transport == t.key %}selected{% endif %}>{{ t.label }}</option>{% endfor %}
+  </select></label>
+  {% endif %}
+  <label>Период<select name="days">
+    {% for n in (1, 7, 30) %}<option value="{{ n }}" {% if days == n %}selected{% endif %}>{{ 'Сегодня' if n == 1 else n ~ ' дней' }}</option>{% endfor %}
+  </select></label>
+  <button>Показать</button>{% if group or transport %}<a href="{{ P }}/traffic?days={{ days }}">Сбросить фильтры</a>{% endif %}
+</form>
+<div class="usage-data">
+{% set current = total.current %}
+{% set usage = total.period %}
+<div class="usage-summary">
+  <div class="panel period-total">{{ period }}<strong>{{ amount(usage) }}</strong>Получено и отправлено</div>
+  <div class="panel">С последнего сброса<strong>{{ amount(current) }}</strong>
+    {% if current.counted %}<span title="Получено">↓ {{ size(current.down) }}</span> · <span title="Отправлено">↑ {{ size(current.up) }}</span>{% else %}Нет показаний{% endif %}
+  </div>
+  <div class="panel">Получено за период<strong>{{ size(usage.down) if usage.counted else '—' }}</strong>Отправлено {{ size(usage.up) if usage.counted else '—' }}</div>
+  {% if managed %}
+  <div class="panel"><a href="#clients">Клиенты онлайн<strong>{{ current.online if current.known else '—' }}</strong>Статус известен у {{ current.known }} из {{ managed|length }}</a></div>
+  {% else %}
+  <div class="panel">Дни с замерами<strong>{{ daily.values()|selectattr('counted')|list|length }} из {{ days }}</strong>За выбранный период</div>
+  {% endif %}
+</div>
+{% if current.count > managed|length %}
+<p class="muted">У внешних подписок учитывается общий расход, который провайдер передал при импорте. Разбивка по протоколам и список клиентов доступны только для управляемых подписок.</p>
+{% endif %}
+{% if not current.count and not usage.count %}
+<p class="notice">Для выбранного протокола нет клиентов и замеров.</p>
+{% elif managed and not latest %}
+<p class="notice">Опросите панели или дождитесь синхронизации, чтобы получить текущие показания.</p>
+{% elif managed and current.known < managed|length %}
+<p class="notice">Часть статусов недоступна или старше двух минут. Для обновления нажмите «Опросить панели». <a href="#clients">Статусы клиентов</a></p>
+{% endif %}
+{% if (latest or not managed) and (cached or current.counted < current.count) %}
+<p class="notice">В итог входят показания {{ current.counted }} из {{ current.count }} счётчиков.{% if cached %} Для {{ cached }} из них взяты предыдущие значения.{% endif %}</p>
+{% endif %}
+{% if usage.count %}
+<section class="panel">
+  <div class="toolbar"><h2>Расход по дням</h2><div class="usage-key"><span>Получено</span><span>Отправлено</span></div></div>
+  {% if days > 1 and peak %}
+  <div class="usage-chart" aria-hidden="true">
+    {% for day, t in daily.items()|reverse %}
+    <div class="usage-bar" title="{{ day }} · {{ amount(t) }}{% if t.known %} · В сети {{ t.online }}{% endif %}">
+      {% if days == 7 %}<b>{{ amount(t) }}</b>{% endif %}
+      {% if t.up or t.down %}
+      <i class="sent" style="height:{{ t.up * 69 / peak }}%"></i><i style="height:{{ t.down * 69 / peak }}%"></i>
+      {% else %}<i class="no-sample"></i>{% endif %}
+      <small>{% if days == 7 or loop.index0 % 5 == 0 or loop.last %}{{ day[8:] }}.{{ day[5:7] }}{% else %}&nbsp;{% endif %}</small>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+  <details {% if days == 1 or not peak %}open{% endif %}><summary>Показания по дням{% if managed %} и активные клиенты{% endif %}</summary>
+    <div class="table-scroll" tabindex="0"><table class="usage-days" aria-label="Показания по дням">
+    <thead><tr><th>Дата</th>{% if managed %}<th>Были в сети</th>{% endif %}<th>Получено</th><th>Отправлено</th><th>Всего</th></tr></thead>
+    <tbody>{% for day, t in daily.items() if t.count %}
+    <tr><td>{{ day[8:] }}.{{ day[5:7] }}.{{ day[:4] }}</td>{% if managed %}<td data-label="Были в сети">{{ t.online if t.known else '—' }}</td>{% endif %}{{ volumes(t) }}</tr>
+    {% endfor %}</tbody></table></div>
+  </details>
+</section>
+{% endif %}
+{% if not usage.counted %}<p class="muted">Расход за период появится после двух замеров. Первый задаёт начальные показания.</p>{% endif %}
+{% if not group and by_group %}{{ breakdown('По подпискам', by_group, true) }}{% endif %}
+{% if not transport and by_protocol %}{{ breakdown('По протоколам', by_protocol, false) }}{% endif %}
+{% if managed %}
+<div id="clients" class="toolbar usage-section">
+  <h2>Клиенты 3x-ui</h2>
+  {% if current.online %}<label><input id="only-online" type="checkbox">Только онлайн</label>{% endif %}
+</div>
+<p class="muted">Один клиент — одна подписка на сервере и протоколе. Несколько устройств могут использовать одного клиента. Статус онлайн действует две минуты с момента опроса.</p>
+<div class="table-scroll" tabindex="0">
+<table class="usage-clients" aria-label="Клиенты 3x-ui"><thead><tr><th>Подписка и сервер</th><th>Протокол</th><th>Статус</th><th>Был в сети · UTC</th><th>Получено</th><th>Отправлено</th><th>Всего</th><th>Замер</th></tr></thead>
+<tbody>{% for r in managed %}
+<tr data-connected="{{ 1 if r.online else 0 }}">
+  <td><a href="{{ P }}/traffic?group={{ r.slug }}&amp;days={{ days }}">{{ titles[r.slug] }}</a><div class="muted">{{ servers[r.server].display_name if r.server in servers else r.server }} · {{ r.slug }}</div></td>
+  <td>{{ protocols[r.transport].label }}</td>
+  <td>{% if r.online is not none %}<span class="pill {{ 'ready' if r.online else 'off' }}">{{ 'Онлайн' if r.online else 'Офлайн' }}</span>{% endif %}
+    {% if r.issue %}<div class="muted">{{ r.issue }}</div>{% endif %}</td>
+  <td data-label="Был в сети · UTC">{{ moment(r.last_online) }}</td>
+  <td data-label="Получено">{{ size(r.down) if r.down is not none else '—' }}</td>
+  <td data-label="Отправлено">{{ size(r.up) if r.up is not none else '—' }}</td>
+  <td data-label="Всего"><strong>{{ size(r.up + r.down) if r.up is not none and r.down is not none else '—' }}</strong></td>
+  <td data-label="Замер">{{ moment(r.counted_at) }}</td>
+</tr>
+{% endfor %}</tbody></table></div>
+{% endif %}
+<p class="muted">Расход — прирост счётчиков за календарные дни по времени сервера. После перерыва весь прирост относится к дню следующего замера.{% if managed %} В сети за день учитывается каждый клиент, замеченный онлайн хотя бы при одном опросе. Короткие подключения можно пропустить.{% endif %}</p>
+</div>
+{% endif %}
+{% endblock %}

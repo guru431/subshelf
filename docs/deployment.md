@@ -52,6 +52,24 @@ To relay an external HTTPS subscription, choose **Внешняя подписк�
 
 Run `subshelf sync` on Linux as the service user with the service environment. Run `subshelf sync --dry-run` to compare links available in saved snapshots with the conditional forecast after client creation. Missing snapshots, unavailable inbounds and disabled clients remain visible. In the editor, Happ and NekoBox counts reflect known transport support. Actual connection parameters still need measurement. Set a scheduler to run synchronization periodically, for example every 15 minutes. Check the sync history and then open the group's URL in a compatible client. Exported URLs and QR codes are under `$SUBS_HOME/data/export` by default. Export aborts as a batch if a managed file was edited locally or a destination name is occupied.
 
+## Clients and traffic
+
+Open **Трафик** from the navigation or a subscription card. Filter by subscription, VLESS transport and calendar period (today, 7 or 30 days including today). **Только онлайн** shows the clients reported online in the latest poll. The dashboard reads the private registry. Loading a page makes no panel requests.
+
+Each `subshelf sync` reuses the [3x-ui inbound counters](https://github.com/MHSanaei/3x-ui/blob/v3.6.0/frontend/src/pages/api-docs/endpoints.ts#L104-L107) and requests the [online client list](https://github.com/MHSanaei/3x-ui/blob/v3.6.0/frontend/src/pages/api-docs/endpoints.ts#L846-L851) once per responding panel. **Опросить панели** and `subshelf traffic` collect fresh readings without modifying clients, publishing files or running checks. The command exits with 1 for incomplete client data and 0 for a complete poll.
+
+For regular online observations, schedule `subshelf traffic` every minute as the service account with the same environment as synchronization. This Linux example uses cron.
+
+```cron
+* * * * * /opt/subshelf/.venv/bin/subshelf traffic
+```
+
+An online client is one 3x-ui account for a selected subscription, server and transport. Multiple devices can share one account. Subshelf checks the managed name and UUID against the group, skips disabled subscriptions and servers, and stores no client IPs or device identifiers in the statistics. Control-group probes also contribute to traffic. The dashboard treats online observations older than two minutes as unknown when loading the page. A failed poll preserves the last counters and marks the missing data. The daily activity count includes each client seen online at least once that day. Polling can miss short connections.
+
+The first reading sets a baseline. Each later reading contributes the increase in upload and download bytes to the day of the poll in server time. A decreasing counter contributes its new value. The report cannot reconstruct traffic before a reset between polls or split a gap across days. Daily totals cover the last 30 days. Rotating a group starts new counters while retaining its daily history. Deleting a group removes its statistics.
+
+External subscriptions contribute only the provider's upload and download counters from successful imports when both are available. The provider's `total` field is a quota. Changing the source starts a new history. External subscriptions have no per-transport or online data.
+
 ## Publication results
 
 | Result | Files |

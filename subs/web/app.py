@@ -17,7 +17,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse,
 from fastapi.templating import Jinja2Templates
 from starlette.concurrency import run_in_threadpool
 
-from .. import db, external as sources, webauth
+from .. import db, external as sources, traffic, webauth
 from ..links import ServerView, group_links, missing_parameters
 from ..checks import db as cdb
 from ..checks import names as check_names
@@ -36,7 +36,8 @@ from ..model import parse_panel_snapshot, snapshot_from_json, snapshot_to_json
 from ..panel import PanelClient
 from ..publish import NB_SUFFIX, SAFE_HEADER_RE, TOKEN_RE, invalid_variants, served_problems
 from ..sync import preview_sync
-from ..transports import TRANSPORTS, client_email
+from ..transports import BY_KEY, TRANSPORTS, client_email
+from . import traffic as traffic_view
 from .reports import sync_report
 from .checks import current_runs, group_badge, missing_links
 from .checks import register as register_checks
@@ -331,6 +332,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                 rows.append((g, url, ready, state, badges.get(g.slug, waiting)))
             stamp = now()
             response = page(request, "groups.html", registry=c, rows=rows, info=info, saved=saved,
+                            usage=traffic_view.cards(c, groups, servers, stamp), size=traffic_size,
                             first_server=next((s for s in servers.values() if s.enabled), None),
                             server_titles={s.name: s.display_name for s in servers.values()},
                             polling=any(not r["finished_at"] for r in runs),
@@ -340,6 +342,32 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                             sync_status=runs[:1])
             response.headers["Cache-Control"] = "no-store"
             return response
+
+    @app.get("/traffic", response_class=HTMLResponse)
+    def traffic_page(request: Request, group: str = "", transport: str = "", days: int = 7):
+        if days not in (1, 7, 30) or transport and transport not in BY_KEY:
+            return PlainTextResponse("Неизвестный период или протокол", 400)
+        with conn() as c:
+            c.execute("BEGIN")
+            groups = db.list_groups(c)
+            selected = next((g for g in groups if g.slug == group), None)
+            if group and not selected:
+                return PlainTextResponse("Подписка не найдена", 404)
+            if selected and selected.source_url:
+                transport = ""
+            servers = {s.name: s for s in db.list_servers(c)}
+            stats = traffic_view.report(c, groups, servers, now(), group, transport, days)
+            response = page(request, "traffic.html", registry=c, groups=groups, servers=servers,
+                            titles={g.slug: g.title for g in groups}, protocols=BY_KEY, group=group,
+                            selected=selected, transport=transport, days=days, size=traffic_size, **stats)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+
+    @app.post("/traffic/refresh")
+    def refresh_traffic(group: str = Form(""), transport: str = Form(""), days: int = Form(7)):
+        with conn() as c:
+            traffic.refresh(c, panel_for, now())
+        return back(f"traffic?group={quote(group)}&transport={quote(transport)}&days={days}")
 
     def share_version(c, g):
         return db.fingerprint(cfg.public_base + "/" + db.release(c, g)["version"])

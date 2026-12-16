@@ -17,7 +17,7 @@ def smoke():
     cfg.web_auth.parent.mkdir()
     webauth.set_password(cfg.web_auth, "test", "wheel-test", iterations=1000)
     with TestClient(app.create_app(cfg, now=lambda: "2026-12-16T12:00:00")) as client:
-        for path in ("/", "/settings", "/checks", "/sync", "/static/icon.svg", "/static/apple-touch-icon.png",
+        for path in ("/", "/settings", "/checks", "/sync", "/traffic", "/static/icon.svg", "/static/apple-touch-icon.png",
                      "/static/onest-latin.woff2", "/static/onest-cyrillic.woff2", "/static/shelves.svg"):
             response = client.get(path, auth=("test", "wheel-test"))
             assert response.status_code == 200 and response.content, path

@@ -37,6 +37,10 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
         group = db.create_group(conn, "my", "Подписка для теста", ["pl01", "de02"],
                                 [transport.key for transport in TRANSPORTS], "Объявление", NOW)
         db.set_group_status(conn, group.slug, "published 16/16", NOW)
+        for name, key in group.pairs:
+            db.record_traffic(conn, group.slug, name, key, "2026-12-14T12:00:00", up=1024, down=2048, online=False)
+            db.record_traffic(conn, group.slug, name, key, "2026-12-15T11:59:30", up=2048, down=4096,
+                              online=(name, key) == ("pl01", "tcp-tls"))
         conn.commit()
         cfg.pub_dir.mkdir()
         body = render_body([f"vless://{group.uuid}@{transport.host}.{name}.example.org:443"
@@ -134,10 +138,27 @@ def test_dashboard_chromium(tmp_path, monkeypatch):
                     page.keyboard.press("Escape")
                     assert not dialog.is_visible()
                     page.set_viewport_size({"width": 320, "height": 844})
-                    for path in ("/sync", "/servers", "/revocations", "/checks/channels", "/checks/names",
+                    for path in ("/sync", "/traffic", "/servers", "/revocations", "/checks/channels", "/checks/names",
                                  "/checks", "/settings", "/checks/plan", "/checks/compare"):
                         assert page.goto(origin + path).ok
                         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), path
+                    page.goto(origin)
+                    page.locator('#card-my a[href*="/traffic"]').click()
+                    assert page.locator("select[name=group]").input_value() == "my"
+                    assert page.locator(".period-total strong").inner_text() == "48 КиБ"
+                    page.get_by_label("Только онлайн").check()
+                    assert page.locator(".usage-clients tbody tr:visible").count() == 1
+                    assert page.locator(".usage-clients tbody tr:visible").get_by_text("TCP TLS").is_visible()
+                    assert page.locator(".usage-data .table-scroll:visible").evaluate_all(
+                        "(tables) => tables.every(t => t.scrollWidth <= t.clientWidth)")
+                    page.get_by_role("link", name="TCP TLS", exact=True).click()
+                    assert page.locator(".period-total strong").inner_text() == "6 КиБ"
+                    page.locator("select[name=days]").select_option("30")
+                    page.get_by_role("button", name="Показать", exact=True).click()
+                    assert page.locator(".usage-bar").count() == 30
+                    page.get_by_role("button", name="Опросить панели").click()
+                    browser_api.expect(page.locator(".usage-clients")).to_contain_text("Клиент подписки не найден")
+                    assert page.locator("select[name=transport]").input_value() == "tcp-tls"
                     page.set_viewport_size({"width": 1440, "height": 900})
                     page.goto(origin + "/servers")
                     page.get_by_role("button", name="Изменить pl01").click()

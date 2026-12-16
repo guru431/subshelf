@@ -54,6 +54,12 @@ class PanelClient:
             raise PanelError("список входов отсутствует или имеет неверный формат")
         return inbounds
 
+    def online_clients(self) -> set[str]:
+        emails = _call(self._http, "POST", "panel/api/clients/onlines", timeout=5.0)
+        if not isinstance(emails, list) or not all(isinstance(email, str) for email in emails):
+            raise PanelError("панель не вернула список клиентов онлайн")
+        return {email for email in emails if email.startswith(GROUP_PREFIX)}
+
     def add_client(self, email: str, uuid: str, inbound_id: int, flow: str = "") -> None:
         _guard(email)
         # UUID — полем "id": с "uuid" панель молча генерирует свой (ранбук §5.12)

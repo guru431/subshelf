@@ -15,7 +15,7 @@ from pathlib import Path
 
 import httpx
 
-from . import db, webauth
+from . import db, traffic, webauth
 from .export import delivery_batch, export_groups, export_path
 from .checks import cli as checks_cli
 from .checks import settings as check_settings
@@ -237,6 +237,7 @@ def main(argv=None) -> int:
     p = sub.add_parser("sync", help="опросить панели, досоздать клиентов, опубликовать подписки")
     p.add_argument("--dry-run", action="store_true", help="прогноз по сохранённым снимкам без запросов к панелям")
     p.add_argument("--run-id", type=int, help=argparse.SUPPRESS)
+    sub.add_parser("traffic", help="обновить трафик и список клиентов онлайн без публикации")
     p = sub.add_parser("import-servers", help="заполнить реестр и выпустить API-токены панелей")
     p.add_argument("--inventory", required=True, type=Path)
     p.add_argument("--creds-dir", required=True, type=Path)
@@ -321,6 +322,10 @@ def _dispatch(args, cfg):
         return _set_web_password(cfg, args.user)
     conn = db.connect(cfg.db)
     try:
+        if args.cmd == "traffic":
+            issues = traffic.refresh(conn, lambda s: PanelClient(s.panel_url, s.api_token), now_iso())
+            print(f"Опрос завершён. Клиентов с неполными данными: {issues}")
+            return int(bool(issues))
         if args.cmd == "sync":
             run_id = args.run_id or db.begin_sync_run(conn, "CLI", now_iso())
             try:
