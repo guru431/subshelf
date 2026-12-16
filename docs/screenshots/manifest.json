@@ -1,0 +1,101 @@
+[
+  {
+    "file": "subscriptions.png",
+    "viewport": [
+      1440,
+      1100
+    ],
+    "theme": "dark",
+    "language": "ru"
+  },
+  {
+    "file": "traffic.png",
+    "viewport": [
+      1440,
+      1000
+    ],
+    "theme": "dark",
+    "language": "ru"
+  },
+  {
+    "file": "checks.png",
+    "viewport": [
+      1440,
+      1000
+    ],
+    "theme": "dark",
+    "language": "ru"
+  },
+  {
+    "file": "group.png",
+    "viewport": [
+      1440,
+      1000
+    ],
+    "theme": "dark",
+    "language": "ru"
+  },
+  {
+    "file": "servers.png",
+    "viewport": [
+      1440,
+      1000
+    ],
+    "theme": "dark",
+    "language": "ru"
+  },
+  {
+    "file": "sync.png",
+    "viewport": [
+      1440,
+      1000
+    ],
+    "theme": "dark",
+    "language": "ru"
+  },
+  {
+    "file": "external.png",
+    "viewport": [
+      1440,
+      1000
+    ],
+    "theme": "dark",
+    "language": "ru"
+  },
+  {
+    "file": "channels.png",
+    "viewport": [
+      1440,
+      1000
+    ],
+    "theme": "dark",
+    "language": "ru"
+  },
+  {
+    "file": "imports.png",
+    "viewport": [
+      1440,
+      1000
+    ],
+    "theme": "dark",
+    "language": "ru"
+  },
+  {
+    "file": "subscriptions-mobile.png",
+    "viewport": [
+      430,
+      932
+    ],
+    "theme": "dark",
+    "language": "ru"
+  },
+  {
+    "file": "traffic-mobile.png",
+    "viewport": [
+      430,
+      932
+    ],
+    "theme": "dark",
+    "language": "ru"
+  }
+]
