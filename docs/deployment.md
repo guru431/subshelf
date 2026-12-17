@@ -1,6 +1,8 @@
 # Deployment
 
-These examples use Linux, systemd and Apache. Use 3x-ui 3.6.x panels with HTTPS and API tokens.
+These [examples](../examples/) use Linux, systemd and Apache. Use 3x-ui 3.6.x panels with HTTPS and API tokens.
+
+The standalone Git history starts with the extraction of Subshelf. The parent infrastructure project retains the earlier source history and site-specific deployment instructions.
 
 ## Wire the public proxy endpoints
 
