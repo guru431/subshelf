@@ -1,16 +1,15 @@
 import json
 import re
+from contextlib import closing
 
 import pytest
-from fastapi.testclient import TestClient
 
+from factory import Dashboard, check_channels
 from subs import db
 from subs.checks import db as cdb
 from subs.checks import names
-from factory import check_channels
 from subs.config import Config
 from subs.transports import TRANSPORTS
-from subs.web.app import create_app
 
 T0 = "2026-10-07T02:00:00"
 
@@ -19,27 +18,28 @@ def form_plan(client):
     return re.search('name="plan" value="([^"]+)"', client.get("/checks/names").text)[1]
 
 
+@pytest.fixture(scope="module")
+def dashboard():
+    def txt(q):
+        return ['"13238 | 37.9.64.0/21 | RU"'] if "origin" in q else ['"13238 | RU | ripencc | 2004 | YANDEX, RU"']
+
+    lookup = names.Lookup(a=lambda n: ["198.51.100.27"], txt=txt, whitelist=lambda: {"ya.ru"})
+    return Dashboard(trigger_sync=lambda: None, now=lambda: T0, name_lookup=lookup)
+
+
 @pytest.fixture
-def web(tmp_path, web_auth):
+def web(tmp_path, web_auth, dashboard):
     cfg = Config(db=tmp_path / "s.sqlite", pub_dir=tmp_path / "pub", public_base="https://subscriptions.example.org",
                  root_path="/subs", lock=tmp_path / "l", log=tmp_path / "log", checks_db=tmp_path / "c.sqlite",
                  web_auth=web_auth[0])
-    s = db.connect(cfg.db)
-    for i, (n, cc) in enumerate([("localnode", "RU"), ("ru01", "RU"), ("es02", "EE")]):
-        db.upsert_server(s, db.Server(name=n, panel_url=f"https://h{i}:1/p", api_token="t",
-                                      domain=f"{n}.nodes.example.org", country=cc, position=i))
-    db.create_group(s, "my", "_My", ["localnode", "ru01", "es02"], [t.key for t in TRANSPORTS], "", T0)
-    c = cdb.connect(cfg.checks_db)
-    for ch in check_channels():
-        cdb.seed_channel(c, ch)
-
-    def txt(q):
-        return ['"13238 | 37.9.64.0/21 | RU"'] if "origin" in q else ['"13238 | RU | ripencc | 2004 | YANDEX, RU"']
-    lookup = names.Lookup(a=lambda n: ["198.51.100.27"], txt=txt, whitelist=lambda: {"ya.ru"})
-    app = create_app(cfg, trigger_sync=lambda: None, now=lambda: T0, name_lookup=lookup)
-    yield TestClient(app, headers=web_auth[1]), s, c
-    s.close()
-    c.close()
+    with closing(db.connect(cfg.db)) as s, closing(cdb.connect(cfg.checks_db)) as c:
+        for i, (n, cc) in enumerate([("localnode", "RU"), ("ru01", "RU"), ("es02", "EE")]):
+            db.upsert_server(s, db.Server(name=n, panel_url=f"https://h{i}:1/p", api_token="t",
+                                          domain=f"{n}.nodes.example.org", country=cc, position=i))
+        db.create_group(s, "my", "_My", ["localnode", "ru01", "es02"], [t.key for t in TRANSPORTS], "", T0)
+        cdb.seed_channels(c, check_channels())
+        with dashboard.client(cfg, web_auth[1]) as client:
+            yield client, s, c
 
 
 def test_form_shows_group_servers_channels_and_nav(web):

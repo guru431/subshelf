@@ -11,7 +11,7 @@ import qrcode
 from fastapi.testclient import TestClient
 
 from conftest import basic
-from factory import server_inbounds
+from factory import Dashboard, server_inbounds
 from subs import db, external
 from subs.checks import db as cdb
 from subs.config import Config
@@ -40,19 +40,24 @@ def make_cfg(tmp_path, web_auth_path):
                   checks_db=tmp_path / "c.sqlite", web_auth=web_auth_path)
 
 
+@pytest.fixture(scope="module")
+def dashboard():
+    triggered = []
+    return Dashboard(trigger_sync=lambda: triggered.append(1), panel_for=lambda s: Panel(), now=lambda: T0), triggered
+
+
 @pytest.fixture
-def web(tmp_path, web_auth):
+def web(tmp_path, web_auth, dashboard):
+    app, triggered = dashboard
+    triggered.clear()
     path, headers = web_auth
     cfg = make_cfg(tmp_path, path)
-    conn = db.connect(cfg.db)
-    for i, n in enumerate(["pl01", "de02"]):
-        db.upsert_server(conn, db.Server(name=n, panel_url=f"https://h{i}:1/p", api_token="t",
-                                         domain=f"{n}.nodes.example.org", country="PL", position=i))
-    triggered = []
-    app = create_app(cfg, trigger_sync=lambda: triggered.append(1), panel_for=lambda s: Panel(),
-                     now=lambda: T0)
-    yield TestClient(app, headers=headers), conn, triggered
-    conn.close()
+    with closing(db.connect(cfg.db)) as conn:
+        for i, n in enumerate(["pl01", "de02"]):
+            db.upsert_server(conn, db.Server(name=n, panel_url=f"https://h{i}:1/p", api_token="t",
+                                             domain=f"{n}.nodes.example.org", country="PL", position=i))
+        with app.client(cfg, headers) as client:
+            yield client, conn, triggered
 
 
 @pytest.mark.parametrize("headers", [

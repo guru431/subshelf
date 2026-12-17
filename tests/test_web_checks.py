@@ -1,39 +1,40 @@
 import json
+from contextlib import closing
 from types import SimpleNamespace
 from urllib.parse import unquote
 
 import pytest
-from fastapi.testclient import TestClient
 
+from factory import Dashboard, check_channels
 from subs import db
 from subs.checks import db as cdb
 from subs.checks import jobs, settings
-from factory import check_channels
 from subs.config import Config
 from subs.transports import TRANSPORTS
 from subs.web import checks as web_checks
-from subs.web.app import create_app
 from subs.web.checks import group_badge
 
 T0 = "2026-10-01T12:00:00"
 
 
+@pytest.fixture(scope="module")
+def dashboard():
+    return Dashboard(trigger_sync=lambda: None, now=lambda: T0)
+
+
 @pytest.fixture
-def web(tmp_path, web_auth):
+def web(tmp_path, web_auth, dashboard):
     cfg = Config(db=tmp_path / "s.sqlite", pub_dir=tmp_path / "pub", public_base="https://192.0.2.10",
                  root_path="/subs", lock=tmp_path / "l", log=tmp_path / "log", checks_db=tmp_path / "c.sqlite",
                  web_auth=web_auth[0], status_dir=tmp_path / "status")
-    s = db.connect(cfg.db)
-    for i, n in enumerate(["pl01", "uk01"]):
-        db.upsert_server(s, db.Server(name=n, panel_url=f"https://h{i}:1/p", api_token="t", domain=f"{n}.nodes.example.org",
-                                      country="PL", position=i))
-    db.create_group(s, "my", "_My", ["pl01", "uk01"], [t.key for t in TRANSPORTS], "", T0)
-    c = cdb.connect(cfg.checks_db)
-    for ch in check_channels():
-        cdb.seed_channel(c, ch)
-    yield TestClient(create_app(cfg, trigger_sync=lambda: None, now=lambda: T0), headers=web_auth[1]), s, c
-    s.close()
-    c.close()
+    with closing(db.connect(cfg.db)) as s, closing(cdb.connect(cfg.checks_db)) as c:
+        for i, n in enumerate(["pl01", "uk01"]):
+            db.upsert_server(s, db.Server(name=n, panel_url=f"https://h{i}:1/p", api_token="t", domain=f"{n}.nodes.example.org",
+                                          country="PL", position=i))
+        db.create_group(s, "my", "_My", ["pl01", "uk01"], [t.key for t in TRANSPORTS], "", T0)
+        cdb.seed_channels(c, check_channels())
+        with dashboard.client(cfg, web_auth[1]) as client:
+            yield client, s, c
 
 
 def state(c, cell, status, stage="", params=None, instance=""):

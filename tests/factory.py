@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 from subs.checks.db import Channel
+from subs.checks.names import Lookup
 
 RFC_PRIV_HEX = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
 RFC_PUB_HEX = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
@@ -15,6 +18,31 @@ def b64url(hexstr: str) -> str:
 
 PRIV = b64url(RFC_PRIV_HEX)
 PUB = b64url(RFC_PUB_HEX)
+
+
+class Dashboard:
+    """Маршруты создаются раз на модуль, файлы и HTTP-клиент — заново для каждого теста."""
+
+    def __init__(self, *, now, trigger_sync, panel_for=None, name_lookup=None):
+        self._cfg = SimpleNamespace()
+        self._options = dict(now=now, trigger_sync=trigger_sync, panel_for=panel_for,
+                             name_lookup=name_lookup or Lookup(a=lambda _: [], txt=lambda _: [], whitelist=set))
+        self._app = None
+
+    @contextmanager
+    def client(self, cfg, headers):
+        from fastapi.testclient import TestClient
+
+        from subs.web.app import create_app
+
+        vars(self._cfg).update(vars(cfg))
+        try:
+            if self._app is None:
+                self._app = create_app(self._cfg, **self._options)
+            with TestClient(self._app, headers=headers) as client:
+                yield client
+        finally:
+            vars(self._cfg).clear()
 
 
 def check_channels():
