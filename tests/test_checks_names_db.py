@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 
 import pytest
 
@@ -10,10 +11,9 @@ CELLS = [("target", "home", "ru01", "a.ru"), ("dpi", "home", "ru01", "a.ru"), ("
 
 
 @pytest.fixture
-def c(tmp_path):
-    conn = cdb.connect(tmp_path / "c.sqlite")
-    yield conn
-    conn.close()
+def c():
+    with closing(cdb.connect(":memory:")) as conn:
+        yield conn
 
 
 def test_create_and_take_one_server_batch(c):

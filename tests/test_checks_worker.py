@@ -1,7 +1,9 @@
 import base64
+from contextlib import closing
 from datetime import datetime, timedelta
 import json
 import sqlite3
+from shutil import copyfile
 from types import SimpleNamespace
 
 import pytest
@@ -62,20 +64,21 @@ class Runner:
 
 
 @pytest.fixture
-def env(tmp_path):
+def env(tmp_path, sqlite_templates):
+    registry, checks = sqlite_templates
     spath, cpath = tmp_path / "s.sqlite", tmp_path / "c.sqlite"
-    s = sdb.connect(spath)
-    for i, n in enumerate(["pl01", "uk01"]):
-        sdb.upsert_server(s, sdb.Server(name=n, panel_url=f"https://h{i}:1/p", api_token="t",
-                                        domain=f"{n}.nodes.example.org", country="PL", position=i))
-    sdb.create_group(s, "my", "_My", ["pl01", "uk01"], TRS, "", T0)
-    sdb.set_setting(s, "check_mail_to", "operator@example.org")
-    s.close()
-    c = cdb.connect(cpath)
-    cdb.upsert_channel(c, cdb.Channel("home", "Дом", "direct", "", "ip:198.51.100.17", "wired"))
-    cdb.upsert_channel(c, cdb.Channel("mts", "МТС", "socks", "192.0.2.20:43132", "asn:AS64496", "mobile",
-                                      position=1))
-    c.close()
+    copyfile(registry, spath)
+    copyfile(checks, cpath)
+    with closing(sdb.connect(spath)) as s, closing(cdb.connect(cpath)) as c:
+        for i, n in enumerate(["pl01", "uk01"]):
+            sdb.upsert_server(s, sdb.Server(name=n, panel_url=f"https://h{i}:1/p", api_token="t",
+                                            domain=f"{n}.nodes.example.org", country="PL", position=i))
+        sdb.create_group(s, "my", "_My", ["pl01", "uk01"], TRS, "", T0)
+        sdb.set_setting(s, "check_mail_to", "operator@example.org")
+        cdb.seed_channels(c, [
+            cdb.Channel("home", "Дом", "direct", "", "ip:198.51.100.17", "wired"),
+            cdb.Channel("mts", "МТС", "socks", "192.0.2.20:43132", "asn:AS64496", "mobile", position=1),
+        ])
     opened = []
 
     def opener(connect, path):

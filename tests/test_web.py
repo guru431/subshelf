@@ -2,6 +2,7 @@ import base64
 import json
 import sqlite3
 from contextlib import closing
+from shutil import copyfile
 from dataclasses import replace
 from html import escape
 
@@ -41,17 +42,19 @@ def make_cfg(tmp_path, web_auth_path):
 
 
 @pytest.fixture(scope="module")
-def dashboard():
+def dashboard(cached_dashboard_templates):
     triggered = []
     return Dashboard(trigger_sync=lambda: triggered.append(1), panel_for=lambda s: Panel(), now=lambda: T0), triggered
 
 
 @pytest.fixture
-def web(tmp_path, web_auth, dashboard):
+def web(tmp_path, web_auth, dashboard, sqlite_templates):
     app, triggered = dashboard
     triggered.clear()
     path, headers = web_auth
     cfg = make_cfg(tmp_path, path)
+    registry, _ = sqlite_templates
+    copyfile(registry, cfg.db)
     with closing(db.connect(cfg.db)) as conn:
         for i, n in enumerate(["pl01", "de02"]):
             db.upsert_server(conn, db.Server(name=n, panel_url=f"https://h{i}:1/p", api_token="t",
@@ -67,16 +70,18 @@ def web(tmp_path, web_auth, dashboard):
     {"Authorization": "Basic !!!"},
     {"Authorization": "Bearer pw"},
 ], ids=["нет", "пароль", "логин", "мусор", "не-basic"])
-def test_dashboard_requires_own_basic_auth(tmp_path, web_auth, headers):
+def test_dashboard_requires_own_basic_auth(tmp_path, web_auth, headers, dashboard):
     """Сокет открыт всем процессам www-data: пароль проверяет само приложение, не только Apache."""
-    c = TestClient(create_app(make_cfg(tmp_path, web_auth[0]), trigger_sync=lambda: None, now=lambda: T0))
-    r = c.get("/", headers=headers)
-    assert r.status_code == 401 and r.headers["www-authenticate"] == 'Basic realm="subs"'
-    r = c.post("/groups/new", data=FORM, headers=headers, follow_redirects=False)
-    assert r.status_code == 401
-    with closing(db.connect(tmp_path / "t.sqlite")) as conn:
-        assert db.get_group(conn, "family") is None
-    assert c.get("/", headers=web_auth[1]).status_code == 200
+    app, _ = dashboard
+    cfg = make_cfg(tmp_path, web_auth[0])
+    with app.client(cfg, {}) as c:
+        r = c.get("/", headers=headers)
+        assert r.status_code == 401 and r.headers["www-authenticate"] == 'Basic realm="subs"'
+        r = c.post("/groups/new", data=FORM, headers=headers, follow_redirects=False)
+        assert r.status_code == 401
+        with closing(db.connect(cfg.db)) as conn:
+            assert db.get_group(conn, "family") is None
+        assert c.get("/", headers=web_auth[1]).status_code == 200
 
 
 def test_icons_without_password_rest_of_static_with_it(tmp_path, web_auth):

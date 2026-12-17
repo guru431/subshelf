@@ -236,33 +236,35 @@ def test_cli_and_dashboard_share_private_samples(tmp_path, web_auth, monkeypatch
 
     factory = panel_factory(respond)
     stamp = SECOND
-    client = TestClient(create_app(cfg, panel_for=factory, now=lambda: stamp))
-    assert client.get("/traffic").status_code == 401
-    assert client.post("/traffic/refresh").status_code == 401
-    client.headers.update(headers)
-    assert client.get("/traffic?group=missing").status_code == 404
-    assert client.get("/traffic?days=90").status_code == 400
-    assert client.post("/traffic/refresh", headers={"Origin": "https://unrelated.example"}).status_code == 403
-    assert not calls
-    monkeypatch.setattr(cli, "from_env", lambda: cfg)
-    monkeypatch.setattr(cli, "now_iso", lambda: START)
-    monkeypatch.setattr(cli, "PanelClient", lambda url, token: factory(db.Server("pl01", url, token, "", "")))
-    assert cli.main(["traffic"]) == 0
-    assert not cfg.pub_dir.exists()
-    assert "1 онлайн · 2 КиБ" in client.get("/").text
-    assert len(calls) == 2
-    reply = client.post("/traffic/refresh", data={"group": g.slug, "transport": "tcp-tls", "days": 1},
-                        follow_redirects=False)
-    assert reply.status_code == 303 and reply.headers["Location"] == "/subs/traffic?group=family&transport=tcp-tls&days=1"
-    view = client.get("/traffic?group=family&days=1")
-    assert view.status_code == 200 and view.headers["Cache-Control"] == "no-store"
-    assert "4 КиБ" in view.text and "2 КиБ" in view.text and "31.12.2024, 21:20" in view.text
-    assert not any(key in view.text for key in [g.token, g.uuid, "panel-key", "panel.example", "unmanaged", ext.source_url])
-    assert "Только онлайн" in view.text
-    stamp = NEXT
-    stale = client.get("/traffic?group=family").text
-    assert "Опрос устарел" in stale and "Только онлайн" not in stale and "4 КиБ" in stale
-    upstream = client.get("/traffic?group=other").text
-    assert "5 Б" in upstream and "Данные провайдера" in upstream
-    assert "Опросить панели" not in upstream and "Клиенты 3x-ui" not in upstream
-    assert len(calls) == 4
+    with TestClient(create_app(cfg, panel_for=factory, now=lambda: stamp)) as client:
+        assert client.get("/traffic").status_code == 401
+        assert client.post("/traffic/refresh").status_code == 401
+        client.headers.update(headers)
+        assert client.get("/traffic?group=missing").status_code == 404
+        assert client.get("/traffic?days=90").status_code == 400
+        assert client.post("/traffic/refresh", headers={"Origin": "https://unrelated.example"}).status_code == 403
+        assert not calls
+        monkeypatch.setattr(cli, "from_env", lambda: cfg)
+        monkeypatch.setattr(cli, "now_iso", lambda: START)
+        monkeypatch.setattr(cli, "PanelClient", lambda url, token: factory(db.Server("pl01", url, token, "", "")))
+        assert cli.main(["traffic"]) == 0
+        assert not cfg.pub_dir.exists()
+        assert "1 онлайн · 2 КиБ" in client.get("/").text
+        assert len(calls) == 2
+        reply = client.post("/traffic/refresh", data={"group": g.slug, "transport": "tcp-tls", "days": 1},
+                            follow_redirects=False)
+        assert reply.status_code == 303
+        assert reply.headers["Location"] == "/subs/traffic?group=family&transport=tcp-tls&days=1"
+        view = client.get("/traffic?group=family&days=1")
+        assert view.status_code == 200 and view.headers["Cache-Control"] == "no-store"
+        assert "4 КиБ" in view.text and "2 КиБ" in view.text and "31.12.2024, 21:20" in view.text
+        private_values = [g.token, g.uuid, "panel-key", "panel.example", "unmanaged", ext.source_url]
+        assert not any(value in view.text for value in private_values)
+        assert "Только онлайн" in view.text
+        stamp = NEXT
+        stale = client.get("/traffic?group=family").text
+        assert "Опрос устарел" in stale and "Только онлайн" not in stale and "4 КиБ" in stale
+        upstream = client.get("/traffic?group=other").text
+        assert "5 Б" in upstream and "Данные провайдера" in upstream
+        assert "Опросить панели" not in upstream and "Клиенты 3x-ui" not in upstream
+        assert len(calls) == 4

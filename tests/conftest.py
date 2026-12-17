@@ -2,6 +2,7 @@ import base64
 import os
 import sqlite3
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -32,6 +33,31 @@ def _connect_without_fsync(*args, **kwargs):
 def _sqlite_without_fsync():
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(sqlite3, "connect", _connect_without_fsync)
+        yield
+
+
+@pytest.fixture(scope="session")
+def sqlite_templates(tmp_path_factory, _sqlite_without_fsync):
+    """Копируем закрытые базы для тестов, которым нужна уже созданная схема."""
+    from subs import db
+    from subs.checks import db as checks_db
+
+    with tempfile.TemporaryDirectory(dir=tmp_path_factory.getbasetemp()) as directory:
+        registry = Path(directory) / "registry.sqlite"
+        checks = Path(directory) / "checks.sqlite"
+        with closing(db.connect(registry)), closing(checks_db.connect(checks)):
+            pass
+        yield registry, checks
+
+
+@pytest.fixture(scope="session")
+def cached_dashboard_templates():
+    from subs.web.app import TEMPLATES
+
+    # Шаблоны в тестовом наборе неизменны. Повторный stat на каждом запросе
+    # задерживает параллельные прогоны, особенно на Windows.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(TEMPLATES.env, "auto_reload", False)
         yield
 
 

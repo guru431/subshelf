@@ -1,6 +1,7 @@
 import gc
 import sqlite3
 import warnings
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -16,12 +17,10 @@ CELL = ("home", "happ", "pl01", "tcp-tls")
 
 
 @pytest.fixture
-def conn(tmp_path):
-    c = cdb.connect(tmp_path / "c.sqlite")
-    cdb.upsert_channel(c, HOME)
-    cdb.upsert_channel(c, MTS)
-    yield c
-    c.close()
+def conn():
+    with closing(cdb.connect(":memory:")) as c:
+        cdb.seed_channels(c, [HOME, MTS])
+        yield c
 
 
 def res(status="ok", stage=""):
@@ -233,14 +232,17 @@ class ReadsQueue:
     lambda c: cdb.take_name_cells(c, "home"),
     lambda c: cdb.create_job(c, "change", "после изменения", [CELL], T0),
 ], ids=["take_cells", "take_name_cells", "create_job"])
-def test_queue_is_read_and_written_in_one_transaction(conn, tmp_path, call):
+def test_queue_is_read_and_written_in_one_transaction(tmp_path, call):
     # авторевью 2026-10-03 и 2026-10-10: очередь читалась вне транзакции — задание «после изменения», вклинившись
     # между чтением и записью, оставляло взятой ячейке причину расписания, а два create_job разом дублировали ячейку
-    cdb.create_job(conn, "schedule", "по расписанию", [CELL], T0)
-    cdb.create_name_test(conn, ["a.ru"], ["pl01"], "ru", {}, [("dpi", "home", "pl01", "a.ru")], T0)
-    spy = ReadsQueue(conn, tmp_path / "c.sqlite")
-    call(spy)
-    assert spy.reads
+    path = tmp_path / "c.sqlite"
+    with closing(cdb.connect(path)) as conn:
+        cdb.seed_channels(conn, [HOME, MTS])
+        cdb.create_job(conn, "schedule", "по расписанию", [CELL], T0)
+        cdb.create_name_test(conn, ["a.ru"], ["pl01"], "ru", {}, [("dpi", "home", "pl01", "a.ru")], T0)
+        spy = ReadsQueue(conn, path)
+        call(spy)
+        assert spy.reads
 
 
 def test_channels_with_work_in_queue_order(conn):

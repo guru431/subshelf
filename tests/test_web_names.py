@@ -1,6 +1,7 @@
 import json
 import re
 from contextlib import closing
+from shutil import copyfile
 
 import pytest
 
@@ -19,7 +20,7 @@ def form_plan(client):
 
 
 @pytest.fixture(scope="module")
-def dashboard():
+def dashboard(cached_dashboard_templates):
     def txt(q):
         return ['"13238 | 37.9.64.0/21 | RU"'] if "origin" in q else ['"13238 | RU | ripencc | 2004 | YANDEX, RU"']
 
@@ -28,10 +29,13 @@ def dashboard():
 
 
 @pytest.fixture
-def web(tmp_path, web_auth, dashboard):
+def web(tmp_path, web_auth, dashboard, sqlite_templates):
     cfg = Config(db=tmp_path / "s.sqlite", pub_dir=tmp_path / "pub", public_base="https://subscriptions.example.org",
                  root_path="/subs", lock=tmp_path / "l", log=tmp_path / "log", checks_db=tmp_path / "c.sqlite",
                  web_auth=web_auth[0])
+    registry, checks = sqlite_templates
+    copyfile(registry, cfg.db)
+    copyfile(checks, cfg.checks_db)
     with closing(db.connect(cfg.db)) as s, closing(cdb.connect(cfg.checks_db)) as c:
         for i, (n, cc) in enumerate([("localnode", "RU"), ("ru01", "RU"), ("es02", "EE")]):
             db.upsert_server(s, db.Server(name=n, panel_url=f"https://h{i}:1/p", api_token="t",

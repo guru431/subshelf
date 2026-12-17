@@ -9,13 +9,12 @@ NOW = "2026-09-29T12:00:00"
 
 
 @pytest.fixture
-def conn(tmp_path):
-    c = db.connect(tmp_path / "t.sqlite")
-    for i, n in enumerate(["pl01", "de02"]):
-        db.upsert_server(c, db.Server(name=n, panel_url=f"https://10.0.0.{i}:1/p", api_token="t",
-                                      domain=f"{n}.nodes.example.org", country="PL", position=i))
-    yield c
-    c.close()
+def conn():
+    with closing(db.connect(":memory:")) as c:
+        for i, n in enumerate(["pl01", "de02"]):
+            db.upsert_server(c, db.Server(name=n, panel_url=f"https://10.0.0.{i}:1/p", api_token="t",
+                                          domain=f"{n}.nodes.example.org", country="PL", position=i))
+        yield c
 
 
 def make(conn, **kw):

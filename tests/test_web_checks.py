@@ -1,5 +1,6 @@
 import json
 from contextlib import closing
+from shutil import copyfile
 from types import SimpleNamespace
 from urllib.parse import unquote
 
@@ -18,15 +19,18 @@ T0 = "2026-10-01T12:00:00"
 
 
 @pytest.fixture(scope="module")
-def dashboard():
+def dashboard(cached_dashboard_templates):
     return Dashboard(trigger_sync=lambda: None, now=lambda: T0)
 
 
 @pytest.fixture
-def web(tmp_path, web_auth, dashboard):
+def web(tmp_path, web_auth, dashboard, sqlite_templates):
     cfg = Config(db=tmp_path / "s.sqlite", pub_dir=tmp_path / "pub", public_base="https://192.0.2.10",
                  root_path="/subs", lock=tmp_path / "l", log=tmp_path / "log", checks_db=tmp_path / "c.sqlite",
                  web_auth=web_auth[0], status_dir=tmp_path / "status")
+    registry, checks = sqlite_templates
+    copyfile(registry, cfg.db)
+    copyfile(checks, cfg.checks_db)
     with closing(db.connect(cfg.db)) as s, closing(cdb.connect(cfg.checks_db)) as c:
         for i, n in enumerate(["pl01", "uk01"]):
             db.upsert_server(s, db.Server(name=n, panel_url=f"https://h{i}:1/p", api_token="t", domain=f"{n}.nodes.example.org",

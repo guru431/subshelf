@@ -1,3 +1,5 @@
+from contextlib import closing
+
 import pytest
 
 from subs import db as sdb
@@ -10,20 +12,18 @@ ALL = [t.key for t in TRANSPORTS]
 
 
 @pytest.fixture
-def env(tmp_path):
-    s = sdb.connect(tmp_path / "s.sqlite")
-    for i, n in enumerate(["pl01", "uk01"]):
-        sdb.upsert_server(s, sdb.Server(name=n, panel_url=f"https://h{i}:1/p", api_token="t",
-                                        domain=f"{n}.nodes.example.org", country="PL", position=i))
-    sdb.create_group(s, "my", "_My", ["pl01", "uk01"], ALL, "", T0)
-    c = cdb.connect(tmp_path / "c.sqlite")
-    cdb.upsert_channel(c, cdb.Channel("home", "Дом", "direct", "", "ip:198.51.100.17", "wired"))
-    cdb.upsert_channel(c, cdb.Channel("mts", "МТС", "socks", "192.0.2.20:43132", "asn:AS64496", "mobile", position=1))
-    cdb.upsert_channel(c, cdb.Channel("backup", "backup", "bind", "192.0.2.21", "", "mobile", enabled=False,
-                                      position=2))
-    yield c, s
-    c.close()
-    s.close()
+def env():
+    with closing(sdb.connect(":memory:")) as s, closing(cdb.connect(":memory:")) as c:
+        for i, n in enumerate(["pl01", "uk01"]):
+            sdb.upsert_server(s, sdb.Server(name=n, panel_url=f"https://h{i}:1/p", api_token="t",
+                                            domain=f"{n}.nodes.example.org", country="PL", position=i))
+        sdb.create_group(s, "my", "_My", ["pl01", "uk01"], ALL, "", T0)
+        cdb.seed_channels(c, [
+            cdb.Channel("home", "Дом", "direct", "", "ip:198.51.100.17", "wired"),
+            cdb.Channel("mts", "МТС", "socks", "192.0.2.20:43132", "asn:AS64496", "mobile", position=1),
+            cdb.Channel("backup", "backup", "bind", "192.0.2.21", "", "mobile", enabled=False, position=2),
+        ])
+        yield c, s
 
 
 def test_full_matrix_order_and_disabled_channel(env):

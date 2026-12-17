@@ -1,3 +1,4 @@
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -13,15 +14,15 @@ def R(status, stage="", detail=""):
 
 
 @pytest.fixture
-def c(tmp_path):
-    conn = cdb.connect(tmp_path / "c.sqlite")
-    cdb.upsert_channel(conn, cdb.Channel("home", "Дом", "direct", "", "ip:198.51.100.17", "wired"))
-    cdb.upsert_channel(conn, cdb.Channel("mts", "МТС", "socks", "192.0.2.20:43132", "asn:AS64496", "mobile",
-                                         position=1))
-    cdb.set_channel(conn, "home", alerts_on=1)
-    cdb.set_channel(conn, "mts", alerts_on=1)
-    yield conn
-    conn.close()
+def c():
+    with closing(cdb.connect(":memory:")) as conn:
+        cdb.seed_channels(conn, [
+            cdb.Channel("home", "Дом", "direct", "", "ip:198.51.100.17", "wired"),
+            cdb.Channel("mts", "МТС", "socks", "192.0.2.20:43132", "asn:AS64496", "mobile", position=1),
+        ])
+        cdb.set_channel(conn, "home", alerts_on=1)
+        cdb.set_channel(conn, "mts", alerts_on=1)
+        yield conn
 
 
 def run(c, channel, results, reason="schedule", now=T0, egress_ok=True, description=""):

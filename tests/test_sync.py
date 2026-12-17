@@ -3,6 +3,7 @@ import copy
 import json
 import sqlite3
 from contextlib import closing
+from shutil import copyfile
 
 import pytest
 
@@ -56,19 +57,21 @@ class FakePanel:
 
 
 @pytest.fixture
-def env(tmp_path):
-    conn = db.connect(tmp_path / "t.sqlite")
-    panels = {n: FakePanel() for n in ("pl01", "de02", "se02")}
-    for i, n in enumerate(panels):
-        db.upsert_server(conn, db.Server(name=n, panel_url=f"https://h{i}:1/p", api_token="t",
-                                         domain=f"{n}.nodes.example.org", country="PL", position=i))
-    pub = tmp_path / "pub"
+def env(tmp_path, sqlite_templates):
+    registry, _ = sqlite_templates
+    db_path = tmp_path / "t.sqlite"
+    copyfile(registry, db_path)
+    with closing(db.connect(db_path)) as conn:
+        panels = {n: FakePanel() for n in ("pl01", "de02", "se02")}
+        for i, n in enumerate(panels):
+            db.upsert_server(conn, db.Server(name=n, panel_url=f"https://h{i}:1/p", api_token="t",
+                                             domain=f"{n}.nodes.example.org", country="PL", position=i))
+        pub = tmp_path / "pub"
 
-    def sync():
-        return run_sync(conn, lambda s: panels[s.name], pub, NOW)
+        def sync():
+            return run_sync(conn, lambda s: panels[s.name], pub, NOW)
 
-    yield conn, panels, pub, sync
-    conn.close()
+        yield conn, panels, pub, sync
 
 
 def lines(pub, token):
