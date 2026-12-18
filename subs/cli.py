@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import io
 import json
 import os
 import re
@@ -254,6 +255,8 @@ def _open_registry(cfg):
 
 
 def main(argv=None) -> int:
+    if isinstance(sys.stdout, io.TextIOWrapper) and sys.stdout.errors == "strict":
+        sys.stdout.reconfigure(errors="backslashreplace")
     ap = argparse.ArgumentParser(description="Subshelf — подписки VPN по группам")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("serve-pub", help="раздавать только опубликованные подписки через Unix-сокет")

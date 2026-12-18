@@ -155,7 +155,7 @@ def test_dashboard_filters_and_sharing(page, browser_api, dashboard_config, monk
     verify = page.locator("[data-verify]")
     verify.click()
     browser_api.expect(page.locator("[data-materials] [download]")).to_be_visible()
-    assert verify.evaluate("el => el === document.activeElement")
+    browser_api.expect(verify).to_be_focused()
     assert "HTTP 503" not in page.get_by_role("dialog").inner_text()
     page.keyboard.press("Escape")
     page.locator("#group-search").fill("")

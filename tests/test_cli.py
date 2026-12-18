@@ -21,6 +21,18 @@ SERVERS = [
 ]
 
 
+def test_help_on_cp1252_stdout(monkeypatch):
+    with io.BytesIO() as output, io.TextIOWrapper(output, encoding="cp1252") as stream:
+        with monkeypatch.context() as patch:
+            patch.setattr("sys.stdout", stream)
+            with pytest.raises(SystemExit) as result:
+                main(["--help"])
+        stream.flush()
+        assert result.value.code == 0
+        assert b"--help" in output.getvalue()
+        assert b"\\u" in output.getvalue()
+
+
 def test_main_keeps_data_dir_private(tmp_path, monkeypatch):
     """Каталог базы (токены панелей) создаётся 0700; на debian это ссылка на /var/lib/subs."""
     for k in ("SUBS_DB", "SUBS_LOCK", "SUBS_LOG", "SUBS_PUB_DIR"):
