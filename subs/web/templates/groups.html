@@ -24,7 +24,7 @@
 {% endmacro %}
 {% macro configuration() %}
 {% if base_error or not local_sync %}
-<div class="setup-note">
+<div class="setup-note" id="subscription-setup">
 {{ icon('settings') }}<div>
 {% if base_error %}<p>{{ base_error }} <a href="{{ P }}/settings">Настройки</a></p>{% endif %}
 {% if not local_sync %}<p>Локально доступен <a href="{{ P }}/sync?preview=1">предпросмотр</a>. Сборка выполняется на Linux.</p>{% endif %}
@@ -76,6 +76,8 @@
 {% for g, url, ready, state, badge in rows %}
 {% set item = info[g.slug] %}
 {% set published = (g.pairs|length - missing[g.slug]|length) if g.published_at else 0 %}
+{% set awaiting_sync = not g.status or g.status == 'pending' %}
+{% set report_url = P ~ '/sync' ~ ('#run-' ~ item.report ~ '-' ~ g.slug if item.report and not awaiting_sync else '') %}
 {% set shown_servers = [] %}
 {% for name in g.servers %}{% set _ = shown_servers.append(server_titles.get(name, name)) %}{% endfor %}
 <article id="card-{{ g.slug }}" class="group-card" data-group="{{ g.slug }}" data-keywords="{{ g.title }} {{ g.slug }} {{ g.servers|join(' ') }} {{ shown_servers|join(' ') }} {{ g.labels }}"
@@ -83,7 +85,19 @@
   <div class="card-top">
     <span class="avatar tone-{{ loop.index0 % 6 }}" aria-hidden="true">{{ icon('names') if g.source_url else g.title[0]|upper }}</span>
     <div><h2 class="card-title">{{ g.title }}</h2><div class="slug">{{ g.slug }}</div></div>
-    <span class="pill {{ state }}">{{ 'Выключена' if state == 'off' else 'Опубликована' if state == 'ready' else 'Нужны действия' }}</span>
+    {% if state == 'pending' %}
+      {% set problem_url = report_url %}
+      {% if base_error %}{% set problem_url = '#subscription-setup' %}
+      {% elif item.invalid or item.disabled or (ready and item.warnings) or (g.source_url and item.comparison.alert_id) %}
+        {% set problem_url = '#group-problems-' ~ g.slug %}
+      {% elif item.failed and not item.issue %}
+        {% set failed_check = item.checks|rejectattr('result', 'equalto', 'ok')|first %}
+        {% set problem_url = P ~ '/sync#serving-' ~ g.slug ~ '-' ~ failed_check.client %}
+      {% endif %}
+    <a class="pill pending" href="{{ problem_url }}">Нужны действия</a>
+    {% else %}
+    <span class="pill {{ state }}">{{ 'Выключена' if state == 'off' else 'Опубликована' }}</span>
+    {% endif %}
   </div>
   <div class="card-status">
     {% if g.source_url %}
@@ -106,6 +120,7 @@
       {% else %}<strong>—</strong>{% endif %}
     </div>
     {% if g.labels %}<div class="tags" aria-label="Метки">{% for tag in g.labels.split(',') %}<span>{{ tag|trim }}</span>{% endfor %}</div>{% endif %}
+    <div id="group-problems-{{ g.slug }}">
     {% if item.invalid %}<p class="err">Нет корректного файла · {{ item.invalid|join(', ') }}</p>{% endif %}
     {% if g.source_url and item.comparison.alert_id %}<p class="err">Резкое сокращение · {{ item.comparison.previous_count }} → {{ item.comparison.reduced_count }} узлов. Откройте историю.</p>{% endif %}
     {% if item.disabled %}<p class="notice">Выключены серверы · {{ item.disabled|join(", ") }}</p>{% endif %}
@@ -114,10 +129,10 @@
     {% elif g.enabled and not ready and not item.invalid %}<p class="notice">{{ g.status or 'Ожидает первой синхронизации' }}</p>
     {% elif ready and g.status.startswith('kept-previous') %}<p class="notice">Выдаётся предыдущая версия.</p>{% endif %}
     {% if ready and missing[g.slug] %}<p class="notice">Пропущено подключений · {{ missing[g.slug]|length }}{% if item.issue %}<br>{{ item.issue }}{% endif %}</p>{% endif %}
+    </div>
     <div class="card-details">
       {% if g.enabled and state == 'pending' %}
-        {% if not g.status or g.status == 'pending' %}<a href="{{ P }}/sync">Ход сборки</a>
-        {% else %}<a href="{{ P }}/sync{% if item.report %}#run-{{ item.report }}-{{ g.slug }}{% endif %}">Отчёт по группе</a>{% endif %}
+        <a href="{{ report_url }}">{{ 'Ход сборки' if awaiting_sync else 'Отчёт по группе' }}</a>
       {% endif %}{% if g.source_url %}<a href="{{ P }}/external/{{ g.slug }}">Серверы подписки</a>
       {% elif ready and not item.checks and (saved == g.slug or rows|length == 1) %}
         <a href="#share-{{ g.slug }}" data-open-dialog="share-{{ g.slug }}">Проверить клиентскую ссылку</a>

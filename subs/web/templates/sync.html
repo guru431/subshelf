@@ -20,7 +20,8 @@
 {% if serving_checks %}<details class="panel"><summary>Последние проверки раздачи</summary>
 <div class="table-scroll"><table>
 <tr><th>Группа</th><th>Клиент</th><th>Проверено</th><th>Результат</th></tr>
-{% for row in serving_checks %}<tr><td>{{ row.slug }}</td><td>{{ row.client }}</td><td>{{ moment(row.checked_at) }}</td><td>{{ row.result }}</td></tr>{% endfor %}
+{% for row in serving_checks %}<tr id="serving-{{ row.slug }}-{{ row.client }}">
+<td>{{ row.slug }}</td><td>{{ row.client }}</td><td>{{ moment(row.checked_at) }}</td><td>{{ row.result }}</td></tr>{% endfor %}
 </table></div>
 </details>{% endif %}
 <h2>{{ icon('clock') }}История запусков</h2>
@@ -35,18 +36,20 @@
 <section><h3>Панели</h3><ul>{% for name, state in run.detail.get('servers', {}).items() %}
 <li><a href="{{ P }}/servers#server-{{ name }}">{{ server_titles.get(name, name) }}</a> · {{ state }}</li>{% endfor %}</ul>
 </section>
-<section><h3>Сборка</h3><ul>{% for slug, state in run.detail.get('groups', {}).items() %}
-<li id="run-{{ run.id }}-{{ slug }}"><a href="{{ P }}/groups/{{ slug }}">{{ slug }}</a> · {{ state }}</li>{% endfor %}</ul>
-</section>
-</div>
-{% for slug, change in run.detail.get('changes', {}).items() %}
-<p>{{ slug }}{% if change.kept %} · сохранена предыдущая выдача{% endif %}</p>
+<section><h3>Сборка</h3><ul>{% for slug, publication in run.publications.items() %}
+<li id="run-{{ run.id }}-{{ slug }}"><a href="{{ P }}/groups/{{ slug }}">{{ slug }}</a>{% if publication.status %} · {{ publication.status }}{% endif %}
+{% set change = publication.change %}
+{% if change.kept %}<p>Сохранена предыдущая выдача</p>{% endif %}
 {% for change_text in change.addresses %}<p>Смена адреса · {{ change_text }}</p>{% endfor %}
 {% for field, label in [('added','Добавлены'),('removed','Исчезли'),('excluded','Исключены настройками'),('missing','Не вошли в выдачу')] %}
 {% if change[field] %}<p>{{ label }} · {% for server, transport in change[field] %}{{ server_titles.get(server, server) }} {{ transport }}{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
-{% endfor %}{% endfor %}
+{% endfor %}
+{% for problem in publication.problems %}<p class="err">{{ problem }}</p>{% endfor %}
+</li>{% endfor %}</ul>
+</section>
+</div>
 <p>Раздача · {{ run.detail.get('serving', 'ожидается') }}. Экспорт · {{ run.detail.get('export', 'ожидается') }}.</p>
-{% for problem in run.detail.get('problems', []) %}<p class="err">{{ problem }}</p>{% endfor %}
+{% for problem in run.other_problems %}<p class="err">{{ problem }}</p>{% endfor %}
 {% if local_sync and run.finished_at %}<form method="post" action="{{ P }}/sync/retry">
 <button name="run_id" value="{{ run.id }}">Повторить синхронизацию</button></form>{% endif %}
 </details>{% else %}<p class="panel empty-row">Запусков пока нет.</p>{% endfor %}

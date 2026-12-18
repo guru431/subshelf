@@ -1,7 +1,8 @@
-if (location.hash.startsWith('#run-')) {
+if (location.hash.startsWith('#run-') || location.hash.startsWith('#serving-')) {
   const target = document.getElementById(location.hash.slice(1));
-  if (target) {
-    target.closest('details').open = true;
+  const details = target?.closest('details');
+  if (details) {
+    details.open = true;
     target.scrollIntoView();
   }
 }

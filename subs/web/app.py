@@ -237,6 +237,19 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
     def sync_page(request: Request, preview: bool = False):
         with closing(db.read_copy(cfg.db)) as c:
             runs = run_list(c)
+            for run in runs:
+                groups = run["detail"].get("groups", {})
+                changes = run["detail"].get("changes", {})
+                publications = {slug: dict(status=groups.get(slug), change=changes.get(slug, {}), problems=[])
+                                for slug in dict.fromkeys((*groups, *changes))}
+                other_problems = []
+                for problem in run["detail"].get("problems", []):
+                    slug, sep, reason = problem.partition(": ")
+                    if sep and slug in publications:
+                        publications[slug]["problems"].append(reason)
+                    else:
+                        other_problems.append(problem)
+                run.update(publications=publications, other_problems=other_problems)
             return page(request, "sync.html", registry=c, runs=runs, sync_report=sync_report, polling=any(not r["finished_at"] for r in runs), local_sync=local_sync,
                         serving_checks=[row for g in db.list_groups(c) for row in db.serving(c, g, cfg.public_base)],
                         show_preview=preview, prediction=preview_sync(c, cfg.pub_dir) if preview else [])

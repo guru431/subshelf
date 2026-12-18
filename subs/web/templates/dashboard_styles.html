@@ -88,6 +88,7 @@
 .card-title {font-size:17px; font-weight:650; letter-spacing:-.02em; margin:0}
 .slug {color:var(--muted); font-size:13px; line-height:1.4; margin-top:3px}
 .card-top .pill {margin-left:auto; flex:none}
+.card-top a.pill {text-decoration:underline; text-underline-offset:2px}
 .avatar {
   --tone:#4d7aff;
   display:grid;
@@ -216,7 +217,9 @@ meter::-moz-meter-bar {background:var(--bar); border-radius:9px}
 .run-columns section {padding:18px; border-radius:12px; background:var(--bg)}
 .run-columns ul {padding:0; list-style:none; margin:0; font-size:13px}
 .run-columns li+li {border-top:1px solid var(--line); padding-top:7px; margin-top:7px}
-.run-columns :target {background:var(--soft)}
+.run-columns li {overflow-wrap:anywhere}
+.run-columns li p {margin:6px 0}
+.run-columns :target,tr[id^=serving-]:target {background:var(--soft)}
 summary .pill {margin-left:8px}
 #group-impact {margin-top:16px}
 #checks-settings [data-coverage] {margin:16px 0}

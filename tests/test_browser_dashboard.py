@@ -139,14 +139,41 @@ def test_dashboard_layout_and_theme(page):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), path
 
 
+def test_pending_status_opens_the_group_problem_in_an_older_run(page, browser_api, dashboard_config):
+    problem = "de02 xhttp-tls: нет такого входа"
+    with closing(db.connect(dashboard_config.db)) as conn:
+        with conn:
+            db.set_group_status(conn, "my", "published 15/16", NOW)
+        run = db.begin_sync_run(conn, "CLI", NOW)
+        db.finish_sync_run(conn, run, NOW, "частично",
+                           {"groups": {"my": "published 15/16"}, "problems": [f"my: {problem}"]})
+        later = db.begin_sync_run(conn, "CLI", NOW)
+        db.finish_sync_run(conn, later, NOW, "готово", {})
+
+    page.goto("/")
+    status = page.locator("#card-my").get_by_role("link", name="Нужны действия")
+    browser_api.expect(status).to_have_attribute("href", f"/sync#run-{run}-my")
+    status.press("Enter")
+    target = page.locator(f"#run-{run}-my")
+    browser_api.expect(page).to_have_url(re.compile(rf"/sync#run-{run}-my$"))
+    browser_api.expect(target).to_contain_text(problem)
+    browser_api.expect(target).to_be_in_viewport()
+
+
 def test_dashboard_filters_and_sharing(page, browser_api, dashboard_config, monkeypatch):
     cfg = dashboard_config
     with closing(db.connect(cfg.db)) as conn:
         group = db.get_group(conn, "my")
         db.create_group(conn, "search", "Поиск", ["pl01"], ["ws"], "", NOW)
-        db.store_serving(conn, group, db.release(conn, group)["version"], ["HTTP 503"], NOW, cfg.public_base)
+        db.store_serving(conn, group, db.release(conn, group)["version"], ["раздача (nekobox): HTTP 503"],
+                         NOW, cfg.public_base)
     monkeypatch.setattr("subs.web.app.served_problems", lambda *args, **kwargs: [])
     page.goto("/?saved=search")
+    page.locator("#card-my").get_by_role("link", name="Нужны действия").click()
+    failed_check = page.locator("#serving-my-nekobox")
+    browser_api.expect(failed_check).to_contain_text("HTTP 503")
+    browser_api.expect(failed_check).to_be_in_viewport()
+    page.go_back()
     page.locator("#group-search").fill("de02")
     assert not page.locator('[data-group="search"]').is_visible()
     page.locator("[data-reveal]").click()
