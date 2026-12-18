@@ -1,10 +1,12 @@
 from dataclasses import replace
+import json
 
 import pytest
 
+from factory import server_inbounds
 from subs.links import ServerView, build_link, flag, group_links, remark
-from subs.model import Endpoint
-from subs.transports import client_email
+from subs.model import Endpoint, parse_inbounds, snapshot_from_json
+from subs.transports import BY_KEY, classify, client_email
 
 U = "11111111-2222-3333-4444-555555555555"
 D = "pl01.nodes.example.org"
@@ -39,6 +41,24 @@ GOLDEN = {  # формат vps/_vps-install.sh gen-clients-3x-ui.sh; fp=firefox 
 def test_link_format_matches_gen_clients(key):
     endpoint, expected = GOLDEN[key]
     assert build_link(D, endpoint, U, "n") == expected
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_server_alpn_preserves_existing_tls_links(stored):
+    keys = [key for key, transport in BY_KEY.items() if transport.security == "tls"]
+    rows = server_inbounds()
+    if stored:
+        endpoints = {key: dict(transport=key, inbound_id=ep.inbound_id, path=ep.path,
+                               unsupported=["tlsSettings.alpn"])
+                     for key, ep in parse_inbounds(rows).items() if key in keys}
+        snap = snapshot_from_json(json.dumps(endpoints))
+    else:
+        for row in rows:
+            if classify(row) in keys:
+                row["streamSettings"]["tlsSettings"] = {"alpn": ["h3", "h2", "http/1.1"]}
+        snap = parse_inbounds(rows)
+    for key in keys:
+        assert build_link(D, snap[key], U, "n") == GOLDEN[key][1]
 
 
 def test_every_link_carries_firefox_fingerprint():

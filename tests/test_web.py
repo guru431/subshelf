@@ -139,6 +139,20 @@ def test_groups_page_survives_broken_checks_db(web, tmp_path, monkeypatch):
     assert r.status_code == 200 and db.get_group(conn, "family").token not in r.text and "data-share" in r.text
 
 
+def test_partial_group_card_shows_its_sync_diagnostic(web, tmp_path):
+    c, conn, _ = web
+    c.post("/groups/new", data=FORM)
+    g = db.get_group(conn, "family")
+    publish_local(tmp_path / "pub", g, conn)
+    issue = "pl01 ws: нет такого входа"
+    run = db.begin_sync_run(conn, "CLI", T0)
+    db.finish_sync_run(conn, run, T0, "частично", {"groups": {g.slug: "published 1/4"},
+                                                    "problems": [f"family: {issue}", "other: чужая причина"]})
+    page = c.get("/").text
+    assert issue in page and "чужая причина" not in page
+    assert f"/subs/sync#run-{run}-family" in page
+
+
 def test_create_group_redirects_and_triggers_sync(web):
     c, conn, triggered = web
     r = c.post("/groups/new", data=FORM, follow_redirects=False)

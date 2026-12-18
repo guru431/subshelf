@@ -113,6 +113,7 @@
     {% if g.enabled and g.status == 'pending' %}<p class="notice">Изменения ожидают синхронизации{% if ready %}, выдаётся предыдущая версия{% endif %}.</p>
     {% elif g.enabled and not ready and not item.invalid %}<p class="notice">{{ g.status or 'Ожидает первой синхронизации' }}</p>
     {% elif ready and g.status.startswith('kept-previous') %}<p class="notice">Выдаётся предыдущая версия.</p>{% endif %}
+    {% if ready and missing[g.slug] %}<p class="notice">Пропущено подключений · {{ missing[g.slug]|length }}{% if item.issue %}<br>{{ item.issue }}{% endif %}</p>{% endif %}
     <div class="card-details">
       {% if g.enabled and state == 'pending' %}
         {% if not g.status or g.status == 'pending' %}<a href="{{ P }}/sync">Ход сборки</a>

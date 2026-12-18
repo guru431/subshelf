@@ -300,12 +300,17 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                 warnings = json.loads(release["warnings"])
                 history = [r for r in db.external_import_history(c, g.slug) if r["series"] == g.series]
                 disabled = [n for n in g.servers if n not in servers or not servers[n].enabled]
-                report = next((r["id"] for r in runs if g.slug in r["detail"].get("groups", {})), None)
+                report = next((r for r in runs if g.slug in r["detail"].get("groups", {})), None)
+                missing_prefixes = tuple(f"{g.slug}: {server} {transport}: " for server, transport in missing[g.slug])
+                problems = report["detail"].get("problems", []) if report else []
+                issue = next((problem.removeprefix(f"{g.slug}: ") for problem in problems
+                              if problem.startswith(missing_prefixes)), "")
                 info[g.slug] = dict(invalid=invalid if g.published_at else [], warnings=warnings,
                                     profile=c.execute("SELECT * FROM release_profiles WHERE slug=?", (g.slug,)).fetchone(),
                                     comparison=db.import_comparison(c, g.slug),
                                     checks=checks, failed=failed, version=share_version(c, g), disabled=disabled,
-                                    report=report, history=history, scope_differs=set(map(tuple, g.live_scope)) != set(g.pairs),
+                                    report=report["id"] if report else None, issue=issue, history=history,
+                                    scope_differs=set(map(tuple, g.live_scope)) != set(g.pairs),
                                     active=sum(s not in disabled for s, _ in g.pairs))
                 state = ("off" if not g.enabled else
                          "ready" if ready and match and match[1] == match[2] and not (failed or warnings

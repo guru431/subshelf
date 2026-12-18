@@ -133,8 +133,9 @@ def parse_inbounds(inbounds: list[dict], invalid=None) -> dict[str, Endpoint]:
         unsupported = []
         if ib["settings"].get("decryption") not in (None, "", "none"):
             unsupported.append("decryption")
+        # Серверный список ALPN не заменяет выбор протокола клиентом.
         for section, fields in (("xhttpSettings", ("host", "extra")), ("wsSettings", ("host", "headers")),
-                                ("grpcSettings", ("authority", "multiMode")), ("tlsSettings", ("alpn",))):
+                                ("grpcSettings", ("authority", "multiMode"))):
             obj = ss.get(section)
             if isinstance(obj, dict):
                 unsupported.extend(f"{section}.{field}" for field in fields if obj.get(field))
@@ -206,6 +207,7 @@ def snapshot_from_json(text: str) -> dict[str, Endpoint]:
             ep = Endpoint(**row)
             if key == ep.transport and valid_endpoint(ep):
                 ep.clients.update({email: client_id(value) for email, value in ep.clients.items()})
+                ep.unsupported[:] = [field for field in ep.unsupported if field != "tlsSettings.alpn"]
                 out[key] = ep
         except TypeError:
             continue
