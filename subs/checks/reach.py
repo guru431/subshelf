@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import socket
 import ssl
 import time
@@ -11,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-from ..publish import write_atomic
+from ..file_batch import replace_files
 from ..model import snapshot_from_json
 from ..transports import BY_KEY
 from .channels import SocksError, http_connect, socks5_connect, socks_address
@@ -31,6 +32,7 @@ class Target:
     host: str
     port: int
     role: str       # server | open | closed
+    sni: str = ""
 
 
 @dataclass(frozen=True)
@@ -44,17 +46,21 @@ class Reach:
 
 # Контроли. open — в белых списках у всех операторов: не прошёл, значит канал лежит и про серверы
 # говорить нечего. closed — заведомо не в списках: прошёл, значит зона сейчас не включена.
-CONTROLS = (
-    Target("контроль ya.ru", "ya.ru", 443, "open"),
-    # ipinfo.io, а не yahoo.com: Yahoo и так недоступен из РФ, и зона определялась бы везде. ipinfo
-    # этот же проект опрашивает на каждом канале (channels.EGRESS_URLS) — значит обычно он отвечает
-    Target("контроль ipinfo.io", "ipinfo.io", 443, "closed"),
-)
+def controls():
+    items = []
+    for role, hosts in (("open", os.getenv("SUBS_OPEN_CONTROLS", "ya.ru")),
+                        ("closed", os.getenv("SUBS_CLOSED_CONTROLS", "ipinfo.io,api.ip.sb"))):
+        items.extend(Target("контроль " + name, name, 443, role)
+                     for name in dict.fromkeys(h.strip() for h in hosts.split(",") if h.strip()))
+    return tuple(items)
+
+
+CONTROLS = controls()
 
 VERDICTS = {
     "dead": "ни одна цель не ответила, проверьте канал",
     "zone": "ответы контролей различаются, возможна фильтрация",
-    "open": "оба контрольных адреса ответили",
+    "open": "контрольные адреса ответили",
     "unknown": "недостаточно данных для вывода о канале",
 }
 
@@ -62,7 +68,7 @@ VERDICTS = {
 def targets(server_domains: Iterable[tuple[str, str]], port: int = PORT,
             controls: Iterable[Target] = CONTROLS) -> list[Target]:
     """(имя сервера, домен) → цели. Домен без адреса пропускаем: проверять нечего."""
-    out = [Target(name, domain, port, "server") for name, domain in server_domains if domain]
+    out = [Target(name, domain, port, "server", *sni) for name, domain, *sni in server_domains if domain]
     return out + list(controls)
 
 
@@ -74,13 +80,31 @@ def published_host(server, transports: list[str]) -> str:
     return f"{BY_KEY[key].host}.{server.domain}" if key else ""
 
 
+def published_target(server, transports):
+    host = published_host(server, transports)
+    available = snapshot_from_json(server.snapshot) if server.snapshot else {}
+    endpoint = next((available[key] for key in transports if key in available), None)
+    return server.name, host, endpoint.sni if endpoint else ""
+
+
 def _connect(kind: str, address: str, host: str, port: int, timeout: float) -> socket.socket:
+    deadline = time.monotonic() + timeout
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        return left
+
     if kind == "socks":
         phost, pport = socks_address(address)
-        s = socket.create_connection((phost, pport), timeout)
         try:
-            s.settimeout(timeout)
-            socks5_connect(s, host, port)
+            s = socket.create_connection((phost, pport), timeout)
+        except socket.gaierror as error:
+            raise OSError("имя прокси не резолвится") from error
+        try:
+            s.settimeout(remaining())
+            socks5_connect(s, host, port, deadline=deadline)
         except BaseException:
             s.close()                   # отказ или молчание прокси: сокет не висит до сборщика мусора
             raise
@@ -92,8 +116,10 @@ def _connect(kind: str, address: str, host: str, port: int, timeout: float) -> s
         except socket.gaierror as error:
             raise OSError(f"имя прокси {proxy.host} не резолвится: {error}") from error
         try:
+            s.settimeout(remaining())
             if kind == "https":
                 s = ssl.create_default_context().wrap_socket(s, server_hostname=proxy.host)
+            s.settimeout(remaining())
             http_connect(s, proxy, host, port)
         except BaseException:
             s.close()
@@ -144,7 +170,7 @@ def _tls_over_tls(sock: socket.socket, ctx: ssl.SSLContext, name: str | None, ti
         incoming.write(data)
 
 
-def tls_probe(kind: str, address: str, host: str, port: int, timeout: float = TIMEOUT) -> Stage:
+def tls_probe(kind: str, address: str, host: str, port: int, timeout: float = TIMEOUT, *, sni="") -> Stage:
     """Соединение плюс настоящий ClientHello. Она же — стадия «сеть до сервера» полного прогона (worker).
 
     Одного SOCKS-ответа мало: Dante на модемах отвечает «успех», не дождавшись SYN до цели, поэтому
@@ -158,12 +184,17 @@ def tls_probe(kind: str, address: str, host: str, port: int, timeout: float = TI
     except socket.gaierror as e:
         return Stage(False, time.monotonic() - t0, f"имя {host} не резолвится: {e}", "dns")
     except (OSError, SocksError) as e:
-        return Stage(False, time.monotonic() - t0, f"соединение до {host}:{port} не открылось: {e}", "connect")
+        return Stage(False, time.monotonic() - t0, f"соединение до {host}:{port} не открылось: {e}",
+                     "proxy" if kind in (*HTTP_KINDS, "socks") else "connect")
     try:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False                       # проверяем путь, а не сертификат
         ctx.verify_mode = ssl.CERT_NONE
-        name = None if _is_ip(host) else host
+        name = sni or (None if _is_ip(host) else host)
+        timeout -= time.monotonic() - t0
+        if timeout <= 0:
+            raise TimeoutError
+        sock.settimeout(timeout)
         if kind == "https":
             _tls_over_tls(sock, ctx, name, timeout)
         else:
@@ -184,8 +215,14 @@ def tls_probe(kind: str, address: str, host: str, port: int, timeout: float = TI
 
 def probe_all(probe: Probe, kind: str, address: str, items: list[Target],
               timeout: float = TIMEOUT, workers: int = WORKERS) -> list[Reach]:
+    deadline = time.monotonic() + 42
+
     def one(t: Target) -> Reach:
-        s = probe(kind, address, t.host, t.port, timeout)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return Reach(t, False, 0, "Истёк срок проверки", "timeout")
+        kw = {"sni": t.sni} if t.sni else {}
+        s = probe(kind, address, t.host, t.port, min(timeout, left), **kw)
         return Reach(t, s.ok, s.seconds, s.detail, s.issue)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -193,14 +230,14 @@ def probe_all(probe: Probe, kind: str, address: str, items: list[Target],
 
 
 def verdict(results: list[Reach]) -> str:
-    by_role = {r.target.role: r for r in results if r.target.role in ("open", "closed")}
-    opened, closed = by_role.get("open"), by_role.get("closed")
-    if opened is None or closed is None or "dns" in (opened.issue, closed.issue):
+    opened = [r for r in results if r.target.role == "open"]
+    closed = [r for r in results if r.target.role == "closed"]
+    if not opened or not closed or any(r.issue in ("dns", "proxy") for r in opened + closed):
         return "unknown"
-    if opened.ok and closed.ok:
-        return "open"
-    if opened.ok and not closed.ok:
-        return "zone"
+    if all(r.ok for r in opened):
+        if all(r.ok for r in closed):
+            return "open"
+        return "unknown" if any(r.ok for r in closed) else "zone"
     return "unknown" if any(result.ok for result in results) else "dead"
 
 
@@ -222,10 +259,10 @@ def summary(channel: str, results: list[Reach], at: str) -> dict:
 
 
 def write_status(status_dir: Path, data: dict) -> Path:
-    status_dir.mkdir(parents=True, exist_ok=True)
+    status_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = status_dir / f"reach-{data['channel']}.json"
     # через tmp + replace: оборванная запись не стирает прежнюю сводку (её читают дашборд и Zabbix)
-    write_atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    replace_files(status_dir, {path.name: json.dumps(data, ensure_ascii=False, indent=2).encode()}, 0o600)
     return path
 
 

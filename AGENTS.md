@@ -27,8 +27,8 @@ Subshelf manages VPN subscription groups, synchronizes VLESS clients with 3x-ui 
 
 - For browser coverage, run `python -m pip install '.[test,browser]'`, then `python -m playwright install chromium` or set `SUBS_TEST_CHROMIUM` to an existing Chromium executable.
 - Keep [live panel tests](tests/test_panel_live.py) read-only and marked `integration`. The full suite skips the panel unless both `SUBS_LIVE_PANEL_URL` and `SUBS_LIVE_PANEL_TOKEN` are set.
-- Use reserved domains, addresses and ASNs in fixtures. Real values are allowed only for the public-address classifier, fixed external endpoints or the configured Reality-name ASN rule. Stub DNS and network calls in those tests.
-- The fast suite and wheel smoke test must pass in [CI](.github/workflows/tests.yml) on pushes and pull requests. No linter or Git hooks are configured in the repository. Use `git diff --check` for whitespace.
+- Use reserved domains, addresses and ASNs in fixtures. Real values are allowed only for the public-address classifier, fixed external endpoints or the configured Reality-name ASN rule (default AS13238 for `.ru`). Stub DNS and network calls in those tests.
+- The fast suite and wheel smoke test must pass in [CI](.github/workflows/tests.yml) on pushes and pull requests. CI runs `python -m ruff check subs tests tools` and the browser suite. Use `git diff --check` for whitespace.
 
 ## Safety and publication
 

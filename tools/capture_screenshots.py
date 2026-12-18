@@ -137,11 +137,11 @@ def capture(output):
     output.mkdir(parents=True, exist_ok=True)
     manifest = []
     with TemporaryDirectory() as home, sync_playwright() as pw:
-        cfg = from_env({"SUBS_HOME": home, "SUBS_PUBLIC_BASE": "https://192.0.2.10"})
+        cfg = from_env({"SUBS_HOME": home, "SUBS_PUBLIC_BASE": "https://subscriptions.example.edu"})
         seed(cfg)
         app = create_app(cfg, trigger_sync=lambda: None, now=lambda: NOW)
         with TestClient(app, base_url=ORIGIN) as client, pw.chromium.launch(
-                executable_path=os.environ.get("SUBS_TEST_CHROMIUM"),
+                executable_path=os.environ.get("SUBS_TEST_CHROMIUM") or None,
                 args=["--disable-background-networking", "--disable-lcd-text"]) as browser:
             errors = []
 
@@ -177,7 +177,7 @@ def capture(output):
                     manifest.append(dict(file=filename, viewport=[width, height], theme="dark", language="ru"))
                     print(filename)
                 page.close()
-    (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

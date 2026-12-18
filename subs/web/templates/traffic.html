@@ -5,12 +5,12 @@
 {% block heading %}Трафик{% endblock %}
 {% block description %}
 {% if selected %}{{ selected.title }} · {% endif %}{% if transport %}{{ protocols[transport].label }} · {% endif %}
-{% if latest %}{{ 'Последний опрос' if managed else 'Импорт' }} {{ moment(latest) }}{% else %}Пока нет данных{% endif %}
+{% if latest %}{{ 'Последний опрос' if managed else 'Импорт' }} {{ moment(latest) }}{% elif total.period.count %}Только исторические данные{% else %}Пока нет данных{% endif %}
 {% endblock %}
 {% block actions %}
 {% if provider %}
 <a href="{{ P }}/external/{{ group }}" class="button">{{ icon('external') }}Данные провайдера</a>
-{% elif managed %}
+{% elif active_managed %}
 <form method="post" action="{{ P }}/traffic/refresh">
   <input type="hidden" name="group" value="{{ group }}"><input type="hidden" name="transport" value="{{ transport }}">
   <input type="hidden" name="days" value="{{ days }}">
@@ -109,18 +109,29 @@
 </div>
 {% endmacro %}
 {% block body %}
+{% set poll = request.query_params.get("poll") %}
+{% if poll == 'started' %}<p class="notice">Запущен фоновый опрос. Обновите страницу через минуту.</p>
+{% elif poll == 'busy' %}<p class="notice">Опрос уже выполняется.</p>
+{% elif poll and poll.isdecimal() %}<p class="msg">Опрос завершён. Клиентов с неполными данными · {{ poll|int }}</p>{% endif %}
 {% if not groups %}
 <section class="panel"><h2>Подписок пока нет</h2><a href="{{ P }}/">К созданию подписки</a></section>
 {% else %}
 <form method="get" action="{{ P }}/traffic">
   <label>Подписка<select name="group"><option value="">Все подписки</option>
-  {% for g in groups %}<option value="{{ g.slug }}" {% if group == g.slug %}selected{% endif %}>{{ g.title }} · {{ g.slug }}</option>{% endfor %}
+  {% for g in groups %}<option data-external="{{ 1 if g.source_url else 0 }}" value="{{ g.slug }}" {% if group == g.slug %}selected{% endif %}>{{ g.title }} · {{ g.slug }}</option>{% endfor %}
   </select></label>
-  {% if not provider %}
-  <label>Протокол<select name="transport"><option value="">Все протоколы</option>
+  <label id="protocol-filter"{% if provider %} hidden{% endif %}>Протокол<select name="transport"><option value="">Все протоколы</option>
   {% for t in transports %}<option value="{{ t.key }}" {% if transport == t.key %}selected{% endif %}>{{ t.label }}</option>{% endfor %}
   </select></label>
-  {% endif %}
+  <script>
+    const subscriptions = document.querySelector('select[name=group]');
+    function filterProtocol() {
+      const field = document.getElementById('protocol-filter');
+      field.hidden = field.querySelector('select').disabled = subscriptions.selectedOptions[0].dataset.external === '1';
+    }
+    subscriptions.addEventListener('change', filterProtocol);
+    filterProtocol();
+  </script>
   <label>Период<select name="days">
     {% for n in (1, 7, 30) %}<option value="{{ n }}" {% if days == n %}selected{% endif %}>{{ 'Сегодня' if n == 1 else n ~ ' дней' }}</option>{% endfor %}
   </select></label>
@@ -146,9 +157,9 @@
 {% endif %}
 {% if not current.count and not usage.count %}
 <p class="notice">Для выбранного протокола нет клиентов и замеров.</p>
-{% elif managed and not latest %}
+{% elif active_managed and not latest %}
 <p class="notice">Опросите панели или дождитесь синхронизации, чтобы получить текущие показания.</p>
-{% elif managed and current.known < managed|length %}
+{% elif active_managed and current.known < active_managed %}
 <p class="notice">Часть статусов недоступна или старше двух минут. Для обновления нажмите «Опросить панели». <a href="#clients">Статусы клиентов</a></p>
 {% endif %}
 {% if (latest or not managed) and (cached or current.counted < current.count) %}
@@ -163,7 +174,7 @@
     <div class="usage-bar" title="{{ day }} · {{ amount(t) }}{% if t.known %} · В сети {{ t.online }}{% endif %}">
       {% if days == 7 %}<b>{{ amount(t) }}</b>{% endif %}
       {% if t.up or t.down %}
-      <i class="sent" style="height:{{ t.up * 69 / peak }}%"></i><i style="height:{{ t.down * 69 / peak }}%"></i>
+      <i class="sent" style="{% if t.up %}min-height:2px;{% endif %}height:{{ t.up * 69 / peak }}%"></i><i style="{% if t.down %}min-height:2px;{% endif %}height:{{ t.down * 69 / peak }}%"></i>
       {% else %}<i class="no-sample"></i>{% endif %}
       <small>{% if days == 7 or loop.index0 % 5 == 0 or loop.last %}{{ day[8:] }}.{{ day[5:7] }}{% else %}&nbsp;{% endif %}</small>
     </div>
@@ -193,7 +204,7 @@
 <tbody>{% for r in managed %}
 <tr data-connected="{{ 1 if r.online else 0 }}">
   <td><a href="{{ P }}/traffic?group={{ r.slug }}&amp;days={{ days }}">{{ titles[r.slug] }}</a><div class="muted">{{ servers[r.server].display_name if r.server in servers else r.server }} · {{ r.slug }}</div></td>
-  <td>{{ protocols[r.transport].label }}</td>
+  <td>{{ protocols[r.transport].label }}{% if r.unlisted %}<div class="notice">Вне выдачи</div>{% endif %}{% if r.paused %}<div class="notice">Раздача остановлена</div>{% endif %}</td>
   <td>{% if r.online is not none %}<span class="pill {{ 'ready' if r.online else 'off' }}">{{ 'Онлайн' if r.online else 'Офлайн' }}</span>{% endif %}
     {% if r.issue %}<div class="muted">{{ r.issue }}</div>{% endif %}</td>
   <td data-label="Был в сети · UTC">{{ moment(r.last_online) }}</td>

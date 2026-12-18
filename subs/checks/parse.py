@@ -54,7 +54,7 @@ class LinkSpec:
             out["path"] = p.get("path") or p.get("serviceName")
         if self.unknown():
             out["unknown"] = ",".join(self.unknown())
-        skipped = sorted(k for k in p if k in ignored and p[k])
+        skipped = sorted(k for k in p if k in ignored and p[k] and (k, p[k]) != ("encryption", "none"))
         if skipped:
             out["ignored"] = ",".join(skipped)
         return out
@@ -80,7 +80,7 @@ def parse_vless(line: str) -> LinkSpec:
     except ValueError as e:
         raise ValueError(f"недопустимый порт в ссылке: {e}") from e
     if u.scheme != "vless" or not u.username or not u.hostname or not port:
-        raise ValueError(f"не ссылка vless: {line[:40]}…")
+        raise ValueError("не ссылка vless")
     params = dict(parse_qsl(u.query, keep_blank_values=True))
     return LinkSpec(unquote(u.username), u.hostname, port, params, unquote(u.fragment))
 

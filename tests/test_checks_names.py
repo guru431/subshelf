@@ -20,8 +20,8 @@ MTS = cdb.Channel("mts", "МТС", "socks", "192.0.2.20:43132", "asn:AS64496", "
 
 
 def test_normalize_names_takes_pasted_urls_and_dedupes():
-    text = "https://Strm.Yandex.ru/path?x=1\n strm.yandex.ru \n\nya.ru:443\nmail.ru.\nuser@api-maps.yandex.ru"
-    assert names.normalize_names(text) == ["strm.yandex.ru", "ya.ru", "mail.ru", "api-maps.yandex.ru"]
+    text = "https://Strm.sample.example.org/path?x=1\n strm.sample.example.org \n\nsite.example.org:443\nmail.example.org.\nuser@api-maps.sample.example.org"
+    assert names.normalize_names(text) == ["strm.sample.example.org", "site.example.org", "mail.example.org", "api-maps.sample.example.org"]
 
 
 def test_target_requires_enabled_wired_direct_and_deletion_keeps_verdict():
@@ -34,6 +34,8 @@ def test_target_requires_enabled_wired_direct_and_deletion_keeps_verdict():
             cdb.upsert_channel(c, ch)
         plan = names.plan_cells(["test.example.org"], ["pl01"], [HOME, MTS])
         tid = cdb.create_name_test(c, ["test.example.org"], ["pl01"], "all", {}, plan, "2026-12-01")
+        for name in ("mts", "home"):
+            cdb.take_name_cells(c, name)
         for item in cdb.name_cells(c, tid):
             status = "blocked" if item["channel"] == "mts" else "ok"
             cdb.finish_name_cell(c, item["id"], status, "", {}, "2026-12-01")
@@ -44,17 +46,17 @@ def test_target_requires_enabled_wired_direct_and_deletion_keeps_verdict():
         c.close()
 
 
-@pytest.mark.parametrize("bad", ["localhost", "192.0.2.4", "-a.ru", "a_b.ru", "ya..ru", "[::1]", "a.123"])
+@pytest.mark.parametrize("bad", ["localhost", "192.0.2.4", "-a.example.org", "a_b.ru", "ya..ru", "[::1]", "a.123"])
 def test_normalize_names_rejects_non_hostnames(bad):
     with pytest.raises(ValueError, match="не имя хоста"):
-        names.normalize_names(f"ya.ru\n{bad}")
+        names.normalize_names(f"site.example.org\n{bad}")
 
 
 def test_normalize_names_limits():
     with pytest.raises(ValueError, match="хотя бы одно"):
         names.normalize_names(" \n ")
     with pytest.raises(ValueError, match="не больше 20"):
-        names.normalize_names("\n".join(f"n{i}.ru" for i in range(21)))
+        names.normalize_names("\n".join(f"n{i}.example.org" for i in range(21)))
 
 
 def test_scope_servers_by_country():
@@ -67,9 +69,9 @@ def test_scope_servers_by_country():
 
 
 def test_plan_cells_target_only_on_direct_channel_and_server_batches():
-    cells = names.plan_cells(["a.ru", "b.ru"], ["ru01", "ru02"], [HOME, MTS])
-    assert cells[:4] == [("target", "home", "ru01", "a.ru"), ("target", "home", "ru01", "b.ru"),
-                         ("dpi", "home", "ru01", "a.ru"), ("dpi", "home", "ru01", "b.ru")]
+    cells = names.plan_cells(["a.example.org", "b.example.org"], ["ru01", "ru02"], [HOME, MTS])
+    assert cells[:4] == [("target", "home", "ru01", "a.example.org"), ("target", "home", "ru01", "b.example.org"),
+                         ("dpi", "home", "ru01", "a.example.org"), ("dpi", "home", "ru01", "b.example.org")]
     assert len(cells) == 2 * 2 * 2 + 2 * 2           # dpi на двух каналах + target на «Доме»
     assert not [c for c in cells if c[0] == "target" and c[1] != "home"]
 
@@ -95,13 +97,13 @@ def fake_curl(handshake=(0, "404 280", ""), volume=None, calls=None):
 
 def test_run_dpi_ok_one_connection_socks5_and_resolve():
     calls = []
-    res = names.run_dpi(fake_curl(calls=calls), "socks", "192.0.2.24:34032", "strm.yandex.ru", "198.51.100.108")
+    res = names.run_dpi(fake_curl(calls=calls), "socks", "192.0.2.24:34032", "strm.sample.example.org", "198.51.100.108")
     assert res.status == "ok" and "соединений 1" in res.detail and set(res.timings) == {"handshake", "volume"}
     (hs, _), (vol, conf) = calls
-    assert "socks5://192.0.2.24:34032" in hs and "strm.yandex.ru:443:198.51.100.108" in hs
-    assert hs[-1] == "https://strm.yandex.ru/x0"
+    assert "socks5://192.0.2.24:34032" in hs and "strm.sample.example.org:443:198.51.100.108" in hs
+    assert hs[-1] == "https://strm.sample.example.org/x0"
     assert conf.count("url = ") == math.ceil(48 * 1024 / 280) + 1
-    assert 'resolve = "strm.yandex.ru:443:198.51.100.108"' in conf
+    assert 'resolve = "strm.sample.example.org:443:198.51.100.108"' in conf
     assert "--parallel" not in vol and "-Z" not in vol and "socks5://192.0.2.24:34032" in vol
 
 
@@ -115,26 +117,26 @@ def test_run_dpi_pins_connect_target_for_https_proxy():
     assert hs[hs.index("--connect-to") + 1] == target
     assert hs[-1] == "https://target.example.org/x0"
     assert f'connect-to = "{target}"' in vol_conf and 'url = "https://target.example.org/x1"' in vol_conf
-    assert f'proxy = "{address}"' in hs_conf and f'proxy = "{address}"' in vol_conf
+    assert all('proxy-user = "operator:p@ss"' in conf and address not in conf for conf in (hs_conf, vol_conf))
     assert all("p%40ss" not in arg for arg in hs + vol)
 
 
 @pytest.mark.parametrize("rc,status", [(28, "blocked"), (35, "reset"), (56, "reset"), (7, "skipped"),
                                        (97, "skipped")])
 def test_run_dpi_handshake_failures(rc, status):
-    res = names.run_dpi(fake_curl(handshake=(rc, "", "boom")), "direct", "", "yastatic.net", "192.0.2.4")
+    res = names.run_dpi(fake_curl(handshake=(rc, "", "boom")), "direct", "", "cdn.example.org", "192.0.2.4")
     assert res.status == status and f"rc={rc}" in res.detail
 
 
 def test_run_dpi_volume_cut_is_frozen():
     def cut(n):
         return 56, "404 280 1\n" * 40 + "000 0 0\n", "Recv failure"
-    res = names.run_dpi(fake_curl(volume=cut), "direct", "", "a.ru", "192.0.2.4")
+    res = names.run_dpi(fake_curl(volume=cut), "direct", "", "a.example.org", "192.0.2.4")
     assert res.status == "frozen" and "ответов 40 из" in res.detail
 
 
 def test_run_dpi_empty_body_cannot_measure_volume():
-    res = names.run_dpi(fake_curl(handshake=(0, "204 0", "")), "direct", "", "a.ru", "192.0.2.4")
+    res = names.run_dpi(fake_curl(handshake=(0, "204 0", "")), "direct", "", "a.example.org", "192.0.2.4")
     assert res.status == "skipped" and "объём не измерить" in res.detail
 
 
@@ -151,7 +153,7 @@ def test_classify_target(rc, out, status, text):
 
 
 SPEC = LinkSpec("0b9e7c1e-1111-4222-8333-944455556666", "vtr.ru01.nodes.example.org", 443,
-                {"type": "tcp", "security": "reality", "sni": "ya.ru", "pbk": "P", "sid": "1", "fp": "firefox",
+                {"type": "tcp", "security": "reality", "sni": "site.example.org", "pbk": "P", "sid": "1", "fp": "firefox",
                  "flow": "xtls-rprx-vision"})
 
 
@@ -192,9 +194,9 @@ class TargetEx:
 
 
 def test_run_target_one_core_socks5h_and_x25519():
-    ex = TargetEx({"https://mail.yandex.ru/": (0, "1.1 200", "")})
-    res = names.run_target(ex, SPEC, "direct", "", ["strm.yandex.ru", "mail.yandex.ru"], "https://cp/generate_204")
-    assert res["strm.yandex.ru"].status == "ok" and res["mail.yandex.ru"].status == "fail"
+    ex = TargetEx({"https://mail.sample.example.org/": (0, "1.1 200", "")})
+    res = names.run_target(ex, SPEC, "direct", "", ["strm.sample.example.org", "mail.sample.example.org"], "https://cp/generate_204")
+    assert res["strm.sample.example.org"].status == "ok" and res["mail.sample.example.org"].status == "fail"
     assert len(ex.configs) == 1 and ex.configs[0][0] == "xray" and ex.core.stopped
     assert all("socks5h://" in stdin for _, stdin in ex.calls)           # имя резолвит сервер
     assert ex.calls[0][0][-1] == "https://cp/generate_204"                # сначала контроль туннеля
@@ -203,27 +205,27 @@ def test_run_target_one_core_socks5h_and_x25519():
 
 def test_run_target_broken_tunnel_is_not_names_fault():
     ex = TargetEx({"https://cp/generate_204": (97, "", "socks fail")})
-    res = names.run_target(ex, SPEC, "direct", "", ["a.ru"], "https://cp/generate_204")
-    assert res["a.ru"].status == "skipped" and "туннель сервера не работает" in res["a.ru"].detail
+    res = names.run_target(ex, SPEC, "direct", "", ["a.example.org"], "https://cp/generate_204")
+    assert res["a.example.org"].status == "skipped" and "туннель сервера не работает" in res["a.example.org"].detail
 
 
 def test_run_target_core_not_ready():
     ex = TargetEx({}, Core(ready=False))
-    res = names.run_target(ex, SPEC, "direct", "", ["a.ru"], "https://cp/x")
-    assert res["a.ru"].status == "skipped" and "xray: failed" in res["a.ru"].detail and ex.core.stopped
+    res = names.run_target(ex, SPEC, "direct", "", ["a.example.org"], "https://cp/x")
+    assert res["a.example.org"].status == "skipped" and "xray: failed" in res["a.example.org"].detail and ex.core.stopped
 
 
 def test_parse_cymru():
-    assert names.parse_cymru_origin('"13238 208398 | 37.9.64.0/21 | RU | ripencc | 2008-02-15"') == "AS13238"
+    assert names.parse_cymru_origin('"13238 64499 | 198.51.100.0/24 | RU | ripencc | 2008-02-15"') == "AS13238"
     assert names.parse_cymru_origin("") == ""
     assert names.parse_cymru_name('"13238 | RU | ripencc | 2004-04-07 | YANDEX, RU"') == "YANDEX"
 
 
 def test_whitelist_status():
-    wl = {"ya.ru", "yandex.ru", "api-maps.yandex.ru"}
-    assert names.whitelist_status("ya.ru", wl) == "да"
-    assert names.whitelist_status("strm.yandex.ru", wl) == "родитель в списке"
-    assert names.whitelist_status("vk.com", wl) == "нет"
+    wl = {"site.example.org", "sample.example.org", "api-maps.sample.example.org"}
+    assert names.whitelist_status("site.example.org", wl) == "да"
+    assert names.whitelist_status("strm.sample.example.org", wl) == "родитель в списке"
+    assert names.whitelist_status("social.example.org", wl) == "нет"
 
 
 def snap_server(name, sni_by_transport):
@@ -232,10 +234,10 @@ def snap_server(name, sni_by_transport):
 
 
 def test_used_by_from_snapshots():
-    servers = [snap_server("ru01", {"tcp-reality": "ya.ru", "xhttp-reality": "strm.yandex.ru"}),
-               snap_server("ru02", {"xhttp-reality": "strm.yandex.ru"}), srv("es02", "EE")]
-    assert names.used_by("strm.yandex.ru", servers) == ["ru01: xhttp-reality", "ru02: xhttp-reality"]
-    assert names.used_by("vk.com", servers) == []
+    servers = [snap_server("ru01", {"tcp-reality": "site.example.org", "xhttp-reality": "strm.sample.example.org"}),
+               snap_server("ru02", {"xhttp-reality": "strm.sample.example.org"}), srv("es02", "EE")]
+    assert names.used_by("strm.sample.example.org", servers) == ["ru01: xhttp-reality", "ru02: xhttp-reality"]
+    assert names.used_by("social.example.org", servers) == []
 
 
 def lookup(a=None, wl=frozenset({"ya.ru"})):
@@ -245,11 +247,12 @@ def lookup(a=None, wl=frozenset({"ya.ru"})):
         return set(wl)
 
     def txt(q):
-        return ['"13238 | 37.9.64.0/21 | RU"'] if "origin" in q else ['"13238 | RU | ripencc | 2004 | YANDEX, RU"']
+        return ['"13238 | 198.51.100.0/24 | RU"'] if "origin" in q else ['"13238 | RU | ripencc | 2004 | YANDEX, RU"']
     return names.Lookup(a=a or (lambda n: ["198.51.100.27"]), txt=txt, whitelist=whitelist)
 
 
-def test_gather_info_asn_rule_rpz_and_failures():
+def test_gather_info_asn_rule_rpz_and_failures(monkeypatch):
+    monkeypatch.setattr(names, "is_private", lambda addr: addr.startswith("10."))
     info = names.gather_info(["ya.ru", "mc.yandex.ru", "xhttp.example.org"], [],
                              lookup(a=lambda n: ["10.0.0.27"] if n == "mc.yandex.ru" else ["198.51.100.27"]), True)
     assert (info["ya.ru"]["asn"], info["ya.ru"]["as_name"], info["ya.ru"]["rule_ok"]) == ("AS13238", "YANDEX", True)
@@ -265,15 +268,15 @@ def test_load_whitelist_caches_for_a_day(tmp_path):
 
     def curl(args, timeout, stdin=""):
         calls.append(args)
-        return 0, "# list\nYa.ru\nyandex.ru\n", "", 0.1
+        return 0, "# list\nsite.example.org\nsample.example.org\n", "", 0.1
 
     def failing(args, timeout, stdin=""):
         return 22, "", "404", 0.1
-    assert names.load_whitelist(cache, curl, now_ts=0.0) == {"ya.ru", "yandex.ru"}     # кэша нет — качает
+    assert names.load_whitelist(cache, curl, now_ts=0.0) == {"site.example.org", "sample.example.org"}     # кэша нет — качает
     mtime = cache.stat().st_mtime
     names.load_whitelist(cache, curl, now_ts=mtime + 60)
     assert len(calls) == 1                                                           # кэш свежий
-    assert names.load_whitelist(cache, failing, now_ts=mtime + 86401) == {"ya.ru", "yandex.ru"}  # старый кэш
+    assert names.load_whitelist(cache, failing, now_ts=mtime + 86401) == {"site.example.org", "sample.example.org"}  # старый кэш
     with pytest.raises(OSError):
         names.load_whitelist(tmp_path / "none.txt", failing, now_ts=0.0)
 
@@ -287,27 +290,27 @@ TITLES = {"home": "Дом", "megafon": "МегаФон", "mts": "МТС"}
 
 
 def test_verdict_groups_reasons_by_channel():
-    cells = ([cell("yastatic.net", "dpi", "megafon", s, "blocked") for s in ["localnode", "node2", "node3", "site2"]]
-             + [cell("yastatic.net", "dpi", "home", "localnode", "ok"),
-                cell("yastatic.net", "target", "home", "localnode", "ok"),
-                cell("strm.yandex.ru", "dpi", "megafon", "localnode", "ok"),
-                cell("strm.yandex.ru", "target", "home", "localnode", "ok")])
+    cells = ([cell("cdn.example.org", "dpi", "megafon", s, "blocked") for s in ["localnode", "node2", "node3", "site2"]]
+             + [cell("cdn.example.org", "dpi", "home", "localnode", "ok"),
+                cell("cdn.example.org", "target", "home", "localnode", "ok"),
+                cell("strm.sample.example.org", "dpi", "megafon", "localnode", "ok"),
+                cell("strm.sample.example.org", "target", "home", "localnode", "ok")])
     v = names.verdict(cells, TITLES)
-    assert v["yastatic.net"] == {"kind": "bad", "reasons": ["МегаФон: срезано на рукопожатии (4 серв.)"]}
-    assert v["strm.yandex.ru"] == {"kind": "ok", "reasons": []}
+    assert v["cdn.example.org"] == {"kind": "bad", "reasons": ["МегаФон: срезано на рукопожатии (4 серв.)"]}
+    assert v["strm.sample.example.org"] == {"kind": "ok", "reasons": []}
 
 
 def test_verdict_target_failure_partial_and_running():
     v = names.verdict([
-        cell("mail.yandex.ru", "target", "home", "ru01", "fail", detail="нет h2: ответ по HTTP/1.1 (через tcp-reality)"),
-        cell("a.ru", "dpi", "mts", "ru01", "skipped"), cell("a.ru", "dpi", "home", "ru01", "ok"),
-        cell("b.ru", "dpi", "mts", "ru01", "", state="queued"), cell("b.ru", "dpi", "home", "ru01", "ok"),
-        cell("c.ru", "dpi", "mts", "ru01", "frozen"), cell("c.ru", "dpi", "home", "ru01", "", state="queued")],
+        cell("mail.sample.example.org", "target", "home", "ru01", "fail", detail="нет h2: ответ по HTTP/1.1 (через tcp-reality)"),
+        cell("a.example.org", "dpi", "mts", "ru01", "skipped"), cell("a.example.org", "dpi", "home", "ru01", "ok"),
+        cell("b.example.org", "dpi", "mts", "ru01", "", state="queued"), cell("b.example.org", "dpi", "home", "ru01", "ok"),
+        cell("c.example.org", "dpi", "mts", "ru01", "frozen"), cell("c.example.org", "dpi", "home", "ru01", "", state="queued")],
         TITLES)
-    assert v["mail.yandex.ru"] == {"kind": "bad", "reasons": ["цель: нет h2 (ru01)"]}
-    assert v["a.ru"]["kind"] == "partial" and "не выполнено ячеек: 1" in v["a.ru"]["reasons"][0]
-    assert v["b.ru"] == {"kind": "running", "reasons": []}
-    assert v["c.ru"] == {"kind": "bad", "reasons": ["МТС: замерзает на объёме (ru01)"]}   # отказ виден сразу
+    assert v["mail.sample.example.org"] == {"kind": "bad", "reasons": ["цель: нет h2 (ru01)"]}
+    assert v["a.example.org"]["kind"] == "partial" and "не выполнено ячеек: 1" in v["a.example.org"]["reasons"][0]
+    assert v["b.example.org"] == {"kind": "running", "reasons": []}
+    assert v["c.example.org"] == {"kind": "bad", "reasons": ["МТС: замерзает на объёме (ru01)"]}   # отказ виден сразу
 
 
 def test_run_dpi_volume_timeout_is_not_freeze():
@@ -318,7 +321,7 @@ def test_run_dpi_volume_timeout_is_not_freeze():
         if not stdin:
             return 0, "302 331", "", 0.2
         return 28, "", "curl не уложился в 105 с", 105.0
-    res = names.run_dpi(curl, "direct", "", "a.ru", "192.0.2.4")
+    res = names.run_dpi(curl, "direct", "", "a.example.org", "192.0.2.4")
     assert res.status == "skipped" and "объём не измерен" in res.detail
     vol, timeout = calls[1]
     assert "--fail-early" in vol and vol[vol.index("--max-time") + 1] == "10" and timeout > 75
@@ -336,37 +339,38 @@ def test_run_dpi_counts_bytes_of_first_connection():
                 return 0, "302 331", "", 0.2
             return 0, keepalive_out(first, stdin.count("url = ")), "", 3.0
         return curl
-    ok = names.run_dpi(curl_for(101), "direct", "", "a.ru", "192.0.2.4")     # Apache: MaxKeepAliveRequests 100
+    ok = names.run_dpi(curl_for(101), "direct", "", "a.example.org", "192.0.2.4")     # Apache: MaxKeepAliveRequests 100
     assert ok.status == "ok" and "в первом 32 КБ" in ok.detail
-    short = names.run_dpi(curl_for(50), "direct", "", "a.ru", "192.0.2.4")
+    short = names.run_dpi(curl_for(50), "direct", "", "a.example.org", "192.0.2.4")
     assert short.status == "skipped" and "после 16 КБ" in short.detail
 
 
-def test_gather_info_stops_lookups_after_budget():
+def test_gather_info_stops_lookups_after_budget(monkeypatch):
+    monkeypatch.setattr(names, "is_private", lambda addr: addr.startswith("10."))
     t, calls = {"now": 0.0}, []
 
     def a(n):
         calls.append(n)
         t["now"] += 8.0
         return ["198.51.100.27"]
-    info = names.gather_info(["a.ru", "b.ru", "c.ru", "d.ru"], [], lookup(a=a), False, budget=20.0,
+    info = names.gather_info(["a.example.org", "b.example.org", "c.example.org", "d.example.org"], [], lookup(a=a), False, budget=20.0,
                              clock=lambda: t["now"])
-    assert info["a.ru"]["asn"] == "AS13238" and info["d.ru"]["asn"] == "?" and "d.ru" not in calls
+    assert info["a.example.org"]["asn"] == "AS13238" and info["d.example.org"]["asn"] == "?" and "d.example.org" not in calls
 
 
 def test_load_whitelist_failure_keeps_old_cache_quiet_for_a_day(tmp_path):
     cache, calls = tmp_path / "wl.txt", []
-    cache.write_text("ya.ru\n", encoding="utf-8")
+    cache.write_text("site.example.org\n", encoding="utf-8")
     old = cache.stat().st_mtime
 
     def failing(args, timeout, stdin=""):
         calls.append(args)
         return 22, "", "404", 0.1
-    assert names.load_whitelist(cache, failing, now_ts=old + 86401) == {"ya.ru"}
-    assert names.load_whitelist(cache, failing, now_ts=old + 86401 + 60) == {"ya.ru"}
+    assert names.load_whitelist(cache, failing, now_ts=old + 86401) == {"site.example.org"}
+    assert names.load_whitelist(cache, failing, now_ts=old + 86401 + 60) == {"site.example.org"}
     assert len(calls) == 1                         # GitHub недоступен — следующая форма не ждёт его снова
 
 
 def test_verdict_without_target_part_is_partial():
-    v = names.verdict([cell("a.ru", "dpi", "mts", "ru01", "ok")], TITLES)
-    assert v["a.ru"]["kind"] == "partial" and "цель не проверялась" in v["a.ru"]["reasons"][0]
+    v = names.verdict([cell("a.example.org", "dpi", "mts", "ru01", "ok")], TITLES)
+    assert v["a.example.org"]["kind"] == "partial" and "цель не проверялась" in v["a.example.org"]["reasons"][0]

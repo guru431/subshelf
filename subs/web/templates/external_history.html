@@ -10,7 +10,7 @@
 {% for entry in rows %}
 {% set previous = rows[loop.index0 + 1] if not loop.last else none %}
 <details class="panel"{% if loop.first %} open{% endif %}><summary>{{ moment(entry.imported_at) }} · {{ entry.unique_count }} уникальных узлов</summary>
-<p>Строк в выдаче {{ entry.lines }} · неподходящих ссылок {{ entry.rejected }}</p>
+<p>Принято строк {{ entry.lines }} · неподходящих ссылок {{ entry.rejected }}</p>
 <p>{% for scheme, count in entry.formats.items() %}{{ scheme }} · {{ count }}{% if not loop.last %}, {% endif %}{% endfor %}</p>
 {% if entry.rejections %}<ul>{% for reason, count in entry.rejections.items() %}<li>{{ reason }} · {{ count }}</li>{% endfor %}</ul>{% endif %}
 {% if loop.first and entry.series != group.series %}<p>Новый источник ещё не импортирован.</p>{% endif %}

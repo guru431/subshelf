@@ -16,7 +16,7 @@
 <form method="get" action="{{ P }}/checks" aria-label="Фильтры матрицы">
 <label>Канал <select name="channel"><option value="">Все каналы</option>{% for ch in all_chans %}<option value="{{ ch.name }}"{% if filt.channel == ch.name %} selected{% endif %}>{{ ch.title }}</option>{% endfor %}</select></label>
 <label>Клиент <select name="client"><option value="">Оба клиента</option>{% for cl in all_clients %}<option value="{{ cl.key }}"{% if filt.client == cl.key %} selected{% endif %}>{{ cl.label }} — {{ cl.key }}</option>{% endfor %}</select></label>
-<label>Сервер <select name="server"><option value="">Все серверы</option>{% for s in servers %}<option{% if filt.server == s %} selected{% endif %}>{{ s }}</option>{% endfor %}</select></label>
+<label>Сервер <select name="server"><option value="">Все серверы</option>{% for s in servers %}<option value="{{ s }}"{% if filt.server == s %} selected{% endif %}>{{ server_titles.get(s, s) }}</option>{% endfor %}</select></label>
 <label><input type="checkbox" name="problems" value="1"{% if filt.problems %} checked{% endif %}> Только проблемы</label>
 <label><input type="checkbox" name="view" value="servers"{% if filt.view == "servers" %} checked{% endif %}> По серверам</label>
 <button>Показать</button>
@@ -33,7 +33,7 @@
 {% if failures %}<details><summary>Повторить отказы и деградации · {{ failures|length }} ячеек</summary>
 {% for channel, items in failures|groupby(0) %}<p>{{ channel }} · {{ items|length }}
 {% for ch, client, server, transport in items %} · {{ client }} {{ server }} {{ transport }}{% endfor %}</p>{% endfor %}
-<form method="post" action="{{ P }}/checks/run">
+<form method="post" action="{{ P }}/checks/run" data-confirm="Проверить проблемные ячейки? До {{ failures_mb }} МБ мобильных данных.">
 {{ hidden_filter() }}<input type="hidden" name="visible" value="1"><input type="hidden" name="failed_only" value="1">
 <input type="hidden" name="selection" value="{{ failures_id }}">
 <button{% if probe_error %} disabled{% endif %}>Проверить только проблемные · мобильные данные до {{ failures_mb }} МБ</button>
@@ -54,19 +54,19 @@
 <thead><tr><th></th><th></th>{% for ch in chans %}<th colspan="{{ clients|length or 1 }}" title="{{ ch.note }}">{{ ch.title }}</th>{% endfor %}</tr>
 <tr><th>Сервер</th><th>Транспорт</th>{% for ch in chans %}{% for cl in clients %}<th>{{ cl.label }}</th>{% endfor %}{% endfor %}</tr></thead>
 <tbody>{% for r in rows %}
-<tr id="pair-{{ r.server }}-{{ r.tkey }}" data-row="{{ r.server }}-{{ r.tkey }}"><td>{% if r.first %}<b>{{ r.server }}</b>{% endif %}</td><td>{{ r.label }}
+<tr id="pair-{{ r.server }}-{{ r.tkey }}" data-row="{{ r.server }}-{{ r.tkey }}"><td>{% if r.first %}<b>{{ server_titles.get(r.server, r.server) }}</b>{% endif %}</td><td>{{ r.label }}
 {% if r.tkey != "*" %}<form class="inline" method="post" action="{{ P }}/checks/run"
 {% if r.mobile_mb %} data-confirm="{{ r.server }} · {{ r.label }}. На мобильных каналах до {{ r.mobile_mb }} МБ данных без учёта накладных расходов. Запустить?"{% endif %}>
 <input type="hidden" name="selection" value="{{ r.selection }}">
 <input type="hidden" name="server" value="{{ r.server }}"><input type="hidden" name="transport" value="{{ r.tkey }}">
 <input type="hidden" name="channel" value="{{ filt.channel }}"><input type="hidden" name="client" value="{{ filt.client }}"><input type="hidden" name="back_to" value="{{ matrix_back }}">
-<button aria-label="Проверить {{ r.server }} · {{ r.label }}">Проверить</button></form>{% endif %}</td>
+<button{% if probe_error %} disabled{% endif %} aria-label="Проверить {{ r.server }} · {{ r.label }}">Проверить</button></form>{% endif %}</td>
 {% for x in r.cells %}<td class="c {{ x.cls }}"><a href="{{ x.href }}" title="{{ x.title }}" aria-label="{{ x.title }}">{{ symbols[x.cls.split()[0]] }}</a></td>{% endfor %}</tr>
-{% else %}<tr><td colspan="2" class="muted">нет строк</td></tr>{% endfor %}</tbody>
+{% else %}<tr><td colspan="{{ 2 + chans|length * (clients|length or 1) }}" class="muted">нет строк</td></tr>{% endfor %}</tbody>
 </table></div>
 <div class="mobile-problems">
 {% for r in rows %}{% set failures = r.cells|selectattr('cls','in',['bad','deg','bad mut','deg mut'])|list %}
-{% if failures %}<details><summary>{{ r.server }} · {{ r.label }} ({{ failures|length }})</summary>
+{% if failures %}<details><summary>{{ server_titles.get(r.server, r.server) }} · {{ r.label }} ({{ failures|length }})</summary>
 <ul>{% for x in failures %}<li><a href="{{ x.href }}">{{ x.title }}</a></li>{% endfor %}</ul></details>{% endif %}
 {% endfor %}
 </div>
@@ -101,16 +101,16 @@
 {% for ch in chans %}<p><b>{{ ch.title }}</b> · {{ runs.get(ch.name, "ещё не проверялся") }}</p>
 <form method="post" action="{{ P }}/checks/run"{% if ch.klass == "mobile" %} data-confirm="{{ ch.title }}: около {{ est[ch.name] }} МБ данных. Запустить?"{% endif %}>
 <input type="hidden" name="selection" value="{{ channel_ids[ch.name] }}"><input type="hidden" name="channel" value="{{ ch.name }}"><input type="hidden" name="back_to" value="{{ matrix_back }}">
-<button>Проверить канал {{ ch.title }}</button></form>{% endfor %}
+<button{% if probe_error %} disabled{% endif %}>Проверить канал {{ ch.title }}</button></form>{% endfor %}
 <form method="post" action="{{ P }}/checks/run" data-confirm="Вся матрица: до {{ est_mobile }} МБ данных на мобильных каналах. Запустить?">
-<input type="hidden" name="back_to" value="{{ matrix_back }}"><input type="hidden" name="selection" value="{{ full_id }}"><button>Проверить всё</button></form>
+<input type="hidden" name="back_to" value="{{ matrix_back }}"><input type="hidden" name="selection" value="{{ full_id }}"><button{% if probe_error %} disabled{% endif %}>Проверить всё</button></form>
 </details>
 </div>
 {% if startup %}<details class="panel"{% if draft %} open{% endif %}><summary>Стартовая разметка ({{ startup|length }} каналов)</summary>
 <form method="post" action="{{ P }}/checks/marks/bulk">
 <input type="hidden" name="routes" value="{{ route_version }}">
 {% if draft %}<p role="alert" class="err">{{ draft.error }}</p>{% endif %}
-{% for x in report %}<fieldset><legend>{{ x.title }} · {{ x.server }} · {{ x.n }} яч. · {{ x.verdict }}</legend>
+{% for x in report %}<fieldset><legend>{{ x.title }} · {{ server_titles.get(x.server, x.server) }} · {{ x.n }} яч. · {{ x.verdict }}</legend>
 {% for value, label, confirmed in x.choices %}<label><input type="checkbox" name="pick" value="{{ value }}"{% if (draft and value in draft.pick) or (not draft and confirmed) %} checked{% endif %}>{{ label }}</label>{% endfor %}
 <label><input type="checkbox" name="pick" value="{{ x.channel }}|{{ x.server }}"{% if draft and (x.channel ~ "|" ~ x.server) in draft.pick %} checked{% endif %}>Весь сервер · исключится {{ x.total }} проверок, из них успешных {{ x.working }}</label>
 </fieldset>
@@ -121,7 +121,7 @@
 {% for ch in startup %}<form class="inline" method="post" action="{{ P }}/checks/channels/{{ ch.name }}/alerts-on"><button>{{ ch.title }} · разметка закончена</button></form> {% endfor %}
 </details>{% endif %}
 <details class="panel"><summary>Отметки ({{ marks|length }})</summary>
-{% for old in obsolete %}<p>Прежний маршрут · {{ old.channel }} · {{ old.server }} {{ old.transport }} {{ old.client }} · {{ old.comment }} (не действует)</p>{% endfor %}
+{% for old in obsolete %}<p>Прежний маршрут · {{ old.channel }} · {{ old.server }} {{ old.transport }} {{ old.client }} · {{ old.comment }} (не действует)</p><form method="post" action="{{ P }}/checks/marks/{{ old.id }}/delete"><button>Удалить отметку</button></form>{% endfor %}
 {% for b in unblock %}<p>{{ b.text }}</p>{% if b.complete %}<form method="post" action="{{ P }}/checks/marks/{{ b.mark_id }}/delete"><button>Снять отметку</button></form>{% else %}<form method="post" action="{{ P }}/checks/marks/{{ b.mark_id }}/narrow" data-confirm="Снять общую отметку и оставить отдельные для ещё не восстановившихся ячеек?"><button>Сузить отметку</button></form>{% endif %}{% endfor %}
 {% for m in marks %}<p>{{ "Блокируется" if m.kind == "block" else "Заглушение" }} · {{ m.channel or "все каналы" }} · {{ m.server or "все серверы" }}
  · {{ m.transport or "все транспорты" }} · {{ m.client or "оба клиента" }} · {{ m.comment }}{% if m.until %} · {{ "истекло" if m.id in expired else "до" }} {{ m.until[:10] }}{% endif %}</p>

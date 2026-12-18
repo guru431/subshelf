@@ -1,4 +1,5 @@
 import json
+from contextlib import suppress
 import socket
 import ssl
 import threading
@@ -12,7 +13,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from subs.checks.reach import (CONTROLS, Reach, Target, probe_all, report, summary, targets, tls_probe,
+from subs.checks.reach import (CONTROLS, Reach, probe_all, report, summary, targets, tls_probe,
                                verdict, write_status)
 from subs.checks.runner import Stage
 
@@ -34,7 +35,7 @@ class Probe:
 def test_targets_skips_servers_without_domain():
     t = targets(SERVERS)
     assert [x.name for x in t if x.role == "server"] == ["ru01", "es02"]   # «нетдомена» выпал
-    assert [x.role for x in t[-2:]] == ["open", "closed"]
+    assert [x.role for x in t[-3:]] == ["open", "closed", "closed"]
     assert all(x.port == 443 for x in t)
     assert [x.port for x in targets(SERVERS, 8443) if x.role == "server"] == [8443, 8443]
 
@@ -54,7 +55,7 @@ def test_probe_all_passes_channel_and_collects():
     out = probe_all(p, "socks", "192.0.2.23:34032", targets(SERVERS))
     assert {(c[0], c[1]) for c in p.calls} == {("socks", "192.0.2.23:34032")}
     assert {r.target.name: r.ok for r in out} == {
-        "ru01": True, "es02": False, "контроль ya.ru": True, "контроль ipinfo.io": False}
+        "ru01": True, "es02": False, "контроль ya.ru": True, "контроль ipinfo.io": False, "контроль api.ip.sb": False}
 
 
 def _server(handler) -> tuple[str, int, socket.socket]:
@@ -69,9 +70,10 @@ def test_tls_probe_needs_an_answer_not_just_a_connect():
     """Открытое соединение без ответа на ClientHello — это не «проходит»: ровно так врёт SOCKS модема."""
     def silent(srv):
         conn, _ = srv.accept()
-        import time as t
-        t.sleep(2)          # принял и молчит
-        conn.close()
+        with conn:
+            with suppress(ConnectionResetError):
+                while conn.recv(4096):
+                    pass
 
     host, port, srv = _server(silent)
     try:
@@ -123,7 +125,9 @@ def socks_server(reply=0, answer=b"", hang=False):
                     conn.recv(4096)
                     conn.sendall(answer)
                     return
-            time.sleep(2)
+            with suppress(ConnectionResetError):
+                while conn.recv(4096):
+                    pass
     threading.Thread(target=serve, daemon=True).start()
     return f"127.0.0.1:{srv.getsockname()[1]}"
 
@@ -131,7 +135,7 @@ def socks_server(reply=0, answer=b"", hang=False):
 def test_tls_probe_does_not_trust_socks_reply():
     """Модем в зоне «белых списков»: SOCKS ответил «успех», а сервер молчит — на этом стадия net была слепа."""
     s = tls_probe("socks", socks_server(), "vtt.es02.nodes.example.org", 443, timeout=0.4)
-    assert not s.ok and s.issue == "timeout"
+    assert not s.ok and s.issue in {"timeout", "proxy"}
     alert = b"\x15\x03\x03\x00\x02\x02\x28"
     assert tls_probe("socks", socks_server(answer=alert), "vtt.es02.nodes.example.org", 443, timeout=0.4).ok
 
@@ -199,14 +203,14 @@ def test_tls_probe_through_http_connect(kind, reply, trusted, proxy_tls, monkeyp
     with listener:
         result = tls_probe(kind, f"user:p%40ss@{host}:{port}", "target.example.org", 443, timeout=0.6)
     if not trusted:
-        assert not result.ok and result.issue == "connect" and captured == {}
+        assert not result.ok and result.issue == "proxy" and captured == {}
         return
     assert captured["connect"] == b"CONNECT target.example.org:443 HTTP/1.1"
     assert captured["authorization"] == b"Basic dXNlcjpwQHNz"
     if reply == 200:
         assert result.ok and captured["hello"] == b"\x16"
     else:
-        assert not result.ok and result.issue == "connect" and "407" in result.detail
+        assert not result.ok and result.issue == "proxy" and "407" in result.detail
 
 
 def test_summary_counts_only_servers():

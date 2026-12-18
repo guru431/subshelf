@@ -1,10 +1,10 @@
 import base64
 import json
+import re
 import sqlite3
 from contextlib import closing
 from shutil import copyfile
 from dataclasses import replace
-from html import escape
 
 import png
 import pytest
@@ -36,7 +36,7 @@ class Panel:
 
 
 def make_cfg(tmp_path, web_auth_path):
-    return Config(db=tmp_path / "t.sqlite", pub_dir=tmp_path / "pub", public_base="https://192.0.2.10",
+    return Config(db=tmp_path / "t.sqlite", pub_dir=tmp_path / "pub", public_base="https://subscriptions.example.edu",
                   root_path="/subs", lock=tmp_path / "l", log=tmp_path / "log",
                   checks_db=tmp_path / "c.sqlite", web_auth=web_auth_path)
 
@@ -136,7 +136,7 @@ def test_groups_page_survives_broken_checks_db(web, tmp_path, monkeypatch):
 
     monkeypatch.setattr(cdb, "states", broken)
     r = c.get("/")
-    assert r.status_code == 200 and db.get_group(conn, "family").token in r.text
+    assert r.status_code == 200 and db.get_group(conn, "family").token not in r.text and "data-share" in r.text
 
 
 def test_create_group_redirects_and_triggers_sync(web):
@@ -312,7 +312,9 @@ def test_groups_page_shows_link_and_loads_qr_on_demand(web, tmp_path, monkeypatc
     publish_local(tmp_path / "pub", g, conn)
     monkeypatch.setattr("subs.web.app.qr_png", lambda _: pytest.fail("rendered QR on initial page"))
     r = c.get("/")
-    assert f"https://192.0.2.10/{g.token}" in r.text
+    assert g.token not in r.text
+    version = re.search('data-version="([a-f0-9]+)"', r.text)[1]
+    assert c.get("/groups/family/url", params={"version": version}).text == f"https://subscriptions.example.edu/{g.token}"
     assert "<svg" not in r.text and 'data-qr="/subs/groups/family/qr.png' in r.text
 
 
@@ -322,13 +324,13 @@ def test_qr_png_download_encodes_group_link(web, tmp_path):
     g = db.get_group(conn, "family")
     publish_local(tmp_path / "pub", g, conn)
     assert 'href="/subs/groups/family/qr.png?version=' in c.get("/").text
-    r = c.get("/groups/family/qr.png", params={"version": db.fingerprint("https://192.0.2.10/" + db.fingerprint(g.token))})
+    r = c.get("/groups/family/qr.png", params={"version": db.fingerprint("https://subscriptions.example.edu/" + db.fingerprint(g.token))})
     assert r.status_code == 200 and r.headers["content-type"] == "image/png"
     assert r.headers["content-disposition"] == 'attachment; filename="subs-family.png"'
     assert r.headers["cache-control"] == "no-store"
     # каждый модуль матрицы QR ссылки группы совпадает с пикселем в центре его клетки 10×10
     qr = qrcode.QRCode(box_size=10)
-    qr.add_data(f"https://192.0.2.10/{g.token}")
+    qr.add_data(f"https://subscriptions.example.edu/{g.token}")
     qr.make(fit=True)
     matrix = qr.get_matrix()
     width, height, rows, _ = png.Reader(bytes=r.content).read()
@@ -341,11 +343,11 @@ def test_qr_png_download_encodes_group_link(web, tmp_path):
 
 def test_settings_reject_unsafe_support_url_and_bad_interval(web):
     c, conn, _ = web
-    assert c.post("/settings", data={"support_url": 'https://t.me/x"', "interval_hours": "1",
+    assert c.post("/settings", data={"support_url": 'https://support.example.org/x"', "interval_hours": "1",
                                      "restart_after_add": "0"}).status_code == 400
     assert c.post("/settings", data={"support_url": "", "interval_hours": "0",
                                      "restart_after_add": "0"}).status_code == 400
-    r = c.post("/settings", data={"support_url": "https://t.me/admin", "interval_hours": "2",
+    r = c.post("/settings", data={"support_url": "https://support.example.org/admin", "interval_hours": "2",
                                   "restart_after_add": "1"}, follow_redirects=False)
     assert r.status_code == 303
     assert db.get_setting(conn, "restart_after_add", "0") == "1"
@@ -441,11 +443,12 @@ def test_server_protocol_qr_encodes_only_the_selected_connection(web):
     assert panel.headers["Cache-Control"] == "no-store"
     assert all(f"VLESS · {transport.label}" in panel.text for transport in TRANSPORTS)
     assert "unmanaged-secret" not in panel.text and "/protocols/grpc-tls/family/" not in panel.text
-    link = (f"vless://{group.uuid}@xr.pl01.nodes.example.org:443/?type=ws&path=%2Fvless-ws-vpn"
+    link = (f"vless://{group.uuid}@xr.pl01.nodes.example.org:443/?type=ws&encryption=none&path=%2Fvless-ws-vpn"
             "&security=tls&fp=firefox#%F0%9F%87%B5%F0%9F%87%B1%20pl01%20%C2%B7%20WS")
     version = db.fingerprint(link)
     path = "/servers/pl01/protocols/ws/family/qr.png"
-    assert escape(link) in panel.text and f'{path}?version={version}' in panel.text
+    assert group.uuid not in panel.text and f'{path}?version={version}' in panel.text
+    assert client.get(path.replace("/qr.png", "/link"), params={"version": version}).text == link
     response = client.get(path, params={"version": version})
     assert response.content == qr_png(link)
     assert response.headers["Cache-Control"] == "no-store"
@@ -458,7 +461,7 @@ def test_server_protocol_qr_encodes_only_the_selected_connection(web):
 
 def test_add_server(web):
     c, conn, _ = web
-    r = c.post("/servers/new", data={"name": "fi01", "panel_url": "https://10.9.9.1:1/p",
+    r = c.post("/servers/new", data={"name": "fi01", "panel_url": "https://192.0.2.10:1/p",
                                      "api_token": "T", "domain": "fi01.nodes.example.org", "country": "fi"},
                follow_redirects=False)
     assert r.status_code == 303
@@ -542,7 +545,8 @@ def test_csrf_foreign_origin_rejected(web):
 def test_csrf_same_origin_via_forwarded_host_passes(web):
     c, conn, _ = web
     r = c.post("/groups/new", data=FORM, follow_redirects=False,
-               headers={"Origin": "https://dashboard.example.org", "X-Forwarded-Host": "dashboard.example.org"})
+               headers={"Origin": "https://dashboard.example.org", "X-Forwarded-Host": "dashboard.example.org",
+                        "X-Forwarded-Proto": "https"})
     assert r.status_code == 303 and db.get_group(conn, "family") is not None
 
 
@@ -669,7 +673,7 @@ def test_demo_origin_disables_sharing_and_blank_settings_do_not_overwrite(web, t
 def test_domain_conflict_before_panel_and_missing_token_on_enable(web):
     c, conn, _ = web
     contact = dict(panel_url="https://panel.example.org", domain="de02.nodes.example.org")
-    response = c.post("/servers/pl01/check", data=dict(contact, preview=1, version=db.get_server(conn, "pl01").version))
+    response = c.post("/servers/pl01/check", data=dict(contact, preview=1, api_token="test-token", version=db.get_server(conn, "pl01").version))
     assert response.status_code == 400 and "Домен уже используется" in response.text
     c.post("/servers/new", data=dict(contact, name="new01", domain="new.example.org"))
     response = c.post("/servers/new01", data=dict(enabled="1", version=db.get_server(conn, "new01").version))
@@ -701,7 +705,7 @@ def test_platform_preview_does_not_offer_retry(tmp_path, web_auth, monkeypatch):
     cfg = make_cfg(tmp_path, web_auth[0])
     c = TestClient(create_app(cfg, now=lambda: T0), headers=web_auth[1])
     html = c.get("/?sync_error=Linux").text
-    assert "Предпросмотр по снимкам" in html and "Повторить синхронизацию" not in html
+    assert "Повторить синхронизацию" not in html and "role=\"alert\">Linux" not in html
 
 
 def test_outdated_group_actions(web):
@@ -799,7 +803,7 @@ def test_delivery_record_matches_only_current_rotation(web, tmp_path):
     client.post("/groups/new", data=FORM)
     rotated = db.rotate_group(conn, "family", revoked_at=T0 + "Z")
     publish_local(tmp_path / "pub", rotated, conn)
-    db.store_serving(conn, rotated, db.release(conn, rotated)["version"], [], T0, "https://192.0.2.10")
+    db.store_serving(conn, rotated, db.release(conn, rotated)["version"], [], T0, "https://subscriptions.example.edu")
     path = "/revocations?status=delivery"
     text = client.get(path).text
     version = re.search('name="version" value="([^"]+)"', text)[1]

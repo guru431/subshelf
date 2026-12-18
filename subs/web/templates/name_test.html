@@ -2,34 +2,35 @@
 {% block title %}Проверка имён #{{ t.id }}{% endblock %}
 {% block heading %}Проверка имён #{{ t.id }}{% endblock %}
 {% block description %}{{ t.created_at[:16]|replace("T", " ") }} · {{ scope_ru[t.scope] }} ({{ servers|length }}) · {{ done }} из {{ total }}{% endblock %}
-{% block actions %}<a class="button" href="{{ P }}/checks/names">{{ icon('back') }}К именам Reality</a>
+{% block actions %}
+{% if running %}<form method="post" action="{{ P }}/checks/names/{{ t.id }}/cancel" data-confirm="Отменить оставшиеся измерения?"><button>Отменить проверку</button></form>{% endif %}<a class="button" href="{{ P }}/checks/names">{{ icon('back') }}К именам Reality</a>
 {% if running %}<a class="button" href="{{ P }}/checks/names/{{ t.id }}">Обновить</a>{% endif %}
-<form class="inline" method="post" action="{{ P }}/checks/names/{{ t.id }}/repeat"><button class="primary">{{ icon('sync') }}Повторить</button></form>{% endblock %}
+<form class="inline" method="post" action="{{ P }}/checks/names/{{ t.id }}/repeat" data-confirm="Запустить повторную проверку с расходом трафика?"><button class="primary">{{ icon('sync') }}Повторить</button></form>{% endblock %}
 {% block body %}
 <p class="muted" data-poll-status data-active="{{ 1 if running else 0 }}" aria-live="polite">{{ done }} из {{ total }} · {{ 'Идёт проверка' if running else 'Проверка завершена' if total else 'Нет данных' }}</p>
 <section id="name-results">
-{% if base %}<p>Сравнение с <a href="{{ P }}/checks/names/{{ base.id }}">№{{ base.id }} от {{ base.at }}</a>.
+{% if base %}<p>Сравнение с <a href="{{ P }}/checks/names/{{ base.id }}">№{{ base.id }} от {{ moment(base.at) }}</a>.
 Сохранено результатов {{ base.kept|length }}. Итог учитывает исходные измерения.</p>
-{% for r in fresh %}<p>{{ r.name }} · {{ r.server }} · {{ r.channel }} · {{ r.part }} · пропуск → {{ r.status or "ожидается" }}</p>{% endfor %}{% endif %}
-{% if t.finished_at and skips %}<details><summary>Пропущено {{ skips|length }} · {{ t.created_at }}</summary>
-{% for r in skips %}<p>{{ r.name }} · {{ r.server }} · {{ r.channel_title }} · {{ r.part }}</p>{% endfor %}
-{% if comparable %}<form method="post" action="{{ P }}/checks/names/{{ t.id }}/missing">
+{% for r in fresh %}<p>{{ r.name }} · {{ r.server }} · {{ r.channel }} · {{ 'цель' if r.part == 'target' else 'DPI' }} · пропуск → {{ status_ru.get(r.status, r.status or "ожидается") }}</p>{% endfor %}{% endif %}
+{% if t.finished_at and skips %}<details><summary>Пропущено {{ skips|length }} · {{ moment(t.created_at) }}</summary>
+{% for r in skips %}<p>{{ r.name }} · {{ r.server }} · {{ r.channel_title }} · {{ 'цель' if r.part == 'target' else 'DPI' }}</p>{% endfor %}
+{% if comparable %}<form method="post" action="{{ P }}/checks/names/{{ t.id }}/missing" data-confirm="Повторить пропуски с расходом трафика?">
 <button name="plan" value="{{ t.selection }}">Повторить пропуски · мобильные данные ~{{ mb }} МБ</button></form>
 {% else %}Цели или маршруты изменились. Пересчитайте полный тест.{% endif %}</details>{% endif %}
-{% for pause in pauses %}<p>{{ pause.channel }} · пауза до {{ pause.until }}</p>{% endfor %}
+{% for pause in pauses %}<p>{{ pause.channel }} · пауза до {{ moment(pause.until) }}</p>{% endfor %}
 {% if not total %}<p class="notice">Нет данных. Для теста не было доступных ячеек.</p>{% endif %}
 <div class="table-scroll"><table>
 <tr><th>Имя</th><th>Итог</th><th>ASN</th><th>Белый список</th><th>Занято у нас</th><th>RPZ</th></tr>
 {% for r in summary %}<tr><td><b>{{ r.name }}</b></td>
 <td>{{ r.verdict }}{% for x in r.reasons %}<div class="muted">{{ x }}</div>{% endfor %}</td>
-<td{% if r.rule_bad %} class="nm-warn" title="для российского набора — сеть Яндекса (AS13238) и имя на .ru"{% endif %}>{{ r.asn }} {{ r.as_name }}</td>
+<td{% if r.rule_bad %} class="nm-warn" title="проверьте разрешённые ASN и доменные зоны российского набора"{% endif %}>{{ r.asn }} {{ r.as_name }}</td>
 <td>{{ r.whitelist }}</td><td>{{ r.used|join(", ") or "—" }}</td><td>{{ r.rpz }}</td></tr>{% endfor %}
 </table></div>
 {% for m in matrices %}
-<details class="panel"{% if m.open %} open{% endif %}><summary><b>{{ m.name }}</b> — подробно</summary>
+<details class="panel" data-key="{{ m.name }}"{% if m.open %} open{% endif %}><summary><b>{{ m.name }}</b> — подробно</summary>
 <div class="mxwrap"><table class="mx nm">
 <tr><th>сервер</th>{% for col in columns %}<th>{{ col.title }}</th>{% endfor %}</tr>
-{% for row in m.rows %}<tr><td><b>{{ row.server }}</b></td>
+{% for row in m.rows %}<tr><td><b>{{ server_titles.get(row.server, row.server) }}</b></td>
 {% for x in row.cells %}<td class="c {{ x.cls }}">
 {% set dialog_id = 'name-detail-' ~ m.name ~ '-' ~ row.server ~ '-' ~ loop.index %}
 {% if x.sym %}<button type="button" data-open-dialog="{{ dialog_id }}" aria-label="{{ row.server }} · {{ columns[loop.index0].title }} · {{ x.title }}">{{ x.sym }}</button>

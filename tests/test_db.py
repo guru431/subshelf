@@ -123,10 +123,10 @@ def test_list_groups_enabled_only(conn):
 
 
 def test_pending_deletes_queue(conn):
-    db.queue_delete(conn, "pl01", "cl_g-a_VLESS-ws")
-    db.queue_delete(conn, "pl01", "cl_g-a_VLESS-ws")
+    db.queue_delete(conn, "pl01", "cl_g-aa_VLESS-ws")
+    db.queue_delete(conn, "pl01", "cl_g-aa_VLESS-ws")
     items = db.pending_deletes(conn)
-    assert [(s, e) for _, s, e in items] == [("pl01", "cl_g-a_VLESS-ws")]
+    assert [(s, e) for _, s, e in items] == [("pl01", "cl_g-aa_VLESS-ws")]
     db.done_delete(conn, items[0][0])
     assert db.pending_deletes(conn) == []
 
@@ -178,7 +178,7 @@ def test_snapshot_and_error_bookkeeping(conn):
 @pytest.mark.parametrize("name,msg", [("fi01\n", "Имя сервера"), ("new", "занято дашбордом")])
 def test_server_name_validation(conn, name, msg):
     with pytest.raises(ValueError, match=msg):
-        db.upsert_server(conn, db.Server(name=name, panel_url="https://10.0.0.9:1/p", api_token="t",
+        db.upsert_server(conn, db.Server(name=name, panel_url="https://192.0.2.9:1/p", api_token="t",
                                          domain="fi01.nodes.example.org", country="FI"))
 
 

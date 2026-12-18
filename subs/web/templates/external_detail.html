@@ -7,6 +7,13 @@
 <a class="button primary" href="{{ P }}/groups/{{ group.slug }}">{{ icon('edit') }}Изменить</a>
 {% endblock %}
 {% block body %}
+{% if health.candidate %}
+<form class="notice" method="post" action="{{ P }}/external/{{ group.slug }}/accept" data-confirm="Разрешить замену на сокращённый состав при следующей синхронизации?">
+<input type="hidden" name="version" value="{{ group.version }}"><input type="hidden" name="candidate" value="{{ health.candidate }}">
+Карантин · публичных узлов {{ health.candidate_count }} вместо {{ health.previous_count }} <button>Принять</button></form>
+{% endif %}
+{% if health.consecutive_unavailable %}<p class="notice">Ответов о недоступности подряд — {{ health.consecutive_unavailable }}</p>{% endif %}
+{% if health.probes %}<p>{{ health.probes }}</p>{% endif %}
 {% if saved %}<p class="msg" role="status">Подписка сохранена.</p>{% endif %}
 <section class="panel" aria-labelledby="subscription-source">
 <h2 id="subscription-source">{{ icon('link') }}Источник</h2>
@@ -27,8 +34,8 @@
 {% if provider.interval_hours %}<div class="fact"><span>Интервал обновления</span><strong>{{ provider.interval_hours }} ч</strong></div>{% endif %}
 {% if provider.announce %}<p class="notice">{{ provider.announce }}</p>{% endif %}
 {% if provider.profile_url or provider.support_url %}<div class="form-actions">
-{% if provider.profile_url %}<a href="{{ provider.profile_url }}" class="button" rel="noreferrer">Страница подписки</a>{% endif %}
-{% if provider.support_url %}<a href="{{ provider.support_url }}" class="button" rel="noreferrer">Поддержка провайдера</a>{% endif %}
+{% if provider.profile_url %}<a href="{{ provider.profile_url }}" title="{{ provider.profile_url }}" class="button" rel="noreferrer">Страница подписки</a>{% endif %}
+{% if provider.support_url %}<a href="{{ provider.support_url }}" title="{{ provider.support_url }}" class="button" rel="noreferrer">Поддержка провайдера</a>{% endif %}
 </div>{% endif %}
 {% else %}<p class="muted">Сведения появятся после успешного импорта, если источник их передаёт.</p>{% endif %}
 </section>

@@ -191,7 +191,7 @@ def test_sync_publishes_only_nodes_handles_stale_and_unavailable_source(tmp_path
         g = db.create_group(c, "other", "Other VPN", [], [], "", NOW, upstream=SOURCE)
         checks = []
         report = run_sync(c, never_panel, path, lambda: NOW, on_published=checks.append)
-        assert report.groups == {"other": "published 1/1"}
+        assert report.groups == {"other": "published 1/3"}
         assert checks == [{}]
         for suffix in ("", NB_SUFFIX):
             assert base64.b64decode((path / (g.token + suffix)).read_bytes()).decode() == NODE
@@ -228,6 +228,9 @@ def test_sync_publishes_only_nodes_handles_stale_and_unavailable_source(tmp_path
             raise external.SourceError("HTTP 403", keep_previous=False)
 
         monkeypatch.setattr(external, "fetch_links", unavailable)
+        for count in (1, 2):
+            assert run_sync(c, never_panel, path, lambda: NOW).groups["other"].startswith("kept-previous")
+            assert external.source_health(c, "other")["consecutive_unavailable"] == count
         report = run_sync(c, never_panel, path, lambda: NOW)
         assert report.groups["other"].startswith("not-published")
         assert not (path / g.token).exists()

@@ -52,15 +52,16 @@
   {% else %}
   <fieldset><legend>Серверы</legend>
   <div class="choice-grid">{% for s in servers %}
-    <label class="cb"><input type="checkbox" name="servers" value="{{ s.name }}" {% if s.name in form.servers %}checked{% endif %} {% if not s.enabled %}disabled{% endif %}>
+    <label class="cb"><input type="checkbox" name="servers" value="{{ s.name }}" {% if s.name in form.servers or (not s.enabled and group and s.name in group.servers) %}checked{% endif %} {% if not s.enabled %}disabled{% endif %}>
       {{ s.display_name }} <span class="muted">{% if not s.enabled %}выключен{% elif s.name in known %}входов {{ known[s.name]|length }}{% else %}входы неизвестны{% endif %}</span></label>
     {% if not s.enabled and group and s.name in group.servers %}
     <input type="hidden" name="servers" value="{{ s.name }}">
-    <label><input type="checkbox" name="exclude" value="{{ s.name }}"{% if s.name not in form.servers %} checked{% endif %}> Исключить {{ s.display_name }} только из этой группы. Выдача будет снята, удаление клиентов поставлено в очередь.</label>{% endif %}
+    <label><input type="checkbox" name="exclude" value="{{ s.name }}"{% if s.name in form.excluded|default([]) %} checked{% endif %}> Исключить {{ s.display_name }} только из этой группы. Выдача будет снята, удаление клиентов поставлено в очередь.</label>{% endif %}
   {% endfor %}</div>
   </fieldset>
   <label><input type="checkbox" name="individual" value="1"{% if form.selection is not none %} checked{% endif %}> Свой набор протоколов для каждого сервера</label>
   <fieldset id="common-keys"><legend>Протоколы</legend>
+  <p class="notice">Снятие протокола убирает ссылку из подписки. Ранее выданные ключи продолжают работать, если не включён строгий режим.</p>
   <div class="choice-grid">{% for t in transports %}
     <label class="cb"><input type="checkbox" name="transports" value="{{ t.key }}" {% if t.key in form.transports %}checked{% endif %}> {{ t.label }}</label>
   {% endfor %}</div>
@@ -76,12 +77,12 @@
   </div>
   <a id="unknown-inputs" href="{{ P }}/servers" hidden>Проверить серверы без снимков</a>
   <p id="group-impact" class="notice" role="status"></p>
-  <p class="muted">Протоколы задают состав выдачи. Синхронизация обслуживает клиентов группы на всех распознанных входах выбранных серверов.</p>
+  <p class="muted">Протоколы задают состав выдачи. В строгом режиме синхронизация оставляет клиентов только на выбранных входах.</p>
   {% endif %}
   <p><label>Метки <span class="hint">Через запятую</span><input type="text" name="labels" maxlength="160" value="{{ form.labels or '' }}"></label></p>
   <p><label>Объявление в Happ <span class="hint">До 200 символов, необязательно</span>
     <input type="text" name="announce" maxlength="200" value="{{ form.announce or '' }}"></label></p>
-  <p class="form-actions"><button class="primary">{{ 'Применить черновик к текущей группе' if conflict else 'Сохранить группу' }}</button> <a class="button" href="{{ P }}/">Отмена</a></p>
+  <p class="form-actions"><button class="primary">{{ 'Применить черновик к текущей группе' if conflict else 'Сохранить группу' }}</button> <a class="button" href="{{ P }}/{{ 'external' if external else '' }}">Отмена</a></p>
 </form>
 {% endif %}
 </div>

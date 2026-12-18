@@ -34,8 +34,8 @@ function showPreferences() {
   for (const button of themeButtons) button.setAttribute('aria-pressed', button.dataset.themeOption === dataset.theme);
 }
 function setPreference(key, value) {
-  localStorage.setItem('subs-' + key, value);
   document.documentElement.dataset[key] = value;
+  localPrefs.setItem('subs-' + key, value);
   showPreferences();
 }
 showPreferences();
@@ -74,6 +74,12 @@ async function copyQr(url) {
 }
 document.querySelector('[data-reveal-source]')?.addEventListener('click', async event => {
   const button = event.currentTarget;
+  if (!document.getElementById('source-controls').hidden) {
+    document.getElementById('source-link').value = '';
+    document.getElementById('source-controls').hidden = true;
+    button.textContent = 'Показать исходную ссылку';
+    return;
+  }
   button.disabled = true;
   try {
     const response = await fetch(button.dataset.revealSource, {cache:'no-store'});
@@ -81,7 +87,7 @@ document.querySelector('[data-reveal-source]')?.addEventListener('click', async 
     const field = document.getElementById('source-link');
     field.value = await response.text();
     document.getElementById('source-controls').hidden = false;
-    button.hidden = true;
+    button.textContent = 'Скрыть';
     field.focus();
   } catch {
     notify('Не удалось загрузить исходную ссылку.');
@@ -123,7 +129,11 @@ if (document.querySelector('[data-sync-active]')) {
       const response = await fetch(location.href, {cache:'no-store'});
       const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
       if (response.ok && doc.querySelector('#content') && !doc.querySelector('[data-sync-active]') &&
-          !document.querySelector('dialog[open]')) return location.reload();
+          !document.querySelector('dialog[open]')) {
+        const url = new URL(location.href);
+        for (const key of ['sync_started','sync_error','error','msg','saved','server_saved','channel_saved','queued','retry','unlink_failed']) url.searchParams.delete(key);
+        return location.replace(url);
+      }
     } catch { /* Ссылка обновления остаётся доступной. */ }
     setTimeout(pollSync, 3000);
   }
@@ -134,15 +144,61 @@ function expired(dialog) {
   dialog.querySelector('[data-refresh]').hidden = false;
   notify('Выдача изменилась или недоступна. Обновите окно.');
 }
+async function loadProtocol(field) {
+  const box = field.closest('.protocol-connection');
+  const nb = box.querySelector('[data-nb]').checked;
+  const variant = url => {
+    const u = new URL(url, location.href);
+    u.searchParams.set('nb', nb ? '1' : '0');
+    return u.href;
+  };
+  const button = box.querySelector('[data-copy-qr]');
+  button.dataset.copyQr = variant(button.dataset.copyQr);
+  const qr = box.querySelector('[data-protocol-qr]');
+  qr.dataset.protocolQr = button.dataset.copyQr;
+  if (qr.open) qr.querySelector('img').src = qr.dataset.protocolQr;
+  const download = box.querySelector('[download]');
+  download.href = variant(download.href);
+  try {
+    const response = await fetch(variant(field.dataset.link), {cache:'no-store'});
+    if (!response.ok || response.redirected) throw new Error();
+    const text = await response.text();
+    if (box.querySelector('[data-nb]').checked !== nb) return false;
+    if (!field.closest('details').open) return false;
+    field.value = text;
+    return true;
+  } catch {
+    field.value = '';
+    notify('Обновите список серверов.');
+    return false;
+  }
+}
+for (const field of document.querySelectorAll('[data-link]')) {
+  const details = field.closest('details');
+  details.addEventListener('toggle', () => details.open ? loadProtocol(field) : field.value = '');
+  details.querySelectorAll('[data-nb]').forEach(box => {
+    if (box.closest('.protocol-connection').contains(field)) box.onchange = () => loadProtocol(field);
+  });
+}
 async function validateShare(dialog) {
   try {
-    const response = await fetch(dialog.dataset.share + '/share?version=' + dialog.dataset.version, {cache:'no-store'});
-    if (response.status === 204) return true;
+    const response = await fetch(dialog.dataset.share + '/url?version=' + dialog.dataset.version, {cache:'no-store'});
+    if (response.ok && !response.redirected) {
+      const field = dialog.querySelector('[data-subscription]');
+      const text = await response.text();
+      if (field && dialog.open) field.value = text;
+      return true;
+    }
   } catch {}
   expired(dialog);
   return false;
 }
 for (const dialog of document.querySelectorAll('[data-share]')) {
+  dialog.addEventListener('toggle', () => {
+    const field = dialog.querySelector('[data-subscription]');
+    if (field && dialog.open) validateShare(dialog);
+    else if (field) field.value = '';
+  });
   dialog.querySelector('[data-verify]').addEventListener('click', async event => {
     const button = event.currentTarget;
     button.disabled = true;
@@ -161,9 +217,9 @@ for (const dialog of document.querySelectorAll('[data-share]')) {
       const current = doc.getElementById(dialog.id);
       if (!refreshed.ok || current?.dataset.version !== dialog.dataset.version ||
           data.ok !== !!current.querySelector('[data-materials] [download]')) return expired(dialog);
-      if (data.ok && !await validateShare(dialog)) return;
       dialog.querySelector('[data-check-results]').replaceWith(current.querySelector('[data-check-results]'));
       materials.replaceWith(current.querySelector('[data-materials]'));
+      if (data.ok && !await validateShare(dialog)) return;
       const card = dialog.closest('[data-group]');
       const updated = current.closest('[data-group]');
       card.dataset.state = updated.dataset.state;
@@ -188,12 +244,26 @@ for (const dialog of document.querySelectorAll('[data-share]')) {
 }
 const progress = document.querySelector('[data-poll-status][data-active="1"]');
 if (progress) {
+  const detailsKey = el => el.id || el.dataset.key || el.querySelector('summary')?.textContent.trim();
+  let timer, stopped = false;
+  document.addEventListener('visibilitychange', () => {
+    clearTimeout(timer);
+    if (!document.hidden && !stopped && progress.dataset.active === '1') pollProgress();
+  });
   async function pollProgress() {
+    if (document.hidden || stopped) return;
     try {
       const response = await fetch(location.href, {cache:'no-store'});
+      if (response.redirected || [401,403,404].includes(response.status)) {
+        stopped = true;
+        progress.textContent = 'Обновите страницу для просмотра прогресса.';
+        return;
+      }
+      if (!response.ok) throw new Error();
       if (response.ok) {
         const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
         const update = doc.querySelector('[data-poll-status]');
+        if (!update) throw new Error();
         if (update) {
           const worker = doc.getElementById('worker-state');
           if (worker) document.getElementById('worker-state')?.replaceWith(worker);
@@ -203,11 +273,11 @@ if (progress) {
             const results = document.querySelector('#name-results');
             if (results) {
               const focus = document.activeElement;
-              const open = Array.from(results.querySelectorAll('details'), el => el.open);
+              const open = new Set(Array.from(results.querySelectorAll('details[open]'), detailsKey));
               const active = Array.from(results.querySelectorAll('summary,button')).indexOf(focus);
               const modal = results.querySelector('dialog[open]')?.id;
               const next = doc.querySelector('#name-results');
-              next.querySelectorAll('details').forEach((el, i) => { el.open = open[i]; });
+              next.querySelectorAll('details').forEach(el => { el.open = open.has(detailsKey(el)); });
               results.replaceWith(next);
               document.querySelector('.page-description').textContent = doc.querySelector('.page-description').textContent;
               if (modal) document.getElementById(modal)?.showModal();
@@ -217,18 +287,18 @@ if (progress) {
               const next = doc.getElementById('matrix-results');
               if (matrix && next) {
                 const focus = document.activeElement;
-                const anchor = focus.getAttribute('href');
-                const label = focus.getAttribute('aria-label');
+                const anchor = focus?.getAttribute('href');
+                const label = focus?.getAttribute('aria-label');
                 const restore = matrix.contains(focus);
-                const open = Array.from(matrix.querySelectorAll('details'), d => d.open);
-                next.querySelectorAll('details').forEach((el, i) => { el.open = open[i]; });
+                const open = new Set(Array.from(matrix.querySelectorAll('details[open]'), detailsKey));
+                next.querySelectorAll('details').forEach(el => { el.open = open.has(detailsKey(el)); });
                 const scroll = matrix.querySelector('#matrix').scrollLeft;
                 matrix.replaceWith(next);
                 next.querySelector('#matrix').scrollLeft = scroll;
                 if (restore) {
                   const equivalent = Array.from(next.querySelectorAll('a,button,summary')).find(el =>
                     (anchor && el.getAttribute('href') === anchor) || (label && el.getAttribute('aria-label') === label));
-                  (equivalent || next.querySelector('a')).focus({preventScroll:true});
+                  (equivalent || next.querySelector('a'))?.focus({preventScroll:true});
                 }
               }
             }
@@ -239,9 +309,9 @@ if (progress) {
     } catch (error) {
       progress.textContent = 'Прогресс недоступен. Повторяем запрос.';
     }
-    setTimeout(pollProgress, 20000);
+    timer = setTimeout(pollProgress, 20000);
   }
-  setTimeout(pollProgress, 20000);
+  timer = setTimeout(pollProgress, 20000);
 }
 document.addEventListener('toggle', event => {
     const details = event.target;
@@ -303,9 +373,9 @@ if (groupFilter) {
   }
   const storageKey = location.pathname + ':group-view';
   const sessionKey = storageKey + ':session';
-  const stored = JSON.parse(sessionStorage.getItem(sessionKey) || localStorage.getItem(storageKey) || '{}');
+  const stored = readJSON(sessionPrefs.getItem(sessionKey) || localPrefs.getItem(storageKey) || '{}');
   function selection() { return fields.map(field => field.value); }
-  function saveSession() { sessionStorage.setItem(sessionKey, JSON.stringify({values: selection(), y: scrollY})); }
+  function saveSession() { sessionPrefs.setItem(sessionKey, JSON.stringify({values: selection(), y: scrollY})); }
   for (const [index, field] of fields.entries()) {
     if (stored.values) field.value = stored.values[index] ?? defaults[index];
     field.addEventListener('input', showGroups);
@@ -323,7 +393,7 @@ if (groupFilter) {
     filterMenu.querySelector('summary').focus();
   }
   document.getElementById('save-view').addEventListener('click', () => {
-    localStorage.setItem(storageKey, JSON.stringify({values: selection()}));
+    localPrefs.setItem(storageKey, JSON.stringify({values: selection()}));
     closeFilters();
     notify('Вид сохранён');
   });
@@ -334,7 +404,7 @@ if (groupFilter) {
   });
   document.getElementById('reset-view').addEventListener('click', () => {
     fields.forEach((field, index) => { field.value = defaults[index]; });
-    localStorage.removeItem(storageKey);
+    localPrefs.removeItem(storageKey);
     closeFilters();
     showGroups();
     saveSession();
@@ -374,16 +444,17 @@ document.getElementById('preview-source')?.addEventListener('click', async event
     const response = await fetch(button.dataset.url, {method: 'POST',
       body: new URLSearchParams({source_url: value, slug: button.dataset.slug})});
     const message = await response.text();
+    result.classList.toggle('err', !response.ok);
     result.textContent = value === field.value ? message : '';
-  } catch { result.textContent = 'Не удалось проверить источник'; }
+  } catch { result.classList.add('err'); result.textContent = 'Не удалось проверить источник'; }
   finally { button.disabled = false; }
 });
 editor?.elements.source_url?.addEventListener('input', () => document.getElementById('source-result').textContent = '');
 const impact = document.getElementById('group-impact');
 if (editor && impact) {
-  const known = JSON.parse(editor.dataset.known);
-  const unsupported = JSON.parse(editor.dataset.unsupported);
-  const before = JSON.parse(editor.dataset.original).map(pair => pair.join(':'));
+  const known = readJSON(editor.dataset.known);
+  const unsupported = readJSON(editor.dataset.unsupported);
+  const before = readJSON(editor.dataset.original, []).map(pair => pair.join(':'));
   const individual = editor.elements.individual;
   const fields = name => Array.from(editor.querySelectorAll('[name=' + name + ']'));
   const checked = name => fields(name).filter(x => x.checked && !x.matches(':disabled')).map(x => x.value);
@@ -395,7 +466,7 @@ if (editor && impact) {
   function assess() {
     const servers = checked('servers');
     const excluded = checked('exclude');
-    const included = fields('servers').filter(x => x.checked && !excluded.includes(x.value)).map(x => x.value);
+    const included = fields('servers').filter(x => ((x.checked && !x.disabled) || x.type === 'hidden') && !excluded.includes(x.value)).map(x => x.value);
     document.getElementById('common-keys').hidden = individual.checked;
     document.getElementById('pair-keys').hidden = !individual.checked;
     for (const section of editor.querySelectorAll('[data-server]')) {
@@ -435,7 +506,9 @@ if (editor && impact) {
   }
   document.getElementById('fill-pairs').addEventListener('click', fill);
   editor.addEventListener('change', event => {
-    if (event.target === individual && individual.checked && !fields('pairs').some(x => x.checked)) fill();
+    if (event.target === individual && individual.checked && !fields('pairs').some(x => x.checked)) {
+      for (const box of fields('pairs')) box.checked = checked('transports').includes(box.value.split(':')[1]);
+    }
     if (event.target.name === 'transports') suggest = false;
     if (suggest && event.target.name === 'servers') {
       const selected = Array.from(editor.querySelectorAll('[name=servers]:checked'), x => x.value);

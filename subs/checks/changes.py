@@ -46,7 +46,12 @@ def automatic_channels(sconn, channels):
     raw = sdb.get_setting(sconn, "check_auto_channels", "")
     if not raw:
         return [ch.name for ch in channels]
-    allowed = json.loads(raw)
+    try:
+        allowed = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(allowed, dict):
+        return []
     return [ch.name for ch in channels if allowed.get(ch.name) == ch.generation]
 
 
@@ -62,6 +67,12 @@ def after_sync(cfg, sconn, published: dict[str, tuple[list[str], str]], now: str
     group = sdb.get_group(sconn, slug)
     if group is None:
         return None
+    def remember():
+        with sdb.write_transaction(sconn):
+            current = sdb.get_group(sconn, slug)
+            if current and current.instance == group.instance and current.token == group.token:
+                sconn.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, json.dumps(links, ensure_ascii=False)))
+
     active = set(jobs.enabled_servers(sconn, group))
     domains = domain_index(s for s in sdb.list_servers(sconn) if s.name in active)
     changed = ([(srv, tr, why) for srv, tr, why in diff_links(old, links, domains)
@@ -78,7 +89,7 @@ def after_sync(cfg, sconn, published: dict[str, tuple[list[str], str]], now: str
             if not channels:
                 return f"{desc} → нет доступных каналов, проверка отложена"
             if not chosen:
-                sdb.set_setting(sconn, key, json.dumps(links, ensure_ascii=False))
+                remember()
                 return f"{desc} → проверка отложена до расписания или ручного запуска"
             job, n = jobs.enqueue(cconn, sconn, "change", desc, now, channels=chosen,
                                   expected_routes={ch.name: ch.generation for ch in channels},
@@ -89,5 +100,5 @@ def after_sync(cfg, sconn, published: dict[str, tuple[list[str], str]], now: str
             return f"{desc} → нет доступных каналов, проверка отложена"
         out = f"{desc} → задание {job}, ячеек {n}"
     # запомнить — только после постановки: упавшая постановка повторится на следующем sync
-    sdb.set_setting(sconn, key, json.dumps(links, ensure_ascii=False))
+    remember()
     return out

@@ -2,7 +2,7 @@
 {% block title %}Синхронизация{% endblock %}
 {% block heading %}Синхронизация{% endblock %}
 {% block actions %}
-<a class="button" href="">{{ icon('sync') }}Обновить</a>
+<a class="button" href="{{ P }}/sync">{{ icon('sync') }}Обновить</a>
 <a class="button" href="{{ P }}/sync?preview=1">Предпросмотр</a>
 {% if local_sync and not polling %}<form method="post" action="{{ P }}/sync/retry"><button class="primary">{{ icon('sync') }}Запустить синхронизацию</button></form>{% endif %}
 {% endblock %}
@@ -33,7 +33,7 @@
 <button type="button" data-copy="sync-report-{{ run.id }}">Копировать отчёт</button></details>
 <div class="run-columns">
 <section><h3>Панели</h3><ul>{% for name, state in run.detail.get('servers', {}).items() %}
-<li><a href="{{ P }}/servers#server-{{ name }}">{{ name }}</a> · {{ state }}</li>{% endfor %}</ul>
+<li><a href="{{ P }}/servers#server-{{ name }}">{{ server_titles.get(name, name) }}</a> · {{ state }}</li>{% endfor %}</ul>
 </section>
 <section><h3>Сборка</h3><ul>{% for slug, state in run.detail.get('groups', {}).items() %}
 <li id="run-{{ run.id }}-{{ slug }}"><a href="{{ P }}/groups/{{ slug }}">{{ slug }}</a> · {{ state }}</li>{% endfor %}</ul>
@@ -43,7 +43,7 @@
 <p>{{ slug }}{% if change.kept %} · сохранена предыдущая выдача{% endif %}</p>
 {% for change_text in change.addresses %}<p>Смена адреса · {{ change_text }}</p>{% endfor %}
 {% for field, label in [('added','Добавлены'),('removed','Исчезли'),('excluded','Исключены настройками'),('missing','Не вошли в выдачу')] %}
-{% if change[field] %}<p>{{ label }} · {% for server, transport in change[field] %}{{ server }} {{ transport }}{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+{% if change[field] %}<p>{{ label }} · {% for server, transport in change[field] %}{{ server_titles.get(server, server) }} {{ transport }}{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
 {% endfor %}{% endfor %}
 <p>Раздача · {{ run.detail.get('serving', 'ожидается') }}. Экспорт · {{ run.detail.get('export', 'ожидается') }}.</p>
 {% for problem in run.detail.get('problems', []) %}<p class="err">{{ problem }}</p>{% endfor %}

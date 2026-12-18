@@ -6,6 +6,7 @@ from contextlib import closing
 from dataclasses import dataclass
 
 from . import db
+from .locking import traffic_lock
 from .model import Endpoint, client_id, parse_panel_snapshot
 from .transports import GROUP_PREFIX, client_email
 
@@ -15,6 +16,8 @@ class PanelData:
     endpoints: dict[str, Endpoint]
     emails: set[str]
     stats: dict[tuple[int, str], dict]
+
+    sampled_at: str = ""
 
     @classmethod
     def parse(cls, inbounds, invalid=None):
@@ -36,9 +39,10 @@ class PanelData:
         return cls(endpoints, emails, stats)
 
 
-def poll(panel, data=None):
+def poll(panel, data=None, now=None):
     if data is None:
         data = PanelData.parse(panel.list_inbounds())
+        data.sampled_at = now() if callable(now) else now
     try:
         online = panel.online_clients()
     except Exception:
@@ -47,13 +51,13 @@ def poll(panel, data=None):
     return data, online
 
 
-def _client(result, group, transport):
+def _client(result, group, transport, name=''):
     if result is None:
         return dict(issue="Панель недоступна")
     data, online = result
     ep = data.endpoints.get(transport)
     email = client_email(group.slug, transport)
-    uuid = client_id(group.uuid)
+    uuid = client_id(group.client_uuid(name, transport))
     if not ep or ep.clients.get(email) != uuid:
         return dict(issue="Клиент подписки не найден")
     if email in ep.disabled_clients:
@@ -73,8 +77,8 @@ def _client(result, group, transport):
 
 def collect(conn, at, servers, groups, read):
     """Запрашиваем сервер один раз для всех его подписок. Запись только после сети."""
-    wanted = {g.slug: g for g in groups if g.enabled and g.source_url is None}
-    targets = {s for g in wanted.values() for s, _ in g.pairs if s in servers}
+    wanted = {g.slug: g for g in groups if g.source_url is None}
+    targets = {s for g in wanted.values() for s in g.servers if s in servers}
     results = {}
     with ThreadPoolExecutor(max_workers=5) as pool:
         futures = {s: pool.submit(read, servers[s]) for s in targets}
@@ -84,20 +88,31 @@ def collect(conn, at, servers, groups, read):
             except Exception:
                 # Тело ответа и URL панели не попадают в реестр статистики.
                 results[name] = None
+    stamp = at() if callable(at) else at
     issues = 0
     with db.write_transaction(conn):
         current = {s.name: s for s in db.list_servers(conn) if s.enabled}
-        for g in db.list_groups(conn, enabled_only=True):
+        for g in db.list_groups(conn):
             before = wanted.get(g.slug)
             if not before or before.instance != g.instance or before.version != g.version:
                 continue
-            for name, transport in g.pairs:
+            pairs = set(g.pairs)
+            for name in g.servers:
+                if not results.get(name):
+                    continue
+                panel, _ = results[name]
+                for key, ep in panel.endpoints.items():
+                    email = client_email(g.slug, key)
+                    if ep.clients.get(email) == client_id(g.client_uuid(name, key)) and (ep.inbound_id, email) in panel.stats:
+                        pairs.add((name, key))
+            for name, transport in sorted(pairs):
                 if name not in targets or name not in current or current[name].revision != servers[name].revision:
                     continue
-                values = _client(results[name], g, transport)
-                db.record_traffic(conn, g.slug, name, transport, at, **values)
+                values = _client(results[name], g, transport, name)
+                sample = results[name][0].sampled_at if results[name] else None
+                db.record_traffic(conn, g.slug, name, transport, sample or stamp, **values)
                 issues += bool(values["issue"])
-        db.prune_traffic(conn, at)
+        db.prune_traffic(conn, stamp)
     return issues
 
 
@@ -106,8 +121,11 @@ def refresh(conn, panel_for, at):
         if server.name in work and work[server.name]["panel_url"] != server.panel_url:
             return None
         with closing(panel_for(server)) as panel:
-            return poll(panel)
+            return poll(panel, now=at)
 
-    work = db.panel_work(conn)
-    servers = {s.name: s for s in db.list_servers(conn) if s.enabled}
-    return collect(conn, at, servers, db.list_groups(conn, enabled_only=True), read)
+    with traffic_lock(conn) as acquired:
+        if not acquired:
+            return None
+        work = db.panel_work(conn)
+        servers = {s.name: s for s in db.list_servers(conn) if s.enabled}
+        return collect(conn, at, servers, db.list_groups(conn), read)

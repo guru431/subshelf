@@ -19,7 +19,7 @@ def link(transport, **kw):
 def test_reality_link_params_come_back_exactly():
     s = parse_vless(link("tcp-reality", sni="tcp.example.org", sid="19411945", pbk="PBK"))
     assert (s.uuid, s.host, s.port) == (U, "vtr." + D, 443)
-    assert s.params == {"type": "tcp", "flow": "xtls-rprx-vision", "security": "reality",
+    assert s.params == {"type": "tcp", "encryption": "none", "flow": "xtls-rprx-vision", "security": "reality",
                         "pbk": "PBK", "sni": "tcp.example.org", "sid": "19411945"}
     assert s.network == "tcp" and s.security == "reality" and s.unknown() == []
 
@@ -37,8 +37,8 @@ def test_no_fp_in_link_means_no_fp_key():
 
 
 def test_shown_shortens_pbk_and_names_service():
-    s = parse_vless(link("grpc-reality", sni="python.org", sid="19411945", pbk="ABCDEFGHIJKL", path="vless-grpc-vpn"))
-    assert s.shown() == {"fp": "", "sni": "python.org", "sid": "19411945", "pbk": "ABCDEFGH…",
+    s = parse_vless(link("grpc-reality", sni="grpc.example.org", sid="19411945", pbk="ABCDEFGHIJKL", path="vless-grpc-vpn"))
+    assert s.shown() == {"fp": "", "sni": "grpc.example.org", "sid": "19411945", "pbk": "ABCDEFGH…",
                          "path": "vless-grpc-vpn"}
 
 
@@ -49,7 +49,7 @@ def test_unknown_param_is_reported_not_dropped():
 
 def test_shown_warns_about_unknown_and_ignored_params():
     # spec §5 п.2: проверка не должна молча мерить «не ту» ссылку
-    s = parse_vless(link("grpc-reality", sni="python.org", sid="1", pbk="P", path="svc")
+    s = parse_vless(link("grpc-reality", sni="grpc.example.org", sid="1", pbk="P", path="svc")
                     .replace("?type=", "?newthing=1&headerType=none&mode=multi&type=", 1))
     xr, sb = s.shown(IGNORED["xray"]), s.shown(IGNORED["sing-box"])
     assert xr["unknown"] == sb["unknown"] == "newthing"
@@ -71,7 +71,7 @@ def test_split_subscription_rejects_page_without_links():
 
 
 def test_identify_by_host_prefix_and_domain():
-    s = parse_vless(link("grpc-reality", sni="python.org", sid="1", pbk="P", path="svc"))
+    s = parse_vless(link("grpc-reality", sni="grpc.example.org", sid="1", pbk="P", path="svc"))
     assert identify(s, DOMAINS) == ("es02", "grpc-reality")
     other = parse_vless(link("tcp-tls").replace(D, "other.example"))
     assert identify(other, DOMAINS) is None

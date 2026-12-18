@@ -93,11 +93,11 @@ def test_old_database_gets_alerts_off_column(tmp_path):
 
 
 def test_add_channel_goes_last_and_name_is_unique(conn):
-    cdb.add_channel(conn, cdb.Channel("dacha", "Дача", "socks", "10.0.0.1:1080", "ip:192.0.2.4", "wired"))
+    cdb.add_channel(conn, cdb.Channel("dacha", "Дача", "socks", "203.0.113.1:1080", "ip:192.0.2.4", "wired"))
     ch = cdb.get_channel(conn, "dacha")
     assert ch.position == 2 and ch.enabled and not ch.alerts_on and ch.first_run_at is None
     with pytest.raises(ValueError, match="уже есть"):
-        cdb.add_channel(conn, cdb.Channel("dacha", "Другая", "socks", "10.0.0.2:1080", "ip:192.0.2.5", "wired"))
+        cdb.add_channel(conn, cdb.Channel("dacha", "Другая", "socks", "203.0.113.2:1080", "ip:192.0.2.5", "wired"))
     assert cdb.get_channel(conn, "dacha").title == "Дача"
 
 
@@ -239,7 +239,7 @@ def test_queue_is_read_and_written_in_one_transaction(tmp_path, call):
     with closing(cdb.connect(path)) as conn:
         cdb.seed_channels(conn, [HOME, MTS])
         cdb.create_job(conn, "schedule", "по расписанию", [CELL], T0)
-        cdb.create_name_test(conn, ["a.ru"], ["pl01"], "ru", {}, [("dpi", "home", "pl01", "a.ru")], T0)
+        cdb.create_name_test(conn, ["a.example.org"], ["pl01"], "ru", {}, [("dpi", "home", "pl01", "a.example.org")], T0)
         spy = ReadsQueue(conn, path)
         call(spy)
         assert spy.reads

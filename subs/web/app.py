@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
 import re
 import sqlite3
 import subprocess
@@ -12,20 +14,23 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi import Depends, FastAPI, Form, Request
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from fastapi.templating import Jinja2Templates
-from starlette.concurrency import run_in_threadpool
+from . import access, traffic_routes
+from .registry import RegistryId
 
-from .. import db, external as sources, traffic, webauth
+from .. import db, external as sources
 from ..links import ServerView, group_links, missing_parameters
 from ..checks import db as cdb
 from ..checks import names as check_names
 from ..checks import jobs
+from ..checks.notify import destination as notification_target
 from ..checks.changes import automatic_channels
 from ..checks.cores import CLIENTS, UNSUPPORTED
 from ..checks import alerts as check_alerts
 from ..checks import settings as check_settings
+from ..diagnostics import redact
 from ..cli import now_iso, _http_get
 from ..config import Config, from_env, public_base_error
 from ..doctor import core_error, readiness, worker_status
@@ -33,10 +38,10 @@ from ..export import delivery_status, qr_png
 from ..file_batch import file_batch, recover_publication
 from ..ownership import check_directories
 from ..model import parse_panel_snapshot, snapshot_from_json, snapshot_to_json
-from ..panel import PanelClient
-from ..publish import NB_SUFFIX, SAFE_HEADER_RE, TOKEN_RE, invalid_variants, served_problems
+from ..panel import PanelClient, _verify_tls
+from ..publish import NB_SUFFIX, SAFE_HEADER_RE, TOKEN_RE, invalid_variants, served_problems, without_fp
 from ..sync import preview_sync
-from ..transports import BY_KEY, TRANSPORTS, client_email
+from ..transports import TRANSPORTS, client_email
 from . import traffic as traffic_view
 from .reports import sync_report
 from .checks import current_runs, group_badge, missing_links
@@ -68,9 +73,14 @@ def spawn_sync(cfg: Config, run_id: int) -> None:
     """Синхронизация в фоне тем же CLI, что и cron: общий flock, общий журнал."""
     if sys.platform != "linux":
         raise OSError("локальная синхронизация поддерживается только на Linux")
-    with open(cfg.log, "ab") as log:
-        subprocess.Popen([sys.executable, "-m", "subs.cli", "sync", "--run-id", str(run_id)], stdout=log,
-                         stderr=subprocess.STDOUT, start_new_session=True)
+    cfg.log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(cfg.log, os.O_APPEND | os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "ab") as log:
+        process = subprocess.Popen([sys.executable, "-m", "subs.cli", "sync", "--run-id", str(run_id)], stdout=log,
+                                   stderr=subprocess.STDOUT, start_new_session=True, umask=0o077,
+                                   env={k: v for k, v in os.environ.items() if k.startswith("SUBS_")
+                                        or k in {"PATH", "LANG", "LC_ALL", "TZ", "HOME", "SSL_CERT_FILE", "SSL_CERT_DIR"}})
+    threading.Thread(target=process.wait, daemon=True).start()
 
 
 def published_token_hashes(pub_dir: Path) -> set[str] | None:
@@ -95,7 +105,7 @@ def protocol_link(server, snapshot, transport, group):
             and (server.name, transport) in group.pairs and transport in snapshot):
         return None
     view = ServerView(server.name, server.domain, server.country, snapshot)
-    links, _, _ = group_links(group.slug, group.uuid, [view], [transport])
+    links, _, _ = group_links(group.slug, group.client_uuid(server.name, transport), [view], [transport])
     return next(iter(links), None)
 
 
@@ -117,41 +127,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
     P = cfg.root_path
     app = FastAPI(title="subs", docs_url=None, redoc_url=None, openapi_url=None)
 
-    @app.middleware("http")
-    async def csrf_guard(request: Request, call_next):
-        # Apache Basic Auth браузер подставляет и в межсайтовые POST: сверяем Origin с хостом запроса
-        origin = request.headers.get("origin")
-        if origin == "null" and request.headers.get("sec-fetch-site") == "same-origin":
-            # Referrer-Policy: no-referrer (глобально в Apache) превращает Origin своего POST в null;
-            # Sec-Fetch-Site ставит сам браузер, со страницы его не подделать
-            origin = None
-        if request.method == "POST" and origin is not None:
-            host = request.headers.get("x-forwarded-host") or request.headers.get("host", "")
-            host = host.split(",")[0].strip().lower()
-            if urlsplit(origin).netloc.lower() != host:
-                return PlainTextResponse("Forbidden: cross-origin POST", status_code=403)
-        return await call_next(request)
-
-    auth_seen: set[bytes] = set()
-
-    @app.middleware("http")
-    async def basic_auth(request: Request, call_next):
-        # добавлен последним — выполняется первым. Apache тоже спрашивает пароль, но к сокету ходят
-        # все процессы www-data (php-fpm, Nextcloud): без своей проверки RCE в PHP-сайте давало бы дашборд
-        path = request.url.path
-        if request.method == "GET" and path.startswith("/static/") and path[len("/static/"):] in PUBLIC_ICONS:
-            return await call_next(request)
-        try:
-            users = webauth.read_users(cfg.web_auth)
-        except OSError:
-            users = {}
-        if not users:  # fail closed
-            return PlainTextResponse("503: пароль дашборда не задан (subs set-web-password)", status_code=503)
-        header = request.headers.get("authorization", "")
-        if not await run_in_threadpool(webauth.check, users, header, auth_seen):  # PBKDF2 — не в цикле событий
-            return PlainTextResponse("401: нужен пароль", status_code=401,
-                                     headers={"WWW-Authenticate": 'Basic realm="subs"'})
-        return await call_next(request)
+    back = access.register(app, cfg, now, PUBLIC_ICONS)
 
     def conn():
         return closing(db.connect(cfg.db))
@@ -179,20 +155,25 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
         pending = {r["id"] for r in db.pending_revocations(c)}
         if c.execute("SELECT 1 FROM revocations LIMIT 1").fetchone():
             hashes = published_token_hashes(cfg.pub_dir)
-            pending.update(r["id"] for r in c.execute("SELECT id, token_hash FROM revocations")
+            pending.update(r["id"] for r in c.execute("SELECT id, token_hash FROM revocations WHERE action NOT IN ('detach','isolate')")
                            if hashes is None or r["token_hash"] in hashes)
         return work, len(pending)
 
     def page(request: Request, name: str, status_code: int = 200, **ctx):
+        registry = ctx.pop("registry", None)
         with ExitStack() as stack:
-            nav = ctx.pop("registry", None) or stack.enter_context(conn())
+            nav = registry or stack.enter_context(conn())
             work, pending = actions(nav)
+            if "server_titles" not in ctx:
+                ctx["server_titles"] = {s.name: s.display_name for s in db.list_servers(nav)}
         ctx.setdefault("local_sync", local_sync)
         if name in ("checks.html", "name_test.html", "names.html"):
             ctx["worker"] = worker_status(cfg, now())
         if name in ("group_form.html", "servers.html") and cfg.checks_db.is_file():
             try:
-                with closing(cdb.connect(cfg.checks_db)) as cc, conn() as registry:
+                with ExitStack() as stack:
+                    cc = stack.enter_context(closing(cdb.connect(cfg.checks_db)))
+                    registry = registry or stack.enter_context(conn())
                     channels = cdb.list_channels(cc, True)
                     auto = automatic_channels(registry, channels)
                     count = len(jobs.versions(registry)) * len(CLIENTS)
@@ -201,16 +182,14 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                     ctx.update(auto=auto, auto_cells=count * len(auto),
                                auto_group=check_settings.get(registry, "check_group"),
                                auto_per_pair=len(auto) * len(CLIENTS),
-                               auto_bytes=mobile * len(CLIENTS) * (probe.volume_bytes + probe.parallel_n * probe.parallel_bytes),
+                               auto_bytes=mobile * len(CLIENTS) * jobs.payload_bytes(probe),
                                auto_mb=jobs.estimate_mb(count * mobile, probe))
             except (OSError, sqlite3.Error, ValueError):
                 ctx["auto"] = None
+        ctx.setdefault("status_ru", check_alerts.STATUS_RU)
         ctx.update(P=P, transports=TRANSPORTS, work=work, base_error=public_base_error(cfg.public_base),
                    action_count=pending + sum(w["count"] + w["restart"] for w in work))
         return TEMPLATES.TemplateResponse(request, name, ctx, status_code=status_code)
-
-    def back(path: str = ""):
-        return RedirectResponse(f"{P}/{path}", status_code=303)
 
     def sync_after_save(path: str = "", *, saved: bool = True, retry_of=None):
         try:
@@ -220,10 +199,12 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                 if not local_sync:
                     raise OSError("локальная синхронизация поддерживается только на Linux")
                 with conn() as c:
+                    if retry_of is not None and not c.execute("SELECT 1 FROM sync_runs WHERE id=?", (retry_of,)).fetchone():
+                        return PlainTextResponse("Запуск не найден", 404)
                     run_id = db.begin_sync_run(c, "Дашборд" if saved else "Повтор",
-                                               now(), retry_of, coalesce=not saved)
+                                               now(), retry_of, coalesce=True)
                     if run_id is None:
-                        return back(path.split("?")[0])
+                        return back(path.split("?")[0] + "?queued=1")
                     try:
                         spawn_sync(cfg, run_id)
                     except OSError:
@@ -240,14 +221,15 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
         return back(path)
 
     @app.post("/sync/retry")
-    def retry_sync(run_id: int | None = Form(None)):
+    def retry_sync(run_id: int | None = Form(None, ge=1, le=2**63 - 1)):
         return sync_after_save("sync?sync_started=1", saved=False, retry_of=run_id)
 
     def run_list(c):
-        with c:
-            db.reap_sync_runs(c, now())
+        interrupted = db.reap_sync_runs(c, now(), preview=True)
         runs = db.sync_runs(c)
         for run in runs:
+            if run["id"] in interrupted:
+                run.update(status="прервано", finished_at=now())
             run["label"] = {"running": "идёт", "waiting": "ожидает блокировки"}.get(run["status"], run["status"])
         return runs
 
@@ -308,7 +290,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
             servers = {s.name: s for s in db.list_servers(c)}
             rows, info = [], {}
             for g in groups:
-                url = f"{cfg.public_base}/{g.token}"
+                url = ""
                 match = re.fullmatch(r"published (\d+)/(\d+)", g.status)
                 invalid = invalid_variants(cfg, c, g)
                 ready = bool(g.enabled and g.published_at and not invalid and not public_base_error(cfg.public_base))
@@ -323,7 +305,8 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                                     profile=c.execute("SELECT * FROM release_profiles WHERE slug=?", (g.slug,)).fetchone(),
                                     comparison=db.import_comparison(c, g.slug),
                                     checks=checks, failed=failed, version=share_version(c, g), disabled=disabled,
-                                    report=report, history=history, active=sum(s not in disabled for s, _ in g.pairs))
+                                    report=report, history=history, scope_differs=set(map(tuple, g.live_scope)) != set(g.pairs),
+                                    active=sum(s not in disabled for s, _ in g.pairs))
                 state = ("off" if not g.enabled else
                          "ready" if ready and match and match[1] == match[2] and not (failed or warnings
                          or missing[g.slug] or disabled) else "pending")
@@ -338,36 +321,12 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                             polling=any(not r["finished_at"] for r in runs),
                             missing=missing, monitored=set(jobs.versions(c)),
                             ages={g.slug: age_text(g.published_at, stamp) for g in groups if g.published_at},
-                            has_servers=any(s.enabled for s in db.list_servers(c)),
+                            has_servers=any(s.enabled for s in servers.values()),
                             sync_status=runs[:1])
             response.headers["Cache-Control"] = "no-store"
             return response
 
-    @app.get("/traffic", response_class=HTMLResponse)
-    def traffic_page(request: Request, group: str = "", transport: str = "", days: int = 7):
-        if days not in (1, 7, 30) or transport and transport not in BY_KEY:
-            return PlainTextResponse("Неизвестный период или протокол", 400)
-        with conn() as c:
-            c.execute("BEGIN")
-            groups = db.list_groups(c)
-            selected = next((g for g in groups if g.slug == group), None)
-            if group and not selected:
-                return PlainTextResponse("Подписка не найдена", 404)
-            if selected and selected.source_url:
-                transport = ""
-            servers = {s.name: s for s in db.list_servers(c)}
-            stats = traffic_view.report(c, groups, servers, now(), group, transport, days)
-            response = page(request, "traffic.html", registry=c, groups=groups, servers=servers,
-                            titles={g.slug: g.title for g in groups}, protocols=BY_KEY, group=group,
-                            selected=selected, transport=transport, days=days, size=traffic_size, **stats)
-            response.headers["Cache-Control"] = "no-store"
-            return response
-
-    @app.post("/traffic/refresh")
-    def refresh_traffic(group: str = Form(""), transport: str = Form(""), days: int = Form(7)):
-        with conn() as c:
-            traffic.refresh(c, panel_for, now())
-        return back(f"traffic?group={quote(group)}&transport={quote(transport)}&days={days}")
+    app.include_router(traffic_routes.router(conn, page, back, now, panel_for, traffic_size))
 
     def share_version(c, g):
         return db.fingerprint(cfg.public_base + "/" + db.release(c, g)["version"])
@@ -376,6 +335,14 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
         return (group and group.enabled and group.published_at and not public_base_error(cfg.public_base)
                 and version == share_version(c, group) and not invalid_variants(cfg, c, group)
                 and (verify or all(r["result"] == "ok" for r in db.serving(c, group, cfg.public_base))))
+
+    @app.get("/groups/{slug}/url")
+    def subscription_url(slug: str, version: str):
+        with conn() as c:
+            group = db.get_group(c, slug)
+            if not current_share(c, group, version):
+                return PlainTextResponse("Выдача изменилась", 409)
+            return PlainTextResponse(f"{cfg.public_base}/{group.token}")
 
     @app.get("/groups/{slug}/share")
     def check_share(slug: str, version: str):
@@ -452,10 +419,20 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                 except (OSError, ValueError):
                     pass
             response = page(request, "external_detail.html", registry=c, group=group, nodes=nodes,
-                            provider=provider, traffic=values,
+                            provider=provider, traffic=values, health=sources.source_health(c, slug),
                             source_host=urlsplit(group.source_url).hostname, external=True, saved=saved)
             response.headers["Cache-Control"] = "no-store"
             return response
+
+    @app.post("/external/{slug}/accept")
+    def accept_source(slug: str, candidate: str = Form(...), version: str = Form(...)):
+        with conn() as c, db.write_transaction(c):
+            g = db.get_group(c, slug)
+            if not g or g.version != version or not c.execute(
+                    "UPDATE source_health SET accepted=candidate WHERE slug=? AND candidate=?",
+                    (slug, candidate)).rowcount:
+                return PlainTextResponse("Состав изменился. Обновите страницу.", 409)
+        return sync_after_save(f"external/{slug}", saved=False)
 
     @app.get("/external/{slug}/source", response_class=PlainTextResponse)
     def external_source(slug: str):
@@ -527,7 +504,8 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                         comparison=db.import_comparison(c, slug), external=True)
 
     @app.post("/groups/{slug}/imports")
-    def compare_import(slug: str, version: str = Form(...), baseline: int = Form(0), seen: int = Form(0)):
+    def compare_import(slug: str, version: str = Form(...), baseline: int = Form(0, ge=0, le=2**63 - 1),
+                       seen: int = Form(0, ge=0, le=2**63 - 1)):
         with conn() as c, db.write_transaction(c):
             g = db.get_group(c, slug)
             if not g or not g.source_url or g.version != version:
@@ -565,16 +543,18 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                         headers={"Content-Disposition": f'{"inline" if inline else "attachment"}; filename="subs-{g.slug}.png"',
                                  "Cache-Control": "no-store"})
 
+    async def has_labels(request: Request):
+        return "labels" in await request.form()
+
     @app.post("/groups/{slug}")
-    async def save_group(request: Request, slug: str, title: str = Form(""), servers: list[str] = Form([]),
+    def save_group(request: Request, slug: str, title: str = Form(""), servers: list[str] = Form([]),
                    transports: list[str] = Form([]), announce: str = Form(""), source_url: str = Form(""),
                    labels: str | None = Form(None), version: str = Form(""),
                    individual: bool = Form(False), pairs: list[str] = Form([]),
                    replacing: bool = Form(False), keep_source: bool = Form(False),
-                   exclude: list[str] = Form([])):
-        if individual:
-            transports = [pair.partition(":")[2] for pair in pairs]
-        if labels is None and "labels" in await request.form():
+                   exclude: list[str] = Form([]), labels_present: bool = Depends(has_labels)):
+        draft_pairs = pairs
+        if labels is None and labels_present:
             labels = ""
         with conn() as c:
             g = db.get_group(c, slug)
@@ -588,6 +568,8 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                     pairs = [pair for pair in pairs if not pair.startswith(n + ":")]
                 elif srv is not None and not srv.enabled and n not in servers:
                     servers = [*servers, n]
+            if individual:
+                transports = [pair.partition(":")[2] for pair in pairs]
             try:
                 if replacing and not source_url.strip() and not keep_source:
                     raise ValueError("Повторите новый адрес или подтвердите сохранение прежнего источника.")
@@ -600,12 +582,24 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                 return PlainTextResponse("Не удалось сохранить группу и снять публикацию. Повторите операцию.", 500)
             except ValueError as e:
                 form = dict(slug=slug, title=title, servers=servers, transports=transports, announce=announce,
-                            labels=g.labels if labels is None else labels, selection=pairs if individual else None)
+                            labels=g.labels if labels is None else labels, excluded=exclude,
+                            selection=draft_pairs if individual else None)
                 current = db.get_group(c, slug)
                 form["replacing"] = bool(source_url.strip() or (replacing and not keep_source))
                 return form_page(request, c, current, form, str(e), 409 if isinstance(e, db.EditConflict) else 400,
                                  external=g.source_url is not None)
         return sync_after_save(f"external/{slug}?saved=1" if g.source_url is not None else "?saved=" + slug)
+
+    @app.post("/groups/{slug}/policy")
+    def policy(slug: str, version: str = Form(...), paused: bool = Form(False),
+               strict: bool = Form(False), isolated: bool = Form(False), userinfo: bool = Form(False)):
+        try:
+            with conn() as c, ExitStack() as files:
+                db.set_policy(c, slug, version, paused=paused, strict=strict, isolated=isolated,
+                              userinfo=userinfo, unpublish=lambda token: unpublish(c, token, files))
+        except ValueError as error:
+            return back("?error=" + quote(str(error)))
+        return sync_after_save()
 
     @app.post("/groups/{slug}/toggle")
     def toggle_group(slug: str, version: str = Form(...), enabled: str = Form("")):
@@ -613,6 +607,8 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
             return PlainTextResponse("Укажите целевое состояние группы", status_code=400)
         with conn() as c:
             g = db.get_group(c, slug)
+            if g is None:
+                return back()
             if g is not None:
                 try:
                     with ExitStack() as files:
@@ -626,32 +622,28 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
 
     @app.post("/groups/{slug}/rotate")
     def rotate_group(slug: str, version: str = Form(...)):
-        unlink_failed = False
-        with conn() as c:
-            try:
-                db.rotate_group(c, slug, version=version, unpublish=lambda token: unpublish(c, token), revoked_at=now())
-            except db.EditConflict as error:
-                return back("?error=" + quote(str(error)) + "#group-" + slug)
-            except (OSError, ExceptionGroup):
-                unlink_failed = True
-            except ValueError:
-                if db.get_group(c, slug) is not None:
-                    return sync_after_save("revocations?unlink_failed=1")
-                return back()
-        return sync_after_save("revocations?unlink_failed=1" if unlink_failed else "revocations")
+        return revoke(slug, version, db.rotate_group)
 
     @app.post("/groups/{slug}/delete")
     def delete_group(slug: str, version: str = Form(...)):
+        return revoke(slug, version, db.delete_group)
+
+    def revoke(slug, version, operation):
         unlink_failed = False
         with conn() as c:
+            def withdraw(token):
+                nonlocal unlink_failed
+                try:
+                    unpublish(c, token)
+                except (OSError, sqlite3.Error, ValueError, ExceptionGroup):
+                    unlink_failed = True
+
+            if db.get_group(c, slug) is None:
+                return back()
             try:
-                if db.get_group(c, slug) is None:
-                    return back()
-                db.delete_group(c, slug, version=version, unpublish=lambda token: unpublish(c, token), revoked_at=now())
+                operation(c, slug, version=version, unpublish=withdraw, revoked_at=now())
             except db.EditConflict as error:
                 return back("?error=" + quote(str(error)) + "#group-" + slug)
-            except (OSError, ValueError, ExceptionGroup):
-                unlink_failed = True
         return sync_after_save("revocations?unlink_failed=1" if unlink_failed else "revocations")
 
     def replacements(c):
@@ -665,7 +657,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
         return result
 
     @app.post("/revocations/{operation}/delivered")
-    def delivered(operation: int, version: str = Form(...)):
+    def delivered(operation: RegistryId, version: str = Form(...)):
         with conn() as c, db.write_transaction(c):
             item = replacements(c).get(operation)
             if not item or item["state"] != "готово" or item["version"] != version:
@@ -678,9 +670,12 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                          group: str = "", status: str = "pending"):
         with conn() as c:
             operations = db.list_revocations(c)
+            restartable = {r[0] for r in c.execute(db.RESTARTABLE)}
+            restarts = {(r["revocation_id"], r["server"]): r["restarted_at"] or "в очереди" for r in c.execute(
+                "SELECT * FROM revocation_servers WHERE restarted_at IS NOT NULL OR restart_requested=1")}
             delivery = replacements(c)
         hashes = published_token_hashes(cfg.pub_dir) if operations else set()
-        pending = [op for op in operations if hashes is None or op.token_hash in hashes
+        pending = [op for op in operations if op.action not in {"detach", "isolate"} and (hashes is None or op.token_hash in hashes)
                    or any(not at for at, _ in op.servers.values())]
         complete = [op for op in operations if op not in pending]
         def shown(items):
@@ -688,11 +683,20 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
         selected = complete if status == "complete" else pending
         if status == "delivery":
             selected = [op for op in operations if op.id in delivery and not delivery[op.id]["delivered"]]
-        return page(request, "revocations.html", operations=shown(selected), delivery=delivery,
+        return page(request, "revocations.html", restarts=restarts, restartable=restartable, operations=shown(selected), delivery=delivery,
                     archive=shown(complete) if status == "pending" else [],
                     group_names=sorted({op.slug for op in operations}), filter_group=group, filter_status=status,
                     pending_count=len(pending), published_hashes=hashes, unlink_failed=unlink_failed, retry=retry,
                     ages={op.id: age_text(op.created_at, now()) for op in pending})
+
+    @app.post("/revocations/{operation}/restart")
+    def restart(operation: RegistryId):
+        with conn() as c:
+            try:
+                db.request_restart(c, operation)
+            except ValueError as error:
+                return back("revocations?error=" + quote(str(error)))
+        return sync_after_save("revocations?status=complete", saved=False)
 
     @app.post("/revocations/retry")
     def retry_revocations():
@@ -724,12 +728,14 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                         plans={name: db.detach_version(items) for name, items in associated.items()},
                         draft=draft, editing=editing, associated=associated, protocols=protocols,
                         reenter=bool(draft and any(s.name == editing and s.api_token != draft.api_token for s in servers)),
-                        last_sync=last_sync, problems=problems if isinstance(problems, list) else [])
+                        last_sync=last_sync, verify_tls=_verify_tls(), problems=problems if isinstance(problems, list) else [])
         response.headers["Cache-Control"] = "no-store"
         return response
 
     @app.get("/servers/{name}/protocols/{transport}/{slug}/qr.png")
-    def protocol_qr_png(name: str, transport: str, slug: str, version: str, inline: bool = False):
+    @app.get("/servers/{name}/protocols/{transport}/{slug}/link")
+    def protocol_qr_png(request: Request, name: str, transport: str, slug: str, version: str,
+                        inline: bool = False, nb: bool = False):
         with conn() as c:
             server = db.get_server(c, name)
             group = db.get_group(c, slug)
@@ -737,6 +743,10 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
         if not link or db.fingerprint(link) != version:
             return PlainTextResponse("Подключение изменилось. Обновите список серверов.", 409,
                                      headers={"Cache-Control": "no-store"})
+        if nb:
+            link = without_fp([link])[0]
+        if request.url.path.endswith("/link"):
+            return PlainTextResponse(link)
         disposition = "inline" if inline else "attachment"
         return Response(qr_png(link), media_type="image/png",
                         headers={"Content-Disposition": f'{disposition}; filename="subs-{name}-{transport}-{slug}.png"',
@@ -757,19 +767,21 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                 db.upsert_server(c, candidate, version="")
             except ValueError as e:
                 return servers_form(request, c, 400, error=str(e), draft=candidate, editing="new")
-        return back(f"servers#server-{candidate.name}")
+        return back(f"servers?server_saved=1#server-{candidate.name}")
 
     @app.post("/servers/{name}")
     def save_server(request: Request, name: str, panel_url: str = Form(""), api_token: str = Form(""),
                     domain: str = Form(""), country: str = Form(""), enabled: str = Form(""),
-                    reenter: str = Form(""), version: str = Form(...), title: str = Form("")):
+                    reenter: str = Form(""), keep_token: bool = Form(False), version: str = Form(...), title: str = Form("")):
         with conn() as c:
             s = db.get_server(c, name)
             if s is None:
                 return back("servers")
             if version != s.version:
                 return servers_form(request, c, 409, error="Сервер изменился. Проверьте текущие настройки.", editing=name)
-            if reenter and not api_token.strip():
+            if (panel_url.strip() or s.panel_url).rstrip("/") != s.panel_url.rstrip("/") and not api_token.strip():
+                return servers_form(request, c, 400, error="При смене адреса введите API-токен заново", editing=name)
+            if reenter and not keep_token and not api_token.strip():
                 return PlainTextResponse("Введите проверенный токен повторно", 400)
             candidate = replace(s, panel_url=panel_url.strip() or s.panel_url, domain=domain.strip() or s.domain,
                                 country=country.strip().upper(), enabled=enabled == "1",
@@ -808,6 +820,10 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
             s = db.get_server(c, name)
             if s is None:
                 return back("servers")
+            if not preview and (not s.enabled or not s.api_token):
+                return servers_form(request, c, 400, error="Проверьте адрес и токен в форме изменения", editing=name)
+            if preview and panel_url.strip().rstrip("/") != s.panel_url.rstrip("/") and not api_token.strip():
+                return servers_form(request, c, 400, error="При смене адреса введите API-токен заново", editing=name)
             if preview and version != s.version:
                 return servers_form(request, c, 409, error="Сервер изменился. Проверьте текущие настройки.", editing=name)
             candidate = (replace(s, panel_url=panel_url.strip(), api_token=api_token.strip() or s.api_token,
@@ -836,7 +852,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                     return servers_form(request, c, 400, error=msg + ". Проверьте параметры входов.",
                                         editing=name, draft=candidate if preview else None)
             except Exception as e:
-                error = str(e).replace(candidate.api_token, "<токен>") if candidate.api_token else str(e)
+                error = redact(e, candidate.api_token)
                 if not preview:
                     db.save_error(c, name, error[:500], now(), revision=s.revision)
                 return servers_form(request, c, 400, error=f"{name}: {error}",
@@ -849,7 +865,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
     def settings_page(request: Request, preview_mail: bool = False):
         with conn() as c:
             values = {k: db.get_setting(c, k, d) for k, d in
-                      (("support_url", ""), ("interval_hours", "1"), ("restart_after_add", "0"))}
+                      (("support_url", ""), ("interval_hours", "1"), ("restart_after_add", "0"), ("restart_after_delete", "0"))}
             return settings_form(request, c, values, preview_mail=preview_mail)
 
     def settings_form(request, c, values, error="", *, preview_mail=False):
@@ -902,7 +918,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                      "check_parallel_bytes", "check_parallel_n")}
         return page(request, "settings.html", 400 if error else 200, values=values, error=error,
                     monitoring=controls, groups=groups, coverage=coverage, unavailable=unavailable,
-                    readiness=readiness(cfg, c, now()), mail=bool(check_settings.get(c, "check_mail_to").strip()),
+                    readiness=readiness(cfg, c, now()), mail=bool(notification_target(c)),
                     auto=automatic_channels(c, channels), channels=channels, installed=installed,
                     running=running, worker=worker_status(cfg, now()), mail_status=mail_status,
                     recoveries=check_settings.get(c, "check_recoveries") == "1",
@@ -935,9 +951,10 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
 
     @app.post("/settings")
     def save_settings(request: Request, support_url: str = Form(""), interval_hours: str = Form(""),
-                      restart_after_add: str = Form("0")):
+                      restart_after_add: str = Form("0"), restart_after_delete: str = Form("0")):
         values = dict(support_url=support_url.strip(), interval_hours=interval_hours.strip(),
-                      restart_after_add="1" if restart_after_add == "1" else "0")
+                      restart_after_add="1" if restart_after_add == "1" else "0",
+                      restart_after_delete="1" if restart_after_delete == "1" else "0")
         error = ""
         try:
             target = urlsplit(values["support_url"])
@@ -957,12 +974,16 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
         if error:
             with conn() as c:
                 return settings_form(request, c, values, error)
+        values["interval_hours"] = str(int(values["interval_hours"]))
         with conn() as c, db.write_transaction(c):
+            defaults = {"interval_hours": "1", "support_url": ""}
+            if all(db.get_setting(c, k, defaults.get(k, "0")) == v for k, v in values.items()):
+                return back("settings?saved=1")
             if (values["interval_hours"] != db.get_setting(c, "interval_hours", "1")
                     or values["support_url"] != db.get_setting(c, "support_url", "")):
                 c.execute("UPDATE groups SET status='pending' WHERE enabled AND published_at IS NOT NULL")
             c.executemany("INSERT OR REPLACE INTO settings VALUES (?,?)", values.items())
-        return sync_after_save("settings")
+        return sync_after_save("settings?saved=1")
 
     register_checks(app, cfg, page, back, now)
     register_names(app, cfg, page, back, now,
@@ -970,4 +991,11 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
     return app
 
 
-app = create_app(from_env())
+_app = None
+
+
+async def app(scope, receive, send):
+    global _app
+    if _app is None:
+        _app = create_app(from_env())
+    await _app(scope, receive, send)

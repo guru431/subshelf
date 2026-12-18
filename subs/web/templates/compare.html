@@ -14,7 +14,7 @@
 </div>
 <div class="table-scroll"><table><tr><th>Ячейка</th><th>До</th><th>После</th><th>Сопоставимость</th></tr>
 {% for old, new, reason in rows %}
-<tr><td>{{ old.cell|join(' · ') }}</td><td>{{ old.at }} · {{ old.core or '—' }} · {{ old.status }}</td>
-<td>{% if new %}{{ new.at }} · {{ new.core or '—' }} · {{ new.status }}{% else %}—{% endif %}</td><td>{{ reason }}</td></tr>
+<tr><td>{{ old.cell|join(' · ') }}</td><td>{{ moment(old.at) }} · {{ old.core or '—' }} · {{ status_ru.get(old.status, old.status) }}</td>
+<td>{% if new %}{{ moment(new.at) }} · {{ new.core or '—' }} · {{ status_ru.get(new.status, new.status) }}{% else %}—{% endif %}</td><td>{{ reason }}</td></tr>
 {% endfor %}</table></div>{% endif %}
 {% endblock %}

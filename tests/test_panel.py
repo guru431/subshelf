@@ -58,8 +58,8 @@ def test_del_client_path():
     assert seen["path"] == "/secret/panel/api/clients/del/cl_g-fam_VLESS-ws"
 
 
-@pytest.mark.parametrize("email", ["cl_old_VLESS-ws", "cl_mik_VLESS-tcp-tls",
-                                   "cl_vps_VLESS-xhttp-reality", "cl_yulya_VLESS-ws", ""])
+@pytest.mark.parametrize("email", ["cl_old_VLESS-ws", "cl_first_VLESS-tcp-tls",
+                                   "cl_vps_VLESS-xhttp-reality", "cl_second_VLESS-ws", ""])
 def test_foreign_clients_are_never_touched(email):  # необратимая операция
     def h(req):
         raise AssertionError("запрос не должен уйти в панель")
@@ -74,7 +74,7 @@ def test_foreign_clients_are_never_touched(email):  # необратимая о�
 def test_success_false_http_error_and_network_error_raise_panel_error():
     with pytest.raises(PanelError, match="Duplicate email"):
         client_with(lambda r: httpx.Response(200, json={"success": False, "msg": "Duplicate email"})
-                    ).add_client("cl_g-a_VLESS-ws", "U", 1)
+                    ).add_client("cl_g-aa_VLESS-ws", "U", 1)
     with pytest.raises(PanelError, match="403"):
         client_with(lambda r: httpx.Response(403, text="")).list_inbounds()
 

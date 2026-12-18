@@ -1,0 +1,29 @@
+[Unit]
+Description=Subshelf schedule
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=subshelf
+Group=subshelf
+EnvironmentFile=/etc/subshelf/subshelf.env
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes
+TasksMax=32
+ProtectSystem=strict
+ReadWritePaths=/var/lib/subshelf
+ProtectHome=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+RestrictSUIDSGID=yes
+ExecStart=/opt/subshelf/.venv/bin/subshelf check schedule wired

@@ -8,6 +8,8 @@ from string import Formatter
 from urllib.parse import urlsplit
 
 from .. import db as sdb
+from ..config import public_host
+from .install import normalized_version
 
 DEFAULTS: dict[str, str] = {
     "check_group": "my",                    # выберите управляемую группу своей установки
@@ -64,6 +66,10 @@ def put(conn, key: str, value: str) -> None:
 
 
 def validate(key: str, value: str) -> str:
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError("Управляющие символы не допускаются")
+    if key in {"check_core_xray", "check_core_sing-box"}:
+        return normalized_version(value)
     if key == "check_recoveries" and value not in ("0", "1"):
         raise ValueError("Укажите 0 или 1")
     if key in ("check_schedule_wired_hours", "check_schedule_mobile_hours"):
@@ -85,7 +91,9 @@ def validate(key: str, value: str) -> str:
             else:
                 url = value
             parts = urlsplit(url)
-            if parts.scheme not in {"https", "http"} or not parts.hostname or parts.port == 0 or parts.username:
+            if parts.scheme not in {"https", "http"} or not parts.hostname or parts.port == 0 or parts.username is not None or parts.password is not None:
+                raise ValueError
+            if os.getenv("SUBS_ALLOW_PRIVATE_CHECKS") != "1" and (parts.scheme != "https" or not public_host(parts.hostname)):
                 raise ValueError
             if any(c.isspace() or c in "\\{}" for c in url):
                 raise ValueError

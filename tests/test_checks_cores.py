@@ -100,9 +100,9 @@ def test_singbox_tcp_tls_without_fp_has_no_utls():
 
 
 def test_singbox_reality_gets_default_utls_and_detour():
-    s = spec("grpc-reality", sni="python.org", sid="19411945", pbk="PBK", path="vless-grpc-vpn")
+    s = spec("grpc-reality", sni="grpc.example.org", sid="19411945", pbk="PBK", path="vless-grpc-vpn")
     proxy, channel = sb(s, "socks", "192.0.2.26:43132")["outbounds"]
-    assert proxy["tls"] == {"enabled": True, "server_name": "python.org",
+    assert proxy["tls"] == {"enabled": True, "server_name": "grpc.example.org",
                             "reality": {"enabled": True, "public_key": "PBK", "short_id": "19411945"},
                             "utls": {"enabled": True, "fingerprint": "chrome"}}
     assert proxy["transport"] == {"type": "grpc", "service_name": "vless-grpc-vpn"}
@@ -112,9 +112,9 @@ def test_singbox_reality_gets_default_utls_and_detour():
 
 
 def test_singbox_fp_from_link_wins_and_bind():
-    p = sb(spec("tcp-tls", extra="fp=random"), "bind", "192.168.1.242")["outbounds"][0]
+    p = sb(spec("tcp-tls", extra="fp=random"), "bind", "192.0.2.242")["outbounds"][0]
     assert p["tls"]["utls"] == {"enabled": True, "fingerprint": "random"}
-    assert p["inet4_bind_address"] == "192.168.1.242"
+    assert p["inet4_bind_address"] == "192.0.2.242"
 
 
 def test_nekobox_does_not_support_xhttp():

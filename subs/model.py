@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from .transports import classify
+from .transports import BY_KEY, GROUP_PREFIX, classify
 
 
 class AmbiguousInbounds(ValueError):
@@ -26,6 +26,8 @@ class Endpoint:
     path: str = ""  # xhttp/ws path или gRPC serviceName
     clients: dict[str, str] = field(default_factory=dict)  # email -> uuid
     disabled_clients: list[str] = field(default_factory=list)
+    flows: dict[str, str] = field(default_factory=dict)
+    unsupported: list[str] = field(default_factory=list)
 
 
 def _b64d(text: str) -> bytes:
@@ -58,8 +60,8 @@ def _path(ss: dict) -> str:
     network = ss.get("network")
     if network == "grpc":
         return (ss.get("grpcSettings") or {}).get("serviceName", "")
-    if network == "xhttp":
-        return (ss.get("xhttpSettings") or {}).get("path", "")
+    if network in ("xhttp", "splithttp"):
+        return (ss.get("xhttpSettings") or ss.get("splithttpSettings") or {}).get("path", "")
     if network == "ws":
         return (ss.get("wsSettings") or {}).get("path", "")
     return ""
@@ -73,18 +75,31 @@ def client_id(value: str) -> str:
 
 
 def valid_endpoint(ep: Endpoint) -> bool:
-    return all(isinstance(v, str) for v in (ep.path, ep.sni, ep.sid, ep.pbk))
+    return (ep.transport in BY_KEY and type(ep.inbound_id) is int
+            and all(isinstance(v, str) for v in (ep.path, ep.sni, ep.sid, ep.pbk))
+            and all(isinstance(d, dict) and all(isinstance(k, str) and isinstance(v, str)
+                    for k, v in d.items()) for d in (ep.clients, ep.flows))
+            and all(isinstance(values, list) and all(isinstance(v, str) for v in values)
+                    for values in (ep.disabled_clients, ep.unsupported)))
 
 
 def parse_inbounds(inbounds: list[dict], invalid=None) -> dict[str, Endpoint]:
     out: dict[str, Endpoint] = {}
     duplicates: dict[str, set[int]] = {}
     for raw in inbounds:
-        if not raw.get("enable", True):
+        if not isinstance(raw, dict) or not raw.get("enable", True):
             continue
-        ib = {**raw, "settings": _obj(raw.get("settings")),
-              "streamSettings": _obj(raw.get("streamSettings"))}
-        key = classify(ib)
+        try:
+            ib = {**raw, "settings": _obj(raw.get("settings")), "streamSettings": _obj(raw.get("streamSettings"))}
+            if not isinstance(ib["streamSettings"], dict) or not isinstance(ib["settings"], dict):
+                raise ValueError
+            key = classify(ib)
+            if key and type(ib.get("id")) is not int:
+                raise ValueError
+        except (ValueError, TypeError):
+            if invalid is not None:
+                invalid.append("streamSettings / id")
+            continue
         if key is None:
             continue
         if key in out:
@@ -97,6 +112,8 @@ def parse_inbounds(inbounds: list[dict], invalid=None) -> dict[str, Endpoint]:
             malformed = [field for field in ("serverNames", "shortIds")
                          if not isinstance(rs, dict) or not isinstance(rs.get(field, []), list)
                          or any(not isinstance(value, str) for value in rs.get(field, []))]
+            if isinstance(rs, dict) and not isinstance(rs.get("privateKey", ""), str):
+                malformed.append("privateKey")
             if malformed:
                 if invalid is not None:
                     invalid.append(f"{key} ({', '.join(malformed)})")
@@ -107,15 +124,25 @@ def parse_inbounds(inbounds: list[dict], invalid=None) -> dict[str, Endpoint]:
                 pbk = x25519_public(rs.get("privateKey") or "")
             except ValueError:
                 pbk = ""
-        clients = {c["email"]: client_id(c["id"]) for c in ib["settings"].get("clients") or []
-                   if c.get("email") and c.get("id")}
-        disabled = [c["email"] for c in ib["settings"].get("clients") or []
-                    if c.get("email") and not c.get("enable", True)]
+        managed = [c for c in ib["settings"].get("clients") or []
+                   if isinstance(c, dict) and isinstance(c.get("email"), str)
+                   and c["email"].startswith(GROUP_PREFIX)]
+        clients = {c["email"]: client_id(c["id"]) for c in managed if isinstance(c.get("id"), str)}
+        disabled = [c["email"] for c in managed if not c.get("enable", True)]
+        flows = {c["email"]: c["flow"] for c in managed if "flow" in c}
+        unsupported = []
+        if ib["settings"].get("decryption") not in (None, "", "none"):
+            unsupported.append("decryption")
+        for section, fields in (("xhttpSettings", ("host", "extra")), ("wsSettings", ("host", "headers")),
+                                ("grpcSettings", ("authority", "multiMode")), ("tlsSettings", ("alpn",))):
+            obj = ss.get(section)
+            if isinstance(obj, dict):
+                unsupported.extend(f"{section}.{field}" for field in fields if obj.get(field))
         try:
             path = _path(ss)
         except AttributeError:
             path = None
-        endpoint = Endpoint(key, int(ib["id"]), sni, sid, pbk, path, clients, disabled)
+        endpoint = Endpoint(key, int(ib["id"]), sni, sid, pbk, path, clients, disabled, flows, unsupported)
         if valid_endpoint(endpoint):
             out[key] = endpoint
         elif invalid is not None:
@@ -170,9 +197,16 @@ def snapshot_to_json(snap: dict[str, Endpoint]) -> str:
 
 def snapshot_from_json(text: str) -> dict[str, Endpoint]:
     out = {}
-    for key, row in json.loads(text).items():
-        ep = Endpoint(**row)
-        if valid_endpoint(ep):
-            ep.clients.update({email: client_id(value) for email, value in ep.clients.items()})
-            out[key] = ep
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return out
+    for key, row in data.items() if isinstance(data, dict) else ():
+        try:
+            ep = Endpoint(**row)
+            if key == ep.transport and valid_endpoint(ep):
+                ep.clients.update({email: client_id(value) for email, value in ep.clients.items()})
+                out[key] = ep
+        except TypeError:
+            continue
     return out

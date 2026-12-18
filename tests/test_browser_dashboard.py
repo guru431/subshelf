@@ -26,7 +26,7 @@ NOW = "2026-12-15T12:00:00"
 
 @pytest.fixture
 def dashboard_config(tmp_path, monkeypatch):
-    cfg = from_env({"SUBS_PUBLIC_BASE": "https://192.0.2.10", "SUBS_HOME": str(tmp_path)})
+    cfg = from_env({"SUBS_PUBLIC_BASE": "https://subscriptions.example.edu", "SUBS_HOME": str(tmp_path)})
     cfg.db.parent.mkdir()
     monkeypatch.setattr(webauth, "ITERATIONS", 1000)
     webauth.set_password(cfg.web_auth, "admin", "local-browser-test")
@@ -187,7 +187,10 @@ def test_dashboard_filters_and_sharing(page, browser_api, dashboard_config, monk
     assert qr.value.ok
     page.keyboard.press("Escape")
     assert not dialog.is_visible()
-    page.get_by_role("button", name="Поделиться").click()
+    with page.expect_response(re.compile(r"/groups/my/url\?version=")) as link:
+        page.get_by_role("button", name="Поделиться").click()
+    assert link.value.ok
+    browser_api.expect(dialog.locator("[data-subscription]")).not_to_have_value("")
     with closing(db.connect(cfg.db)) as conn:
         db.rotate_group(conn, "my")
     page.get_by_role("button", name="Копировать ссылку").click()
@@ -286,6 +289,8 @@ def test_dashboard_group_forms(page, protocol_inventory):
     assessment = page.locator("#group-impact")
     assert "3 из 9" in assessment.inner_text() and "порог" in assessment.inner_text()
     page.locator("[name=individual]").check()
+    assert "3 из 9" in assessment.inner_text()  # перенос выбранных протоколов
+    page.locator("#fill-pairs").click()
     assert "3 из 3" in assessment.inner_text() and "порог" not in assessment.inner_text()
     page.goto("/groups/new?template=my")
     page.locator("[name=title]").fill("Черновик")
@@ -294,6 +299,8 @@ def test_dashboard_group_forms(page, protocol_inventory):
     assert page.locator("[name=title]").input_value() == "Черновик"
     assert page.locator("[name=announce]").input_value() == "Объявление"
     page.locator("[name=individual]").check()
+    assert page.locator("[name=pairs]:checked:visible").count() == 16
+    page.locator("#fill-pairs").click()
     page.locator('[name=pairs][value="pl01:ws"]').check()
     page.locator('[name=pairs][value="pl01:tcp-tls"]').uncheck()
     page.locator('[name=pairs][value="de02:tcp-tls"]').check()

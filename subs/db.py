@@ -6,7 +6,8 @@ import re
 import secrets
 import sqlite3
 import uuid as uuidlib
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
+from datetime import datetime
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
@@ -14,218 +15,10 @@ from urllib.parse import urlsplit
 
 from .external import node_addresses, source_url
 from .model import client_id
-from .transports import BY_KEY, GROUP_PREFIX, TRANSPORTS, client_email
+from .storage import local_day, open_database
+from .transports import BY_KEY, GROUP_PREFIX, MANAGED, TRANSPORTS, client_email
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS servers (
-    name TEXT PRIMARY KEY,
-    panel_url TEXT NOT NULL,
-    api_token TEXT NOT NULL DEFAULT '',
-    domain TEXT NOT NULL,
-    country TEXT NOT NULL DEFAULT '',
-    enabled INTEGER NOT NULL DEFAULT 1,
-    position INTEGER NOT NULL DEFAULT 0,
-    snapshot TEXT,
-    snapshot_at TEXT,
-    last_error TEXT,
-    last_try_at TEXT
-);
-CREATE TABLE IF NOT EXISTS server_titles (
-    name TEXT PRIMARY KEY REFERENCES servers(name) ON DELETE CASCADE,
-    title TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS groups (
-    slug TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    servers TEXT NOT NULL,
-    transports TEXT NOT NULL,
-    announce TEXT NOT NULL DEFAULT '',
-    uuid TEXT NOT NULL,
-    token TEXT NOT NULL UNIQUE,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    status TEXT NOT NULL DEFAULT '',
-    published_at TEXT,
-    created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS external_sources (
-    slug TEXT PRIMARY KEY NOT NULL REFERENCES groups(slug) ON DELETE CASCADE,
-    url TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS source_series (
-    slug TEXT PRIMARY KEY REFERENCES groups(slug) ON DELETE CASCADE,
-    series INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS group_pairs (
-    slug TEXT PRIMARY KEY REFERENCES groups(slug) ON DELETE CASCADE,
-    selection TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS traffic_current (
-    slug TEXT REFERENCES groups(slug) ON DELETE CASCADE,
-    server TEXT, transport TEXT,
-    checked_at TEXT NOT NULL, counted_at TEXT,
-    up INTEGER, down INTEGER, online INTEGER, last_online INTEGER,
-    issue TEXT NOT NULL,
-    PRIMARY KEY(slug, server, transport)
-);
-CREATE TABLE IF NOT EXISTS traffic_daily (
-    slug TEXT REFERENCES groups(slug) ON DELETE CASCADE,
-    server TEXT, transport TEXT, day TEXT,
-    up INTEGER, down INTEGER, online INTEGER,
-    PRIMARY KEY(slug, server, transport, day)
-);
-CREATE INDEX IF NOT EXISTS traffic_by_day ON traffic_daily(day);
-CREATE TRIGGER IF NOT EXISTS reset_group_counters AFTER UPDATE OF uuid, enabled ON groups
-WHEN OLD.uuid != NEW.uuid OR OLD.enabled != NEW.enabled
-BEGIN
-    DELETE FROM traffic_current WHERE slug=NEW.slug AND server!='';
-END;
-CREATE TRIGGER IF NOT EXISTS reset_server_counters AFTER UPDATE OF panel_url, api_token, domain, enabled ON servers
-WHEN OLD.panel_url != NEW.panel_url OR OLD.api_token != NEW.api_token OR OLD.enabled != NEW.enabled
-     OR lower(rtrim(OLD.domain, '.')) != lower(rtrim(NEW.domain, '.'))
-BEGIN
-    DELETE FROM traffic_current WHERE server=NEW.name;
-END;
-CREATE TABLE IF NOT EXISTS external_imports (
-    slug TEXT PRIMARY KEY NOT NULL REFERENCES external_sources(slug) ON DELETE CASCADE,
-    fingerprints TEXT NOT NULL,
-    imported_at TEXT NOT NULL,
-    added INTEGER NOT NULL,
-    removed INTEGER NOT NULL,
-    retained INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS external_import_nodes (
-    slug TEXT PRIMARY KEY REFERENCES external_imports(slug) ON DELETE CASCADE,
-    nodes TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS pending_deletes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    server TEXT NOT NULL,
-    email TEXT NOT NULL,
-    UNIQUE (server, email)
-);
-CREATE TABLE IF NOT EXISTS panel_work (
-    server TEXT PRIMARY KEY,
-    panel_url TEXT NOT NULL,
-    restart INTEGER NOT NULL DEFAULT 0
-);
-CREATE TRIGGER IF NOT EXISTS pin_panel AFTER INSERT ON pending_deletes
-BEGIN
-    INSERT OR IGNORE INTO panel_work(server, panel_url) SELECT name, panel_url FROM servers WHERE name=NEW.server;
-END;
-CREATE TABLE IF NOT EXISTS revocations (
-    id INTEGER PRIMARY KEY,
-    slug TEXT NOT NULL,
-    title TEXT NOT NULL,
-    action TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    token_hash TEXT NOT NULL,
-    uuid_hash TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS revocation_servers (
-    revocation_id INTEGER NOT NULL REFERENCES revocations(id),
-    server TEXT NOT NULL,
-    confirmed_at TEXT,
-    detail TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (revocation_id, server)
-);
-CREATE TABLE IF NOT EXISTS external_revocations (
-    id INTEGER PRIMARY KEY REFERENCES revocations(id)
-);
-INSERT OR IGNORE INTO panel_work(server, panel_url)
-SELECT name, panel_url FROM servers WHERE name IN
-    (SELECT server FROM pending_deletes UNION SELECT server FROM revocation_servers WHERE confirmed_at IS NULL);
-CREATE TABLE IF NOT EXISTS serving_checks (
-    slug TEXT REFERENCES groups(slug) ON DELETE CASCADE,
-    client TEXT, checked_at TEXT, result TEXT, PRIMARY KEY(slug, client)
-);
-CREATE TABLE IF NOT EXISTS releases (
-    slug TEXT PRIMARY KEY REFERENCES groups(slug) ON DELETE CASCADE,
-    digest TEXT NOT NULL,
-    version TEXT NOT NULL,
-    warnings TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS group_instances (
-    slug TEXT PRIMARY KEY REFERENCES groups(slug) ON DELETE CASCADE,
-    instance TEXT NOT NULL
-);
-INSERT OR IGNORE INTO group_instances SELECT slug, lower(hex(randomblob(16))) FROM groups
-WHERE slug NOT IN (SELECT slug FROM group_instances);
-CREATE TRIGGER IF NOT EXISTS identify_group AFTER INSERT ON groups BEGIN
-    INSERT INTO group_instances VALUES (NEW.slug, lower(hex(randomblob(16))));
-END;
-CREATE TABLE IF NOT EXISTS release_profiles (
-    slug TEXT PRIMARY KEY REFERENCES releases(slug) ON DELETE CASCADE,
-    title TEXT NOT NULL, interval_hours TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS replacements (
-    id INTEGER PRIMARY KEY REFERENCES revocations(id),
-    replacement_hash TEXT NOT NULL, delivered_at TEXT
-);
-CREATE TABLE IF NOT EXISTS import_comparison (
-    slug TEXT PRIMARY KEY REFERENCES groups(slug) ON DELETE CASCADE,
-    baseline INTEGER, baseline_count INTEGER, alert_id INTEGER, previous_count INTEGER, reduced_count INTEGER
-);
-CREATE TABLE IF NOT EXISTS withdrawal_epochs (
-    slug TEXT PRIMARY KEY REFERENCES groups(slug) ON DELETE CASCADE,
-    epoch TEXT NOT NULL
-);
-CREATE TRIGGER IF NOT EXISTS clear_serving AFTER UPDATE OF published_at ON groups
-WHEN NEW.published_at IS NULL
-BEGIN
-    INSERT OR REPLACE INTO withdrawal_epochs VALUES (NEW.slug, lower(hex(randomblob(16))));
-    DELETE FROM releases WHERE slug=NEW.slug;
-    DELETE FROM serving_checks WHERE slug=NEW.slug;
-    DELETE FROM publication_links WHERE slug=NEW.slug;
-END;
-CREATE TABLE IF NOT EXISTS server_connection_revisions (
-    name TEXT PRIMARY KEY REFERENCES servers(name),
-    revision INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS group_labels (
-    slug TEXT PRIMARY KEY REFERENCES groups(slug) ON DELETE CASCADE,
-    labels TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS sync_runs (
-    id INTEGER PRIMARY KEY,
-    origin TEXT NOT NULL,
-    started_at TEXT NOT NULL,
-    finished_at TEXT,
-    status TEXT NOT NULL,
-    detail TEXT NOT NULL DEFAULT '{}',
-    retry_of INTEGER
-);
-CREATE TABLE IF NOT EXISTS external_import_history (
-    id INTEGER PRIMARY KEY,
-    slug TEXT NOT NULL REFERENCES groups(slug) ON DELETE CASCADE,
-    imported_at TEXT NOT NULL,
-    unique_count INTEGER NOT NULL,
-    lines INTEGER NOT NULL,
-    rejected INTEGER NOT NULL,
-    formats TEXT NOT NULL,
-    added INTEGER NOT NULL,
-    removed INTEGER NOT NULL,
-    retained INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS publication_links (
-    slug TEXT REFERENCES groups(slug) ON DELETE CASCADE,
-    server TEXT, transport TEXT, digest TEXT, nb_digest TEXT, PRIMARY KEY(slug, server, transport)
-);
-CREATE TABLE IF NOT EXISTS publication_scopes (
-    slug TEXT PRIMARY KEY REFERENCES groups(slug) ON DELETE CASCADE,
-    pairs TEXT NOT NULL
-);
-CREATE TRIGGER IF NOT EXISTS invalidate_server_snapshot
-AFTER UPDATE OF panel_url, api_token, domain ON servers
-WHEN OLD.panel_url != NEW.panel_url OR OLD.api_token != NEW.api_token
-     OR lower(rtrim(OLD.domain, '.')) != lower(rtrim(NEW.domain, '.'))
-BEGIN
-    INSERT INTO server_connection_revisions (name, revision) VALUES (NEW.name, 1)
-    ON CONFLICT(name) DO UPDATE SET revision=revision+1;
-    UPDATE servers SET snapshot=NULL, snapshot_at=NULL, last_error=NULL, last_try_at=NULL
-    WHERE name=NEW.name;
-END;
-"""
+from .schema import MIGRATIONS, SCHEMA
 
 SLUG_RE = re.compile(r"^[a-z0-9-]{2,20}\Z")
 SERVER_NAME_RE = SLUG_RE
@@ -233,7 +26,8 @@ RESERVED_NAMES = {"new"}  # заняты маршрутами дашборда /
 TITLE_MAX = 25       # лимит Happ на profile-title
 ANNOUNCE_MAX = 200   # лимит Happ на announce
 TRANSPORT_ORDER = {t.key: i for i, t in enumerate(TRANSPORTS)}
-GROUP_SELECT = ("SELECT g.*, identity.instance, e.url AS source_url, i.imported_at, i.added, i.removed, i.retained, "
+GROUP_SELECT = ("SELECT g.*, (SELECT json_group_object(server||':'||transport,uuid) FROM group_client_uuids "
+                "WHERE slug=g.slug) AS client_uuids, identity.instance, e.url AS source_url, i.imported_at, i.added, i.removed, i.retained, "
                 "COALESCE(l.labels, '') AS labels, COALESCE(p.pairs, '[]') AS live_scope, q.selection, COALESCE(h.series, 1) AS series, "
                 "(SELECT json_group_array(name) FROM servers WHERE enabled=0 AND name IN "
                 "(SELECT value FROM json_each(g.servers))) AS disabled "
@@ -265,7 +59,7 @@ class Server:
 
     @property
     def version(self):
-        return fingerprint(json.dumps([self.name, self.panel_url, self.revision, self.domain,
+        return fingerprint(json.dumps([self.name, self.panel_url, self.revision, fingerprint(self.api_token), self.domain,
                                        self.country, self.enabled, self.position, self.title]))
 
 
@@ -293,6 +87,14 @@ class Group:
     series: int = 1
     disabled: str = "[]"
     instance: str = ""
+    paused: bool = False
+    strict_pairs: bool = False
+    isolated: bool = False
+    userinfo: bool = False
+    client_uuids: dict[str, str] = field(default_factory=dict, repr=False)
+
+    def client_uuid(self, server, transport):
+        return self.client_uuids.get(f"{server}:{transport}", self.uuid)
 
     @property
     def pairs(self):
@@ -303,7 +105,8 @@ class Group:
     @property
     def version(self):
         return fingerprint(json.dumps([self.token, self.title, self.servers, self.transports, self.selection,
-                                       self.announce, self.labels, self.enabled, self.source_url, self.series, self.disabled]))
+                                       self.announce, self.labels, self.enabled, self.source_url, self.series, self.disabled,
+                                       self.paused, self.strict_pairs, self.isolated, self.userinfo]))
 
 
 class EditConflict(ValueError):
@@ -323,63 +126,61 @@ class Revocation:
 
 
 def connect(path: Path | str) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(path), timeout=30)
-    try:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.executescript(SCHEMA)
-    except BaseException:
-        conn.close()            # битый файл: соединение не висит до сборщика мусора
-        raise
-    return conn
+    return open_database(path, SCHEMA, migrations=MIGRATIONS)
 
 
 def read_copy(path: Path) -> sqlite3.Connection:
-    if not path.is_file():
-        return connect(":memory:")
-    conn = sqlite3.connect(":memory:")
-    try:
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as original:
-            original.backup(conn)
-        conn.row_factory = sqlite3.Row
-        conn.executescript(SCHEMA)
-    except BaseException:
-        conn.close()
-        raise
-    return conn
+    return open_database(path, SCHEMA, migrations=MIGRATIONS, read_copy=True)
 
 
 def begin_sync_run(conn, origin: str, now: str, retry_of=None, *, coalesce=False) -> int | None:
     with write_transaction(conn):
+        reap_sync_runs(conn, now)
+        if retry_of is not None and not conn.execute("SELECT 1 FROM sync_runs WHERE id=?", (retry_of,)).fetchone():
+            raise ValueError("Запуск не найден")
         if coalesce and conn.execute(
-            """SELECT 1 FROM sync_runs WHERE origin=? AND retry_of IS ? AND status IN ('running','waiting')
-               AND (julianday(?) - julianday(started_at)) * 86400 < 20 LIMIT 1""",
-            (origin, retry_of, now)).fetchone():
+            """SELECT 1 FROM sync_runs WHERE status='waiting' OR
+               (status='running' AND (julianday(?) - julianday(started_at)) * 86400 < 20) LIMIT 1""",
+            (now,)).fetchone():
             return None
         return conn.execute(
             "INSERT INTO sync_runs (origin, started_at, status, retry_of) VALUES (?, ?, 'waiting', ?)",
             (origin, now, retry_of)).lastrowid
 
 
+def _process_start(pid):
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return fields[19] if fields[0] != "Z" else None
+    except (OSError, IndexError):
+        return None
+
+
 def wait_for_sync_lock(conn, run_id, pid):
     with conn:
         conn.execute("UPDATE sync_runs SET detail=? WHERE id=? AND status='waiting'",
-                     (json.dumps({"pid": pid}), run_id))
+                     (json.dumps({"pid": pid, "start": _process_start(pid)}), run_id))
 
 
-def reap_sync_runs(conn, now):
+def reap_sync_runs(conn, now, *, preview=False):
+    interrupted = set()
     """Linux workers advertise their PID before waiting for flock."""
     for row in conn.execute("SELECT id, detail, status, (julianday(?) - julianday(started_at))*86400 AS age "
                             "FROM sync_runs WHERE finished_at IS NULL", (now,)).fetchall():
-        pid = json.loads(row["detail"]).get("pid")
+        info = json.loads(row["detail"])
+        pid = info.get("pid")
         if pid:
-            if not Path("/proc").is_dir() or Path(f"/proc/{pid}").exists():
+            start = _process_start(pid)
+            if not Path("/proc").is_dir() or start and start == info.get("start", start):
                 continue
         elif row["status"] != "waiting" or (row["age"] or 0) < 60:
             continue
-        conn.execute("UPDATE sync_runs SET status='прервано', finished_at=? WHERE id=? AND finished_at IS NULL",
-                     (now, row["id"]))
+        interrupted.add(row["id"])
+        if preview:
+            continue
+        conn.execute("UPDATE sync_runs SET status='прервано', finished_at=? WHERE id=? AND finished_at IS NULL AND status=? AND detail=?",
+                     (now, row["id"], row["status"], row["detail"]))
+    return interrupted
 
 
 def claim_sync_run(conn, run_id, now):
@@ -387,7 +188,7 @@ def claim_sync_run(conn, run_id, now):
     with write_transaction(conn):
         reap_sync_runs(conn, now)
         conn.execute("UPDATE sync_runs SET status='прервано', finished_at=? WHERE status='running'", (now,))
-        conn.execute("UPDATE sync_runs SET status='running' WHERE id=?", (run_id,))
+        conn.execute("UPDATE sync_runs SET status='running',finished_at=NULL WHERE id=?", (run_id,))
 
 
 def finish_sync_run(conn, run_id: int, now: str, status: str, detail: dict) -> None:
@@ -435,6 +236,7 @@ def _group(row: sqlite3.Row, server_order: dict[str, int]) -> Group:
     d["servers"] = _ordered(json.loads(d["servers"]), server_order)
     d["transports"] = _ordered(json.loads(d["transports"]), TRANSPORT_ORDER)
     d["selection"] = json.loads(d["selection"]) if d["selection"] else None
+    d["client_uuids"] = json.loads(d["client_uuids"])
     d["live_scope"] = json.loads(d["live_scope"])
     d["enabled"] = bool(d["enabled"])
     return Group(**d)
@@ -463,12 +265,12 @@ def validate_domain(value: str) -> str:
 def validate_panel_url(value: str) -> None:
     try:
         url = urlsplit(value)
-        if (url.scheme not in {"https", "http"} or not url.hostname or url.username is not None
+        if (url.scheme != "https" or not url.hostname or url.username is not None
                 or url.fragment or url.query or url.port == 0 or url.netloc.endswith(":")
                 or any(c.isspace() or c == "\\" for c in value)):
             raise ValueError
     except ValueError:
-        raise ValueError("Укажите адрес панели HTTP(S) с корректным хостом и портом") from None
+        raise ValueError("Укажите адрес панели HTTPS с корректным хостом и портом") from None
 
 
 def list_servers(conn) -> list[Server]:
@@ -590,7 +392,11 @@ def _set_pairs(conn, slug, servers, transports, selection):
 
 def create_group(conn, slug: str, title: str, servers: list[str], transports: list[str],
                  announce: str, now: str, *, upstream: str | None = None, labels: str = "",
-                 selection=None) -> Group:
+                 selection=None, token=None, uuid=None) -> Group:
+    if token is not None and not re.fullmatch(r"[a-zA-Z0-9_-]{16,64}", token):
+        raise ValueError("Неверный формат токена")
+    if uuid is not None:
+        uuid = str(uuidlib.UUID(uuid))
     if not SLUG_RE.match(slug):
         raise ValueError("Идентификатор: латиница, цифры и дефис, 2–20 символов")
     if slug in RESERVED_NAMES:
@@ -599,7 +405,7 @@ def create_group(conn, slug: str, title: str, servers: list[str], transports: li
     transports = _ordered(list(dict.fromkeys(transports)), TRANSPORT_ORDER)
     _validate(conn, title, servers, transports, announce, upstream)
     g = Group(slug=slug, title=title.strip(), servers=servers, transports=transports,
-              announce=announce, uuid=str(uuidlib.uuid4()), token=secrets.token_urlsafe(24),
+              announce=announce, uuid=uuid or str(uuidlib.uuid4()), token=token or secrets.token_urlsafe(24),
               created_at=now, source_url=upstream, labels=labels.strip())
     try:
         with conn:
@@ -658,8 +464,7 @@ def update_group(conn, slug: str, title: str, servers: list[str], transports: li
         _set_pairs(conn, slug, servers, transports, selection)
         requested = set(selection if selection is not None else [f"{s}:{t}" for s in servers for t in transports])
         previous = {f"{s}:{t}" for s, t in old.pairs}
-        conn.executemany("DELETE FROM traffic_current WHERE slug=? AND server=? AND transport=?",
-                         [(slug, *pair.split(":")) for pair in previous - requested])
+        conn.executemany("DELETE FROM traffic_current WHERE slug=? AND server=?", [(slug, s) for s in removed])
         conn.execute("UPDATE groups SET title=?, servers=?, transports=?, announce=? WHERE slug=?",
                      (title.strip(), json.dumps(servers), json.dumps(transports),
                       announce, slug))
@@ -667,11 +472,15 @@ def update_group(conn, slug: str, title: str, servers: list[str], transports: li
             conn.execute("DELETE FROM traffic_current WHERE slug=?", (slug,))
             conn.execute("DELETE FROM traffic_daily WHERE slug=?", (slug,))
             conn.execute("UPDATE external_sources SET url=? WHERE slug=?", (current_source, slug))
+            conn.execute("DELETE FROM source_health WHERE slug=?", (slug,))
+            conn.execute("DELETE FROM published_headers WHERE slug=?", (slug,))
             conn.execute("DELETE FROM import_comparison WHERE slug=?", (slug,))
             conn.execute("DELETE FROM external_imports WHERE slug=?", (slug,))
             conn.execute("INSERT OR REPLACE INTO source_series VALUES (?,?)", (slug, old.series + 1))
         if removed:
-            _queue_group_deletes(conn, slug, removed)
+            _detach(conn, old, removed)
+        if old.isolated or old.strict_pairs:
+            _prepare_clients(conn, get_group(conn, slug))
         if removed or previous - requested or current_source != old.source_url:
             if unpublish is not None:
                 unpublish(old.token)
@@ -681,10 +490,50 @@ def update_group(conn, slug: str, title: str, servers: list[str], transports: li
     return removed
 
 
+def _prepare_clients(conn, group):
+    pairs = set(group.pairs)
+    for name in group.servers:
+        for t in TRANSPORTS:
+            if group.strict_pairs and (name, t.key) not in pairs:
+                conn.execute("INSERT OR IGNORE INTO pending_deletes(server,email) VALUES (?,?)",
+                             (name, client_email(group.slug, t.key)))
+            elif group.isolated and f"{name}:{t.key}" not in group.client_uuids:
+                conn.execute("INSERT INTO group_client_uuids VALUES (?,?,?,?)",
+                             (group.slug, name, t.key, str(uuidlib.uuid4())))
+
+
+def set_policy(conn, slug, version, *, paused, strict, isolated, userinfo, unpublish):
+    with write_transaction(conn):
+        g = get_group(conn, slug)
+        if not g:
+            raise ValueError("Группа не найдена")
+        require_version(version, g.version)
+        if g.source_url and (paused or strict or isolated):
+            raise ValueError("Политика клиентов доступна только для управляемых групп")
+        changed = (g.strict_pairs, g.isolated) != (strict, isolated)
+        if changed and (paused or g.paused):
+            raise ValueError("Возобновите доступ перед изменением ключей")
+        if g.isolated and not isolated:
+            raise ValueError("Для возврата к общему ключу создайте новую группу")
+        if paused or changed:
+            unpublish(g.token)
+            conn.execute("UPDATE groups SET published_at=NULL,status='pending' WHERE slug=?", (slug,))
+        conn.execute("UPDATE groups SET paused=?,strict_pairs=?,isolated=?,userinfo=?,"
+                     "enabled=CASE WHEN ? THEN 0 ELSE enabled END WHERE slug=?",
+                     (paused, strict, isolated, userinfo, paused, slug))
+        if changed:
+            if isolated and not g.isolated:
+                _record_revocation(conn, g, "isolate", None)
+                _queue_group_deletes(conn, slug, g.servers)
+            _prepare_clients(conn, get_group(conn, slug))
+
+
 def set_group_enabled(conn, slug: str, enabled: bool, *, version=None, unpublish=None) -> None:
     with write_transaction(conn):
         group = get_group(conn, slug)
         require_version(version, group.version if group else "")
+        if group and enabled and group.paused:
+            raise ValueError("Сначала возобновите доступ в 3x-ui")
         if group is not None and enabled and group.source_url is None and not group.servers:
             raise ValueError("Добавьте сервер в группу перед возобновлением раздачи")
         if group is not None and not enabled and unpublish is not None:
@@ -692,6 +541,14 @@ def set_group_enabled(conn, slug: str, enabled: bool, *, version=None, unpublish
         conn.execute("UPDATE groups SET enabled=? WHERE slug=?", (int(enabled), slug))
         if not enabled:
             conn.execute("UPDATE groups SET status='', published_at=NULL WHERE slug=?", (slug,))
+
+
+def _detach(conn, group, removed):
+    _queue_group_deletes(conn, group.slug, removed)
+    _record_revocation(conn, group, "detach", None, removed)
+    for table in ("group_client_uuids", "paused_clients"):
+        conn.executemany(f"DELETE FROM {table} WHERE slug=? AND server=?", [(group.slug, s) for s in removed])
+    conn.executemany("DELETE FROM settings WHERE key=?", [(f"last-domain:{group.slug}:{n}",) for n in removed])
 
 
 def detach_server(conn, name: str, *, version=None, unpublish=None) -> list[tuple[str, str]]:
@@ -710,7 +567,10 @@ def detach_server(conn, name: str, *, version=None, unpublish=None) -> list[tupl
             if group.selection:
                 chosen = [pair for pair in group.selection if not pair.startswith(name + ":")]
                 _set_pairs(conn, group.slug, remaining, group.transports, chosen or None)
-            _queue_group_deletes(conn, group.slug, [name])
+                used = {p.split(":")[1] for p in chosen}
+                conn.execute("UPDATE groups SET transports=? WHERE slug=?",
+                             (json.dumps([t for t in group.transports if t in used]), group.slug))
+            _detach(conn, group, [name])
             affected.append((group.slug, group.token))
         if unpublish and affected:
             unpublish([token for _, token in affected])
@@ -727,6 +587,10 @@ def rotate_group(conn, slug: str, *, version=None, unpublish=None, revoked_at: s
                      (str(uuidlib.uuid4()), secrets.token_urlsafe(24), slug))
         _queue_group_deletes(conn, slug, old.servers)
         operation = _record_revocation(conn, old, "rotate", revoked_at)
+        conn.execute("DELETE FROM group_client_uuids WHERE slug=?", (slug,))
+        conn.execute("DELETE FROM paused_clients WHERE slug=?", (slug,))
+        if old.isolated:
+            _prepare_clients(conn, get_group(conn, slug))
         g = get_group(conn, slug)
         conn.execute("INSERT INTO replacements(id, replacement_hash) VALUES (?,?)",
                      (operation, fingerprint(g.token)))
@@ -774,7 +638,7 @@ def record_traffic(conn, slug, server, transport, at, *, up=None, down=None, onl
     """Внутри транзакции опроса. Пропуск сохраняет базу счётчиков, но не прежний статус онлайн."""
     key = (slug, server, transport)
     old = conn.execute("SELECT * FROM traffic_current WHERE slug=? AND server=? AND transport=?", key).fetchone()
-    if old and old["checked_at"] >= at:
+    if old and datetime.fromisoformat(old["checked_at"]).timestamp() >= datetime.fromisoformat(at).timestamp():
         return
     sent = received = None
     counted = None
@@ -799,11 +663,11 @@ def record_traffic(conn, slug, server, transport, at, *, up=None, down=None, onl
                up=COALESCE(up+excluded.up, up, excluded.up),
                down=COALESCE(down+excluded.down, down, excluded.down),
                online=CASE WHEN excluded.online=1 THEN 1 ELSE COALESCE(online, excluded.online) END""",
-            (*key, at[:10], sent, received, online))
+            (*key, local_day(at), sent, received, online))
 
 
 def prune_traffic(conn, at):
-    conn.execute("DELETE FROM traffic_daily WHERE day < date(?, '-29 days')", (at[:10],))
+    conn.execute("DELETE FROM traffic_daily WHERE day < date(?, '-29 days')", (local_day(at),))
 
 
 def record_external_import(conn, slug: str, links: set[str], timestamp: str, *, rows=None) -> None:
@@ -887,7 +751,7 @@ def set_setting(conn, key: str, value: str) -> None:
 
 
 def queue_delete(conn, server: str, email: str) -> None:
-    if not email.startswith(GROUP_PREFIX):
+    if not MANAGED.fullmatch(email):
         raise ValueError(f"в очередь удаления попадают только клиенты {GROUP_PREFIX}*")
     with conn:
         conn.execute("INSERT OR IGNORE INTO pending_deletes (server, email) VALUES (?, ?)", (server, email))
@@ -932,7 +796,7 @@ def confirm_panel_move(conn, name):
             raise ValueError("Нет ожидающих действий на панели")
 
 
-def _record_revocation(conn, group: Group, action: str, revoked_at: str | None) -> int:
+def _record_revocation(conn, group: Group, action: str, revoked_at: str | None, removed=None) -> int:
     operation = conn.execute(
         "INSERT INTO revocations (slug, title, action, created_at, token_hash, uuid_hash) "
         "VALUES (?, ?, ?, COALESCE(?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')), ?, ?)",
@@ -941,11 +805,34 @@ def _record_revocation(conn, group: Group, action: str, revoked_at: str | None) 
     if group.source_url:
         conn.execute("INSERT INTO external_revocations VALUES (?)", (operation.lastrowid,))
         return operation.lastrowid
+    for pair, value in group.client_uuids.items():
+        name = pair.split(":")[0]
+        if not removed or name in removed:
+            conn.execute("INSERT OR IGNORE INTO revoked_keys VALUES (?,?,?)",
+                         (operation.lastrowid, name, fingerprint(client_id(value))))
     emails = {client_email(group.slug, t.key) for t in TRANSPORTS}
     servers = set(group.servers) | {s for _, s, email in pending_deletes(conn) if email in emails}
-    conn.executemany("INSERT INTO revocation_servers (revocation_id, server) VALUES (?, ?)",
-                     ((operation.lastrowid, server) for server in servers))
+    conn.executemany("INSERT INTO revocation_servers (revocation_id, server, panel_url) VALUES (?, ?, (SELECT panel_url FROM servers WHERE name=?))",
+                     ((operation.lastrowid, server, server) for server in (removed or servers)))
     return operation.lastrowid
+
+
+RESTARTABLE = """SELECT rs.revocation_id, rs.server, s.panel_url FROM revocation_servers rs
+                JOIN servers s ON s.name=rs.server
+                WHERE rs.confirmed_at IS NOT NULL AND rs.detail='' AND rs.restarted_at IS NULL
+                AND NOT rs.restart_requested AND s.enabled AND rs.panel_url=s.panel_url"""
+
+
+def request_restart(conn, operation):
+    with write_transaction(conn):
+        rows = conn.execute(RESTARTABLE + " AND rs.revocation_id=?", (operation,)).fetchall()
+        if not rows:
+            raise ValueError("Нет подтверждённых узлов для перезапуска")
+        for _, server, url in rows:
+            conn.execute("INSERT INTO panel_work VALUES (?,?,1) ON CONFLICT(server) DO UPDATE SET restart=1",
+                         (server, url))
+            conn.execute("UPDATE revocation_servers SET restart_requested=1 WHERE revocation_id=? AND server=?",
+                         (operation, server))
 
 
 def list_revocations(conn) -> list[Revocation]:
@@ -1027,3 +914,22 @@ def serving_codes(conn, group, base):
         code = re.search(r"HTTP [1-5]\d{2}\b", value)
         codes[row["client"]] = "ok" if value == "ok" else code[0] if code else "error"
     return codes
+
+
+def remove_server(conn, name, reason, now):
+    with write_transaction(conn):
+        if not get_server(conn, name):
+            raise ValueError("Сервер не найден")
+        if any(name in g.servers for g in list_groups(conn)):
+            raise ValueError("Сначала отсоедините сервер от групп")
+        if reason is None and name in panel_work(conn):
+            raise ValueError("Дождитесь отзыва или спишите недоступный сервер с указанием причины")
+        if reason is not None:
+            if not reason.strip():
+                raise ValueError("Укажите причину списания")
+            conn.execute("UPDATE revocation_servers SET confirmed_at=?,detail=? WHERE server=? AND confirmed_at IS NULL",
+                         (now, "decommissioned: " + reason.strip(), name))
+            conn.execute("DELETE FROM pending_deletes WHERE server=?", (name,))
+        conn.execute("DELETE FROM panel_work WHERE server=?", (name,))
+        conn.execute("DELETE FROM server_connection_revisions WHERE name=?", (name,))
+        conn.execute("DELETE FROM servers WHERE name=?", (name,))

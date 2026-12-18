@@ -1,8 +1,9 @@
 import json
+import re
 from contextlib import closing
 from shutil import copyfile
 from types import SimpleNamespace
-from urllib.parse import unquote
+from html import unescape
 
 import pytest
 
@@ -25,7 +26,7 @@ def dashboard(cached_dashboard_templates):
 
 @pytest.fixture
 def web(tmp_path, web_auth, dashboard, sqlite_templates):
-    cfg = Config(db=tmp_path / "s.sqlite", pub_dir=tmp_path / "pub", public_base="https://192.0.2.10",
+    cfg = Config(db=tmp_path / "s.sqlite", pub_dir=tmp_path / "pub", public_base="https://subscriptions.example.edu",
                  root_path="/subs", lock=tmp_path / "l", log=tmp_path / "log", checks_db=tmp_path / "c.sqlite",
                  web_auth=web_auth[0], status_dir=tmp_path / "status")
     registry, checks = sqlite_templates
@@ -54,7 +55,9 @@ def post(client, path, /, **data):     # «/»: поле формы client= не
     r = client.post(path, data=data, follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"].startswith("/subs/checks")
     url = r.headers["location"]
-    return unquote(url.partition("msg=")[2] or url.partition("error=")[2])
+    page = unescape(client.get(url.removeprefix("/subs")).text)
+    message = re.search(r'<p class="(?:msg|err)"[^>]*>([^<]*)</p>', page)
+    return message[1] if message else page
 
 
 def test_matrix_page_shows_channels_and_cells(web):
@@ -243,7 +246,7 @@ def test_cell_card_shows_params_from_subscription(web):
 def test_cell_card_warns_about_unknown_params(web):
     client, s, c = web
     state(c, ("mts", "nekobox", "pl01", "grpc-reality"), "ok", "",
-          {"fp": "", "sni": "python.org", "unknown": "newthing", "ignored": "mode"})
+          {"fp": "", "sni": "grpc.example.org", "unknown": "newthing", "ignored": "mode"})
     r = client.get("/checks/cell", params={"channel": "mts", "client": "nekobox", "server": "pl01",
                                            "transport": "grpc-reality"})
     assert "незнакомые параметры ссылки: newthing" in r.text and "ядро проверки не применяет: mode" in r.text
@@ -279,14 +282,14 @@ def test_group_badge_requires_fresh_results_for_each_applicable_client(web):
 def test_broken_channel_column_is_grey(web):
     client, s, c = web
     state(c, ("him", "happ", "pl01", "tcp-tls"), "ok")
-    cdb.save_channel_run(c, "him", False, "", "", "", "выход 1.2.3.4, ожидался ip:198.51.100.158", {}, T0)
+    cdb.save_channel_run(c, "him", False, "", "", "", "выход 192.0.2.43, ожидался ip:198.51.100.158", {}, T0)
     r = client.get("/checks?channel=him")
     assert "c none" in r.text and "c ok" not in r.text and "· H: канал неисправен" in r.text
 
 
 class EgressCurl:
     """curl сверки выхода нового канала: ipinfo через socks отвечает заданным выходом."""
-    def __init__(self, ip="5.6.7.8", org="AS64496 MTS PJSC"):
+    def __init__(self, ip="192.0.2.55", org="AS64496 MTS PJSC"):
         self.ip, self.org, self.calls = ip, org, []
 
     def __call__(self, args, timeout, stdin=""):
@@ -297,13 +300,13 @@ class EgressCurl:
 
 
 def add(client, **form):
-    data = dict(title="Дача", name="dacha", address="10.0.0.1:1080", klass="wired", expect="")
+    data = dict(title="Дача", name="dacha", address="203.0.113.1:1080", klass="wired", expect="")
     data.update(form)
     response = client.post("/checks/channels", data=data, follow_redirects=False)
     if response.status_code == 400:
         return response.text
     assert response.status_code == 303
-    return unquote(response.headers["location"].partition("msg=")[2])
+    return unescape(client.get(response.headers["location"].removeprefix("/subs")).text)
 
 
 def test_channels_page_lists_all_channels(web):
@@ -346,22 +349,22 @@ def test_add_socks_channel_takes_expect_from_egress(web, monkeypatch):
     client, s, c = web
     curl = EgressCurl()
     monkeypatch.setattr(web_checks, "egress_curl", curl)
-    assert "канал «Дача» добавлен: выход ip:5.6.7.8" in add(client)
-    assert curl.calls[0][curl.calls[0].index("--proxy") + 1] == "socks5h://10.0.0.1:1080"
+    assert "канал «Дача» добавлен: выход ip:192.0.2.55" in add(client)
+    assert curl.calls[0][curl.calls[0].index("--proxy") + 1] == "socks5h://203.0.113.1:1080"
     ch = cdb.get_channel(c, "dacha")
     assert (ch.kind, ch.address, ch.expect, ch.klass, ch.enabled, ch.alerts_on) == \
-        ("socks", "10.0.0.1:1080", "ip:5.6.7.8", "wired", True, False)
+        ("socks", "203.0.113.1:1080", "ip:192.0.2.55", "wired", True, False)
     assert ch.position == max(x.position for x in cdb.list_channels(c))
     assert "dacha" in {cell[0] for cell in jobs.cells_for(c, s, T0, klass="wired")}   # плановый прогон подхватит
-    assert "asn:AS64496" in add(client, name="dacha4g", title="Дача 4G", address="10.0.0.2:1080", klass="mobile")
+    assert "asn:AS64496" in add(client, name="dacha4g", title="Дача 4G", address="203.0.113.2:1080", klass="mobile")
 
 
 def test_add_channel_with_given_expect_skips_egress(web, monkeypatch):
     client, s, c = web
     curl = EgressCurl()
     monkeypatch.setattr(web_checks, "egress_curl", curl)
-    add(client, expect="asn:AS12389", klass="mobile")
-    assert curl.calls == [] and cdb.get_channel(c, "dacha").expect == "asn:AS12389"
+    add(client, expect="asn:AS64500", klass="mobile")
+    assert curl.calls == [] and cdb.get_channel(c, "dacha").expect == "asn:AS64500"
 
 
 def test_https_proxy_auth_can_be_saved_replaced_and_cleared_without_echo(web):
@@ -385,7 +388,7 @@ def test_https_proxy_auth_can_be_saved_replaced_and_cleared_without_echo(web):
                       follow_redirects=False)
     assert new.is_redirect
     updated = cdb.get_channel(c, ch.name)
-    assert updated.generation != ch.generation and updated.address.startswith("https://new-operator:new-secret@")
+    assert updated.generation == ch.generation and updated.address.startswith("https://new-operator:new-secret@")
     cleared = client.post(path, data=dict(edit, version=updated.version, clear_proxy_auth="true"),
                           follow_redirects=False)
     assert cleared.is_redirect
@@ -395,9 +398,9 @@ def test_https_proxy_auth_can_be_saved_replaced_and_cleared_without_echo(web):
 
 @pytest.mark.parametrize("form, error", [
     (dict(name="Dacha"), "имя"), (dict(name="a" * 21), "имя"), (dict(name="mts"), "уже есть"),
-    (dict(title=" "), "название"), (dict(address="10.0.0.1"), "адрес"), (dict(address="10.0.0.1:0"), "адрес"),
-    (dict(address="10.0.0.1:65536"), "адрес"), (dict(address="a b:1080"), "адрес"), (dict(klass="lte"), "класс"),
-    (dict(expect="1.2.3.4"), "ожидаемый выход"),
+    (dict(title=" "), "название"), (dict(address="203.0.113.1"), "адрес"), (dict(address="203.0.113.1:0"), "адрес"),
+    (dict(address="203.0.113.1:65536"), "адрес"), (dict(address="a b:1080"), "адрес"), (dict(klass="lte"), "класс"),
+    (dict(expect="192.0.2.43"), "ожидаемый выход"),
 ])
 def test_add_channel_validation(web, monkeypatch, form, error):
     client, s, c = web
@@ -410,7 +413,7 @@ def test_add_channel_refused_when_egress_unknown(web, monkeypatch):
     client, s, c = web
     monkeypatch.setattr(web_checks, "egress_curl", EgressCurl(ip=""))
     text = add(client)
-    assert "выход через 10.0.0.1:1080 определить не удалось" in text and "Failed to connect" in text
+    assert "выход через 203.0.113.1:1080 определить не удалось" in text and "Failed to connect" in text
     assert cdb.get_channel(c, "dacha") is None
     monkeypatch.setattr(web_checks, "egress_curl", EgressCurl(org=""))       # мобильному нужен AS
     assert "AS" in add(client, klass="mobile") and cdb.get_channel(c, "dacha") is None
@@ -461,7 +464,7 @@ def test_reach_button_runs_and_shows_result(web, monkeypatch):
     monkeypatch.setattr(reach, "tls_probe", probe)
     msg = post(client, "/checks/channels/mts/reach")
     assert "адреса прошли 1 из 2" in msg and "не проходят: uk01" in msg
-    assert "оба контрольных адреса ответили" in client.get("/checks/channels").text
+    assert "контрольные адреса ответили" in client.get("/checks/channels").text
     assert "нет канала" in post(client, "/checks/channels/dacha/reach")
     db.create_group(s, "other", "Other", ["pl01"], ["ws"], "", T0)
     settings.put(s, "check_group", "other")

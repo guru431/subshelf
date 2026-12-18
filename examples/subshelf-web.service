@@ -1,15 +1,33 @@
 [Unit]
 Description=Subshelf dashboard
+Requires=subshelf-web.socket
+Wants=network-online.target
 After=network-online.target
 
 [Service]
 User=subshelf
 Group=subshelf
 EnvironmentFile=/etc/subshelf/subshelf.env
-RuntimeDirectory=subshelf
-RuntimeDirectoryMode=0750
-UMask=0007
-ExecStart=/opt/subshelf/.venv/bin/uvicorn subs.web.app:app --uds /run/subshelf/web.sock --log-level warning
+StandardInput=socket
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes
+TasksMax=32
+ProtectSystem=strict
+ReadWritePaths=/var/lib/subshelf
+ProtectHome=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+RestrictSUIDSGID=yes
+ExecStart=/opt/subshelf/.venv/bin/uvicorn subs.web.app:app --fd 0 --no-access-log --log-level warning
 Restart=on-failure
 
 [Install]

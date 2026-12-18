@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import secrets
+
+from ..diagnostics import redact
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -80,8 +82,9 @@ def reply_stage(ex: Exec, proxy_conf: str, probe: Probe) -> Stage:
 
 
 def volume_stage(ex: Exec, proxy_conf: str, probe: Probe) -> Stage:
-    rc, out, err, secs = ex.curl(["-sS", "-o", "/dev/null", "-w", "%{http_code} %{size_download}", "--max-time", "20",
-                                  probe.volume_url], 25, proxy_conf)
+    timeout = max(20, probe.volume_bytes // 32768)
+    rc, out, err, secs = ex.curl(["-sS", "-o", "/dev/null", "-w", "%{http_code} %{size_download}", "--max-time", str(timeout),
+                                  probe.volume_url], timeout + 5, proxy_conf)
     code, _, size = out.strip().partition(" ")
     got = _int(size)
     ok = rc == 0 and code in ("200", "206") and got >= probe.volume_bytes
@@ -93,12 +96,13 @@ def volume_stage(ex: Exec, proxy_conf: str, probe: Probe) -> Stage:
 
 def parallel_stage(ex: Exec, proxy_conf: str, probe: Probe) -> Stage:
     n = probe.parallel_n
+    timeout = max(20, n * probe.parallel_bytes // 131072)
     # --http1.1: иначе curl уложит все запросы в одно HTTP/2-соединение, а нужно n отдельных TLS
     args = ["-sS", "--http1.1", "--parallel", "--parallel-immediate", "--parallel-max", str(n),
-            "--max-time", "20", "-w", "%{http_code} %{size_download}\\n"]
+            "--max-time", str(timeout), "-w", "%{http_code} %{size_download}\\n"]
     for _ in range(n):
         args += ["-o", "/dev/null", probe.parallel_url]
-    rc, out, err, secs = ex.curl(args, 30, proxy_conf)
+    rc, out, err, secs = ex.curl(args, timeout + 10, proxy_conf)
     replies = [line.split() for line in out.splitlines() if line.strip()]
     sizes = [(r[0], _int(r[1])) if len(r) == 2 else ("—", 0) for r in replies]
     short = [(code, size) for code, size in sizes if code not in ("200", "206") or size < probe.parallel_bytes]
@@ -108,7 +112,7 @@ def parallel_stage(ex: Exec, proxy_conf: str, probe: Probe) -> Stage:
     shorts = "; ".join(f"HTTP {code}, {size} байт" for code, size in short)
     return Stage(ok, secs, "" if ok else f"полностью пришло {good} из {n} параллельных ответов"
                  f"{f' (ошибки: {shorts})' if shorts else ''}, curl rc={rc}: {err.strip()}",
-                 "service" if any(_int(code) >= 300 for code, _ in short) else "")
+                 "service" if len(replies) == n and short and all(_int(code) >= 300 for code, _ in short) else "")
 
 
 def run_cell(ex: Exec, probe: Probe, client: Client, spec: LinkSpec, kind: str, address: str) -> CellResult:
@@ -117,12 +121,17 @@ def run_cell(ex: Exec, probe: Probe, client: Client, spec: LinkSpec, kind: str, 
     if not supports(client, spec):
         return CellResult("unsupported", params=params, core_version=version)
     user, password = secrets.token_hex(6), secrets.token_hex(12)  # сокет ядра может быть доступен локальным клиентам
+    def diagnostic(text):
+        from .proxy import HTTP_KINDS, http_proxy
+        secret = http_proxy(kind, address).password if kind in HTTP_KINDS else ""
+        return redact(text, password, spec.uuid, address, secret)
+
     try:
         core, port = ready_core(ex, client.core, lambda p: build_config(client, spec, kind, address, p, user, password))
     except CoreNotReady as e:
-        return CellResult("fail", "core", detail=str(e), params=params, core_version=version)
+        return CellResult("fail", "core", detail=diagnostic(e), params=params, core_version=version)
     except OSError as e:
-        return CellResult("fail", "core", detail=f"ядро не запустилось: {e}", params=params, core_version=version)
+        return CellResult("fail", "core", detail=f"ядро не запустилось: {diagnostic(e)}", params=params, core_version=version)
     try:
         proxy = curl_config({"proxy": f"socks5h://{user}:{password}@127.0.0.1:{port}"})   # пароль — не в argv
         reply = reply_stage(ex, proxy, probe)
@@ -135,6 +144,6 @@ def run_cell(ex: Exec, probe: Probe, client: Client, spec: LinkSpec, kind: str, 
         stages = {"reply": reply, "volume": volume, "parallel": parallel}
         timings = {k: round(v.seconds, 2) for k, v in stages.items() if v is not None}
         detail = f"{stages[stage].detail}\n{core.log_tail()}".strip() if stage else ""
-        return CellResult(status, stage, timings, detail, params, version)
+        return CellResult(status, stage, timings, diagnostic(detail), params, version)
     finally:
         core.stop()

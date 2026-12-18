@@ -3,8 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<script>document.documentElement.dataset.theme = localStorage.getItem('subs-theme') || 'system';
-document.documentElement.dataset.density = localStorage.getItem('subs-density') || 'normal';</script>
+<script>
+function storage(kind) {
+  function call(method, ...args) {
+    try { return window[kind][method](...args); } catch { return null; }
+  }
+  return {getItem: k => call('getItem', k), setItem: (k,v) => call('setItem', k,v), removeItem: k => call('removeItem',k)};
+}
+function readJSON(value, fallback = {}) {
+  try { return JSON.parse(value) ?? fallback; } catch { return fallback; }
+}
+const localPrefs = storage('localStorage'), sessionPrefs = storage('sessionStorage');
+document.documentElement.dataset.theme = localPrefs.getItem('subs-theme') || 'system';
+document.documentElement.dataset.density = localPrefs.getItem('subs-density') || 'normal';</script>
 <title>{% block title %}Подписки{% endblock %}</title>
 <link rel="icon" type="image/svg+xml" href="{{ P }}/static/icon.svg">
 <link rel="apple-touch-icon" href="{{ P }}/static/apple-touch-icon.png">
@@ -16,8 +27,25 @@ document.documentElement.dataset.density = localStorage.getItem('subs-density') 
 </style>
 </head>
 <body>
-{% set route = request.url.path %}
-{% set section = 'external' if external else 'traffic' if route == '/traffic' else 'names' if '/checks/names' in route else 'channels' if '/checks/channels' in route else 'checks' if '/checks' in route else 'servers' if '/servers' in route else 'settings' if '/settings' in route else 'revocations' if '/revocations' in route else 'sync' if '/sync' in route else 'groups' %}
+{% if request.state.csrf %}
+<form method="post" action="{{ P }}/logout"><button>Выйти</button></form>
+<script>
+const csrf = {{ request.state.csrf|tojson }};
+document.addEventListener('formdata', e => {
+  if (e.target.method === 'post') e.formData.set('_csrf', csrf);
+});
+const originalFetch = window.fetch;
+window.fetch = (url, options = {}) => {
+  if (options.method === 'POST' && new URL(url, location.href).origin === location.origin) {
+    options.headers = new Headers(options.headers);
+    options.headers.set('X-CSRF-Token', csrf);
+  }
+  return originalFetch(url, options);
+};
+</script>
+{% endif %}
+{% set route = request.scope["path"] %}
+{% set section = 'external' if external else 'traffic' if route == '/traffic' else 'names' if route.startswith('/checks/names') else 'channels' if route.startswith('/checks/channels') else 'checks' if route.startswith('/checks') else 'servers' if route.startswith('/servers') else 'settings' if route.startswith('/settings') else 'revocations' if route.startswith('/revocations') else 'sync' if route.startswith('/sync') else 'groups' %}
 {% macro icon(name) -%}<span class="icon i-{{ name }}" aria-hidden="true"></span>{%- endmacro %}
 {% macro moment(value) -%}
 {% if value and value[10:11] in ('T', ' ') -%}
@@ -61,27 +89,31 @@ document.documentElement.dataset.density = localStorage.getItem('subs-density') 
 </aside>
 <div class="workspace">
 <main id="content"{% if polling %} data-sync-active{% endif %}><div class="page-heading"><div><h1>{% block heading %}Подписки{% endblock %}</h1><p class="page-description">{% block description %}{% endblock %}</p></div><div class="heading-actions">{% block actions %}{% endblock %}</div></div>
+{% if request.query_params.get('channel_saved') %}<p role="status" class="msg">Канал сохранён.</p>{% endif %}
+{% if request.query_params.get('server_saved') %}<p role="status" class="msg">Сервер сохранён.</p>{% endif %}
+{% if request.query_params.get('queued') %}<p class="notice">Синхронизация уже запланирована.</p>{% endif %}
 {% if request.query_params.get('sync_error') %}
-<div class="err" role="alert">{{ request.query_params['sync_error'] }}
+<div class="{{ 'err' if local_sync else 'notice' }}" role="alert">{{ request.query_params['sync_error'] }}
 {% if local_sync %}<form method="post" action="{{ P }}/sync/retry"><button>Повторить синхронизацию</button></form>
 {% else %}<a href="{{ P }}/sync?preview=1">Предпросмотр по снимкам</a>{% endif %}</div>
 {% elif request.query_params.get('sync_started') %}<p class="msg" role="status">Синхронизация запущена.</p>{% endif %}
 {% if request.query_params.get('error') %}<p class="err" role="alert">{{ request.query_params['error'] }}</p>{% endif %}
-{% if auto is defined and auto_cells is defined %}<p class="notice">После изменения ссылок контрольной группы {{ auto_group }} · <span id="auto-estimate" data-per-pair="{{ auto_per_pair }}" data-bytes="{{ auto_bytes }}">до {{ auto_cells }} проверок, мобильные данные до {{ auto_mb }} МБ.</span> <a href="{{ P }}/settings#checks-settings">Выбрать каналы</a></p>{% endif %}
+{% if auto is defined and auto_cells is defined and (form is not defined or form.slug == auto_group) %}<p class="notice">После изменения ссылок контрольной группы {{ auto_group }} · <span id="auto-estimate" data-per-pair="{{ auto_per_pair }}" data-bytes="{{ auto_bytes }}">до {{ auto_cells }} проверок, мобильные данные до {{ auto_mb }} МБ.</span> <a href="{{ P }}/settings#checks-settings">Выбрать каналы</a></p>{% endif %}
 {% if worker is defined and installed is not defined %}<p id="worker-state" class="{{ 'muted' if worker[0] else 'notice' }}">Исполнитель · {{ worker[1] }}{% if not worker[0] %}. Принятые задания остаются в очереди.{% endif %}</p>{% endif %}
 {% block body %}{% endblock %}</main>
 </div>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 <script>
-let toastTimer;
+const toastTimers = new WeakMap();
 function notify(message) {
   const toast = document.querySelector('dialog[open] [data-dialog-status]') || document.getElementById('toast');
   toast.textContent = message; toast.hidden = false;
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => { toast.hidden = true; }, 3500);
+  clearTimeout(toastTimers.get(toast)); toastTimers.set(toast, setTimeout(() => { toast.hidden = true; }, 3500));
 }
 async function copyLink(id) {
   const el = document.getElementById(id);
   if (el.closest('[data-share]') && !await validateShare(el.closest('dialog'))) return;
+  if (el.dataset.link && !await loadProtocol(el)) return;
   const [copied, selected] = id === 'job-report' || id.startsWith('sync-report-')
     ? ['Отчёт скопирован', 'Выделенный отчёт готов к копированию']
     : id.startsWith('memo-')

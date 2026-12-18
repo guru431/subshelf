@@ -87,7 +87,7 @@ def server_inbounds(clients_by_key=None):
                 sni="xhttp.example.org", sid="19411945", path="/vless-xhttp-vpn"),
         inbound(5, 43161, "grpc", "tls", clients=c.get("grpc-tls", ()), path="vless-grpc-vpn"),
         inbound(6, 43162, "grpc", "reality", clients=c.get("grpc-reality", ()),
-                sni="python.org", sid="19411945", path="vless-grpc-vpn"),
+                sni="grpc.example.org", sid="19411945", path="vless-grpc-vpn"),
         inbound(7, 43163, "ws", "tls", clients=c.get("ws-tls", ()), path="/vless-ws-vpn"),
         inbound(8, 0, "ws", "none", listen="@vless-ws", clients=c.get("ws", ()), path="/vless-ws-vpn"),
     ]

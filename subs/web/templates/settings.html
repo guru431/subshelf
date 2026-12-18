@@ -3,6 +3,7 @@
 {% block heading %}Настройки{% endblock %}
 {% block description %}Обновление подписок и параметры клиентских приложений.{% endblock %}
 {% block body %}
+{% if request.query_params.get("saved") %}<p role="status" class="msg">Настройки сохранены.</p>{% endif %}
 <div class="form-panel"><h2>{{ icon('system') }}Интерфейс</h2>
 <div class="field-grid">
 <label>Тема <select data-preference="theme"><option value="system">Системная</option><option value="light">Светлая</option><option value="dark">Тёмная</option></select></label>
@@ -17,6 +18,7 @@
   <label>Автообновление подписки <span class="hint">Интервал от 1 до 24 часов</span>
     <input type="number" min="1" max="24" step="1" name="interval_hours" required value="{{ values.interval_hours }}"></label>
   </div>
+  <p><label><input type="checkbox" name="restart_after_delete" value="1" {% if values.restart_after_delete == "1" %}checked{% endif %}> Перезапускать Xray после удаления клиентов. Активные подключения всех групп прервутся.</label></p>
   <p><label><input type="checkbox" name="restart_after_add" value="1" {% if values.restart_after_add == "1" %}checked{% endif %}>
     Перезапускать Xray после добавления клиентов (включать, только если без этого клиенты не работают)</label></p>
   <p><button class="primary">Сохранить настройки</button></p>
@@ -30,7 +32,7 @@
 </select></label>
 {% if unavailable %}<p role="alert" class="err">{{ unavailable }}</p>{% else %}
 {% for slug, plan in coverage.items() %}<div data-coverage="{{ slug }}">
-<p>{{ plan.cells }} ячеек · мобильные данные {{ plan.mb if plan.mb is not none else "не рассчитаны" }} МБ</p>
+<p>{{ plan.cells }} ячеек · мобильные данные {{ (plan.mb ~ " МБ") if plan.mb is not none else "не рассчитаны" }}</p>
 {% for title, pairs in [('Совпадают',plan.common),('Добавятся',plan.added),('Исключаются',plan.removed)] %}
 <details{% if pairs and title != 'Совпадают' %} open{% endif %}><summary>{{ title }} ({{ pairs|length }})</summary>
 {% for server, transport in pairs %}{{ server }} {{ transport }}{% if not loop.last %}, {% endif %}{% endfor %}</details>{% endfor %}

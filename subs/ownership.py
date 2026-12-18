@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 from . import db
 from .export import INDEX, LEGACY_INDEX, _read_previous
-from .publish import NB_SUFFIX, TOKEN_RE
+from .publish import NB_SUFFIX, TOKEN_RE, PUBLIC_FILES, managed_tokens
 
 
 class RegistryMismatch(ValueError):
@@ -27,7 +27,11 @@ def check_directories(conn, pub, export=None, *, targeted=False):
         if targeted and not any(directory.glob(".subs-publication-*")):
             continue
         if directory == pub:
-            tokens = [p.name.removesuffix(NB_SUFFIX) for p in directory.iterdir()
+            headers = pub / ".htaccess"
+            if not marker.exists() and headers.exists() and (
+                    headers.is_symlink() or not headers.read_bytes().startswith("# сгенерировано subs,".encode())):
+                raise RegistryMismatch("Чужой .htaccess в каталоге публикации")
+            tokens = managed_tokens(pub) if (pub / PUBLIC_FILES).exists() else [p.name.removesuffix(NB_SUFFIX) for p in directory.iterdir()
                       if p.is_file() and TOKEN_RE.fullmatch(p.name.removesuffix(NB_SUFFIX))]
         else:
             index = directory / INDEX

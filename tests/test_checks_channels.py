@@ -41,7 +41,8 @@ def test_http_proxy_egress_and_subscription_use_proxy_credentials_on_stdin(kind,
     for args, stdin in zip(curl.calls, curl.stdins):
         assert "--proxytunnel" in args and args[args.index("--noproxy") + 1] == ""
         assert not any("operator" in arg or "p%40ss" in arg for arg in args)
-        assert f'proxy = "{address}"' in stdin
+        assert f'proxy = "{kind}://{http_proxy(kind, address).endpoint}"' in stdin
+        assert 'proxy-user = "operator:p@ss:word"' in stdin and address not in stdin
     assert http_proxy(kind, address).password == "p@ss:word"
 
 
@@ -76,10 +77,10 @@ def test_socks_connect_rejects_unencodable_domain_before_writing(host):
 
 
 def test_expect_matches():
-    assert expect_matches("ip:198.51.100.17", "198.51.100.17", "AS42610")
-    assert not expect_matches("ip:198.51.100.17", "198.51.100.85", "AS42610")   # site2 в той же сети AS42610
+    assert expect_matches("ip:198.51.100.17", "198.51.100.17", "AS64498")
+    assert not expect_matches("ip:198.51.100.17", "198.51.100.85", "AS64498")   # site2 в той же сети AS64498
     assert expect_matches("asn:AS64496", "198.51.100.151", "AS64496")
-    assert not expect_matches("asn:", "1.2.3.4", "")                         # backup до включения
+    assert not expect_matches("asn:", "192.0.2.43", "")                         # backup до включения
 
 
 def test_parse_egress_both_services():
@@ -98,21 +99,21 @@ def test_egress_falls_back_and_checks_expectation():
     curl = Curl([("ip.sb", (0, IPSB, "", 0.2))])
     e = check_egress(curl, "socks", "192.0.2.22:43132", "ip:198.51.100.207")
     assert e.ok and e.asn == "AS64497" and len(curl.calls) == 2 and "--proxy" in curl.calls[0]
-    wrong = check_egress(Curl([("ipinfo", (0, IPINFO, "", 0.2))]), "socks", "x:1", "asn:AS12389")
-    assert not wrong.ok and "ожидался asn:AS12389" in wrong.detail
-    dead = check_egress(Curl([]), "direct", "", "ip:1.1.1.1")
+    wrong = check_egress(Curl([("ipinfo", (0, IPINFO, "", 0.2))]), "socks", "x:1", "asn:AS64500")
+    assert not wrong.ok and "ожидался asn:AS64500" in wrong.detail
+    dead = check_egress(Curl([]), "direct", "", "ip:192.0.2.44")
     assert not dead.ok and "ipinfo" in dead.detail and "ip.sb" in dead.detail
 
 
 YANDEX_IP = '"198.51.100.21"'
-MEGAFON = json.dumps({"ip": "198.51.100.21", "org": "AS31163 PJSC MegaFon"})
+MEGAFON = json.dumps({"ip": "198.51.100.21", "org": "AS64501 PJSC MegaFon"})
 
 
 def test_egress_in_whitelist_zone_takes_ip_from_yandex_and_asn_directly():
     # backup, 2026-10-12: в зоне «белых списков» ipinfo.io и api.ip.sb через канал молчат, Яндекс отвечает
     curl = Curl([("yandex.ru/internet", (0, YANDEX_IP, "", 0.2)), ("ipinfo.io/198.51.100.21", (0, MEGAFON, "", 0.2))])
-    e = check_egress(curl, "socks", "192.0.2.23:34032", "asn:AS31163")
-    assert e.ok and (e.ip, e.asn, e.org) == ("198.51.100.21", "AS31163", "AS31163 PJSC MegaFon")
+    e = check_egress(curl, "socks", "192.0.2.23:34032", "asn:AS64501")
+    assert e.ok and (e.ip, e.asn, e.org) == ("198.51.100.21", "AS64501", "AS64501 PJSC MegaFon")
     by_url = {a[-1]: a for a in curl.calls}
     assert "--proxy" in by_url["https://yandex.ru/internet/api/v0/ip"]         # адрес — через канал
     assert "--proxy" not in by_url["https://ipinfo.io/198.51.100.21/json"]    # чей он — напрямую, мимо канала
@@ -124,10 +125,10 @@ def test_egress_in_whitelist_zone_without_asn_lookup():
     # адрес известен, а чей он — узнать не вышло: ip-ожидание сверяется, asn-ожидание — отказ с причиной
     curl = Curl([("yandex.ru/internet", (0, YANDEX_IP, "", 0.2))])
     assert check_egress(curl, "socks", "x:1", "ip:198.51.100.21").ok
-    e = check_egress(curl, "socks", "x:1", "asn:AS31163")
+    e = check_egress(curl, "socks", "x:1", "asn:AS64501")
     assert not e.ok and e.ip == "198.51.100.21" and "ipinfo.io/198.51.100.21" in e.detail
-    for junk in ('{"ip": "1.2.3.4"}', "5", '"не адрес"', "<html>"):           # не строка с адресом — не выход
-        dead = check_egress(Curl([("yandex.ru/internet", (0, junk, "", 0.2))]), "socks", "x:1", "asn:AS31163")
+    for junk in ('{"ip": "192.0.2.43"}', "5", '"не адрес"', "<html>"):           # не строка с адресом — не выход
+        dead = check_egress(Curl([("yandex.ru/internet", (0, junk, "", 0.2))]), "socks", "x:1", "asn:AS64501")
         assert not dead.ok and not dead.ip and "yandex.ru" in dead.detail
 
 

@@ -48,22 +48,22 @@ def auth_file(tmp_path, monkeypatch):
 
 def test_set_web_password_reads_stdin_and_writes_private_file(auth_file, monkeypatch):
     monkeypatch.setattr(webauth, "ITERATIONS", 1000)
-    monkeypatch.setattr("sys.stdin", io.StringIO("s3cret:x\n"))
+    monkeypatch.setattr("sys.stdin", io.StringIO("s3cret:x-long\n"))
     assert main(["set-web-password"]) == 0
     line = auth_file.read_text(encoding="utf-8")
     assert re.fullmatch(r"admin:pbkdf2_sha256\$1000\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+\n", line)
     assert "s3cret" not in line
     users = webauth.read_users(auth_file)
-    assert webauth.verify(users["admin"], "s3cret:x") and not webauth.verify(users["admin"], "s3cret")
+    assert webauth.verify(users["admin"], "s3cret:x-long") and not webauth.verify(users["admin"], "s3cret")
     if os.name == "posix":
         assert stat.S_IMODE(auth_file.stat().st_mode) == 0o600
     # второй пользователь не стирает первого, повтор — меняет пароль
-    monkeypatch.setattr("sys.stdin", io.StringIO("other\n"))
+    monkeypatch.setattr("sys.stdin", io.StringIO("other-example\n"))
     assert main(["set-web-password", "--user", "ops"]) == 0
-    monkeypatch.setattr("sys.stdin", io.StringIO("new\n"))
+    monkeypatch.setattr("sys.stdin", io.StringIO("new-password\n"))
     assert main(["set-web-password"]) == 0
     users = webauth.read_users(auth_file)
-    assert sorted(users) == ["admin", "ops"] and webauth.verify(users["admin"], "new")
+    assert sorted(users) == ["admin", "ops"] and webauth.verify(users["admin"], "new-password")
     assert not (auth_file.parent / "subs.sqlite").exists()  # базу не открывает
 
 

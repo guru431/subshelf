@@ -6,6 +6,9 @@ import os
 import shutil
 import sqlite3
 import sys
+import subprocess
+import httpx
+from .panel import _verify_tls
 from hashlib import sha256
 from contextlib import closing
 from datetime import datetime
@@ -16,7 +19,7 @@ from .checks import jobs, settings
 from .config import DEFAULT_HOME, from_env, public_base_error
 from .export import INDEX, _read_previous, qr_png
 from .ownership import RegistryMismatch, check_directories
-from .publish import GroupOutput, NB_SUFFIX, TOKEN_RE, invalid_variants, _previous_complete, render_htaccess
+from .publish import GroupOutput, NB_SUFFIX, TOKEN_RE, invalid_variants, _previous_complete, render_htaccess, saved_info
 
 
 def worker_status(cfg, now):
@@ -40,11 +43,15 @@ def core_error(path):
     return ""
 
 
-def readiness(cfg, conn, now: str) -> list[tuple[str, bool, str]]:
+def readiness(cfg, conn, now: str, *, probe_system=False) -> list[tuple[str, bool, str]]:
     group = db.get_group(conn, settings.get(conn, "check_group"))
     group_ok = bool(group and group.source_url is None and jobs.enabled_servers(conn, group))
     out = [("Контрольная группа", group_ok, group.slug if group_ok else
             "Выберите включённую управляемую группу с активным сервером.")]
+    if not _verify_tls():
+        out.append(("TLS панелей", False, "Проверка отключена через SUBS_PANEL_VERIFY_TLS"))
+    if probe_system and sys.platform == "linux":
+        out.extend(system_checks(cfg, conn))
     error = public_base_error(cfg.public_base)
     out.append(("Публичный адрес", not error, error or "HTTPS-адрес задан"))
     out.append(("curl", bool(shutil.which("curl")), "Нужен для проверки каналов и загрузки подписки"))
@@ -56,12 +63,14 @@ def readiness(cfg, conn, now: str) -> list[tuple[str, bool, str]]:
     for core, version in settings.core_versions(conn).items():
         path = cfg.cores_dir / f"{core}-{version}"
         reason = core_error(path) or ("для запуска нужен Linux" if not sys.platform.startswith("linux") else "")
+        if probe_system and not reason and not command_ok([str(path), "version"]):
+            reason = "команда version завершилась ошибкой"
         out.append((core, not reason, f"{path.name} · {reason or 'доступен для запуска'}"))
     chans, schedule, attempts = [], {}, {}
     if cfg.checks_db.is_file():
         uri = cfg.checks_db.resolve().as_uri() + "?mode=ro"
         try:
-            with closing(sqlite3.connect(uri, uri=True)) as c:
+            with closing(sqlite3.connect(uri, uri=True, timeout=30)) as c:
                 c.row_factory = sqlite3.Row
                 if any(column not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
                        for table, column, _ in checks_db.ADDED_COLUMNS):
@@ -114,6 +123,41 @@ def readiness(cfg, conn, now: str) -> list[tuple[str, bool, str]]:
 
 
 
+def command_ok(args):
+    try:
+        return subprocess.run(args, timeout=4, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"}).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def system_checks(cfg, conn):
+    checks = []
+    for path in (cfg.db, cfg.checks_db, cfg.web_auth, cfg.db.parent, cfg.export_dir, cfg.status_dir, cfg.pub_dir):
+        if path.exists():
+            st = path.stat()
+            ok = not path.is_symlink() and st.st_uid == os.geteuid() and not st.st_mode & (0o027 if path == cfg.pub_dir else 0o077)
+            checks.append((path.name, ok, "права и владелец" if ok else "проверьте права и владельца"))
+    if settings.get(conn, "check_mail_to"):
+        checks.append(("sendmail", os.access("/usr/sbin/sendmail", os.X_OK), "Локальная отправка уведомлений"))
+    resolver = os.getenv("SUBS_RESOLVER", "127.0.0.1")
+    checks.append(("DNS", command_ok(["/usr/bin/dig", "@" + resolver, "+time=2", "+tries=1", ".", "NS"]), resolver))
+    return checks
+
+
+def live_checks(cfg):
+    if public_base_error(cfg.public_base):
+        yield "HTTPS", False, "Укажите SUBS_PUBLIC_BASE"
+        return
+    with httpx.Client(timeout=5, trust_env=False) as http:
+        for name in (".subs-owner", ".htaccess", ".subs-manifest.json"):
+            try:
+                status = http.head(f"{cfg.public_base}/{name}").status_code
+                yield name, status in (403, 404), f"HTTP {status}"
+            except httpx.HTTPError:
+                yield name, False, "Нет ответа по HTTPS"
+
+
 def publication_issues(cfg, conn):
     """Report only group identifiers and file roles, including for unexpected files."""
     pub, export = cfg.pub_dir, cfg.export_dir
@@ -144,7 +188,8 @@ def publication_issues(cfg, conn):
         if not g.published_at or g.status.startswith("not-published"):
             issues.append(f"{g.slug}: нет действующей публикации")
             continue
-        row = GroupOutput(g.token, g.title, g.announce, [], 0, preserve_fingerprint=bool(g.source_url))
+        row = GroupOutput(g.token, g.title, g.announce, [], 0, preserve_fingerprint=bool(g.source_url),
+                          userinfo=saved_info(conn, g.slug))
         live.append(row)
         for suffix, client in (("", "Happ"), (NB_SUFFIX, "NekoBox")):
             path = pub / (g.token + suffix)
@@ -187,7 +232,7 @@ def publication_issues(cfg, conn):
 def _usable_user(encoded):
     try:
         scheme, iterations, salt, digest = encoded.split("$")
-        return (scheme == webauth.SCHEME and int(iterations) > 0 and bool(base64.b64decode(salt, validate=True))
+        return (scheme == webauth.SCHEME and 1_000 <= int(iterations) <= 2_000_000 and bool(base64.b64decode(salt, validate=True))
                 and len(base64.b64decode(digest, validate=True)) == 32)
     except ValueError:
         return False
@@ -208,24 +253,41 @@ def restore_checks(home, service):
     if any(getattr(cfg, role).resolve() != getattr(cfg, role)
            for role in ("db", "checks_db", "web_auth", "pub_dir", "export_dir")):
         return out
+    required = False
     for file, label, tables in ((cfg.db, "Реестр подписок", ("groups", "servers", "settings")),
                                 (cfg.checks_db, "Реестр проверок", ("channels", "results", "jobs", "cell_state"))):
+        if file == cfg.checks_db and not file.exists() and not required:
+            out.append((label, True, "Предупреждение: checks.sqlite отсутствует, проверки не настроены"))
+            continue
         try:
             if any(p.exists() and p.stat().st_size for p in (file.with_name(file.name + suffix)
                                                            for suffix in ("-wal", "-journal"))):
                 raise ValueError
-            with closing(sqlite3.connect(file.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+            with closing(sqlite3.connect(file.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=30)) as conn:
                 conn.row_factory = sqlite3.Row
                 if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                     raise ValueError
                 for table in tables:
                     conn.execute(f"SELECT * FROM {table} LIMIT 1")
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if file == cfg.db:
+                    required = bool(db.get_setting(conn, "check_group", ""))
+                if (version < (1 if file == cfg.checks_db else 1 + len(db.MIGRATIONS))
+                        or file == cfg.checks_db and any(field not in {r["name"] for r in conn.execute(
+                            f"PRAGMA table_info({table})")} for table, field, _ in checks_db.ADDED_COLUMNS)):
+                    out.append((label, False, "Требуется миграция автономной копии"))
+                    continue
                 if file == cfg.checks_db:
                     checks_db.list_channels(conn)
                 else:
+                    db.list_servers(conn)
                     db.list_groups(conn)
                 out.append((label, True, "читается"))
                 if file == cfg.db:
+                    for directory in (cfg.pub_dir, cfg.export_dir):
+                        out.append((directory.name, directory.is_dir(), "каталог" if directory.is_dir() else "отсутствует"))
+                    if not cfg.pub_dir.is_dir() or not cfg.export_dir.is_dir():
+                        continue
                     label = "Публикация и экспорт"
                     if any(p.is_symlink() for directory in (cfg.pub_dir, cfg.export_dir) for p in directory.iterdir()):
                         raise ValueError

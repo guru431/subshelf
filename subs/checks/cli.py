@@ -19,6 +19,7 @@ from . import install, jobs, reach, settings
 from .alerts import GRACE_DAYS
 from .proc import SubprocessExec
 from .worker import Worker
+from ..locking import exclusive
 
 RETENTION_DAYS = 30
 
@@ -29,11 +30,13 @@ def add_parser(sub) -> None:
     r = cs.add_parser("run", help="поставить проверку в очередь (без фильтров — вся матрица)")
     for opt in ("channel", "client", "server", "transport"):
         r.add_argument(f"--{opt}", action="append", default=None)
-    cs.add_parser("worker", help="исполнитель очереди (служба subs-checks)")
+    cs.add_parser("worker", help="исполнитель очереди (служба subshelf-checks.service)")
+    cancel = cs.add_parser("cancel-name-test", help="отменить оставшиеся измерения имён")
+    cancel.add_argument("id", type=int)
     rc = cs.add_parser("reach", help="проверка адресов", description="Код 1 — недоступно, 3 — недостаточно данных, 0 — проверено.")
     rc.add_argument("--channel", action="append", default=None, help="по умолчанию — все включённые")
     rc.add_argument("--port", type=int, default=reach.PORT)
-    rc.add_argument("--json", action="store_true", help="только сводка JSON, без таблицы")
+    rc.add_argument("--json", action="store_true", help="JSON Lines, одна сводка на канал")
     sc = cs.add_parser("schedule", help="плановый прогон (cron)")
     sc.add_argument("klass", choices=("wired", "mobile"))
     sc.add_argument("--dry-run", action="store_true", help="показать состав и трафик без постановки и очистки")
@@ -41,12 +44,15 @@ def add_parser(sub) -> None:
     ch = cs.add_parser("channels", help="каналы проверок")
     chs = ch.add_subparsers(dest="channels_cmd", required=True)
     chs.add_parser("list")
+    chs.add_parser("delete").add_argument("name")
+    chs.add_parser("add", help="один канал из JSON на stdin, включая закрытые поля")
     seed = chs.add_parser("seed", help="добавить каналы из инвентаря (существующие сохраняются)")
     seed.add_argument("--inventory", required=True, type=Path)
     st = chs.add_parser("set")
     st.add_argument("name")
     for f in ("title", "kind", "address", "expect", "klass", "note"):
         st.add_argument(f"--{f}")
+    st.add_argument("--proxy-auth-stdin", action="store_true", help="прочитать логин:пароль HTTP(S)-прокси")
     onoff = st.add_mutually_exclusive_group()
     onoff.add_argument("--enable", action="store_true")
     onoff.add_argument("--disable", action="store_true")
@@ -54,6 +60,7 @@ def add_parser(sub) -> None:
     ic = cs.add_parser("install-core", help="поставить клиентское ядро с GitHub (сверка sha256)")
     ic.add_argument("core", choices=sorted(install.ASSETS))
     ic.add_argument("version")
+    ic.add_argument("--sha256")
     se = cs.add_parser("set", help="настройка проверок (check_*)")
     se.add_argument("key")
     se.add_argument("value")
@@ -69,15 +76,18 @@ def _scope_text(args) -> str:
 
 
 def run(args, cfg, sconn, now) -> int:
+    if args.check_cmd == "worker":
+        return _worker(cfg, now)
     if args.check_cmd == "install-core":
         try:
-            print(install.install_core(args.core, args.version, cfg.cores_dir))
-        except (ValueError, KeyError, OSError, tarfile.TarError, zipfile.BadZipFile, httpx.HTTPError) as error:
-            print(f"Не удалось установить ядро: {error}", file=sys.stderr)
+            print(install.install_core(args.core, args.version, cfg.cores_dir, **({"sha256": args.sha256} if args.sha256 else {})))
+        except (ValueError, KeyError, OSError, tarfile.TarError, zipfile.BadZipFile, httpx.InvalidURL, httpx.HTTPError) as error:
+            print(f"Не удалось установить ядро: {type(error).__name__ if isinstance(error, (httpx.HTTPError, httpx.InvalidURL)) else error}", file=sys.stderr)
             return 2
         return 0
     if args.check_cmd == "set":
         if args.key in ("check_core_xray", "check_core_sing-box"):
+            args.value = install.normalized_version(args.value)
             name = args.key.removeprefix("check_core_")
             installed = sorted(p.name for p in cfg.cores_dir.glob(name + "-*") if not core_error(p))
             if f"{name}-{args.value}" not in installed:
@@ -96,14 +106,14 @@ def run(args, cfg, sconn, now) -> int:
         print("Порт должен быть от 1 до 65535", file=sys.stderr)
         return 2
     try:
-        cconn = cdb.connect(cfg.checks_db, read_copy=getattr(args, "dry_run", False))
+        cconn = cdb.connect(cfg.checks_db, read_copy=getattr(args, "dry_run", False) or getattr(args, "channels_cmd", "") == "list")
     except sqlite3.DatabaseError:
         print("Не удалось открыть реестр проверок. Проверьте SUBS_CHECKS_DB и его резервную копию.", file=sys.stderr)
         return 2
-    if args.check_cmd == "worker":
-        cconn.close()
-        return _worker(cfg, now)
     try:
+        if args.check_cmd == "cancel-name-test":
+            print(cdb.cancel_name_test(cconn, args.id, now()))
+            return 0
         if args.check_cmd == "channels":
             return _channels(cconn, args)
         if args.check_cmd == "reach":
@@ -170,6 +180,16 @@ def _alert_status(ch):
 
 
 def _channels(cconn, args) -> int:
+    if args.channels_cmd in {"add", "delete"}:
+        try:
+            if args.channels_cmd == "add":
+                cdb.add_channel(cconn, cdb.Channel(**json.load(sys.stdin)))
+            else:
+                cdb.delete_channel(cconn, args.name)
+            return 0
+        except (ValueError, TypeError):
+            print("Проверьте параметры канала и состояние очереди", file=sys.stderr)
+            return 2
     if args.channels_cmd == "seed":
         try:
             channels = []
@@ -200,6 +220,13 @@ def _channels(cconn, args) -> int:
     for f in ("title", "kind", "address", "expect", "klass", "note"):
         if getattr(args, f) is not None:
             setattr(ch, f, getattr(args, f))
+    if args.proxy_auth_stdin:
+        from .proxy import HTTP_KINDS, HTTPProxy, http_proxy
+        username, sep, password = sys.stdin.readline().rstrip("\r\n").partition(":")
+        if ch.kind not in HTTP_KINDS or not sep or not username:
+            raise ValueError("Нужен HTTP(S)-прокси и строка логин:пароль")
+        endpoint = http_proxy(ch.kind, ch.address)
+        ch.address = HTTPProxy(ch.kind, endpoint.host, endpoint.port, username, password).url
     if args.enable or args.disable:
         ch.enabled = bool(args.enable)
     try:
@@ -228,7 +255,7 @@ def _reach(cconn, sconn, cfg, args, now) -> int:
         print(f"группа для проверок «{slug}» не найдена", file=sys.stderr)
         return 1
     active = set(jobs.enabled_servers(sconn, group))
-    items = reach.targets([(srv.name, reach.published_host(srv, [k for n, k in group.pairs if n == srv.name]))
+    items = reach.targets([reach.published_target(srv, [k for n, k in group.pairs if n == srv.name])
                            for srv in sdb.list_servers(sconn) if srv.name in active], args.port)
     if not any(item.role == "server" for item in items):
         print("Нет активных серверов контрольной группы. Сводка сохранена без изменений.", file=sys.stderr)
@@ -239,7 +266,12 @@ def _reach(cconn, sconn, cfg, args, now) -> int:
         data = reach.summary(ch.name, results, now())
         data["group"] = group.slug
         unknown |= data["verdict"] == "unknown"
-        if not reach.save_current_status(cconn, cfg.status_dir, ch, data):
+        try:
+            saved = reach.save_current_status(cconn, cfg.status_dir, ch, data)
+        except (OSError, sqlite3.Error):
+            print("Не удалось сохранить статус проверки", file=sys.stderr)
+            return 2
+        if not saved:
             print(f"{ch.name}: канал изменился во время проверки", file=sys.stderr)
             dead = 1
             continue
@@ -249,6 +281,17 @@ def _reach(cconn, sconn, cfg, args, now) -> int:
 
 
 def _worker(cfg, now) -> int:
+    if sys.platform != "linux":
+        print("Исполнитель проверок доступен только на Linux", file=sys.stderr)
+        return 2
+    with exclusive(cfg.checks_db.with_name("worker.lock")) as acquired:
+        if not acquired:
+            print("Исполнитель уже запущен", file=sys.stderr)
+            return 2
+        return _run_worker(cfg, now)
+
+
+def _run_worker(cfg, now):
     from ..config import public_base_error
     error = public_base_error(cfg.public_base)
     if error:
@@ -256,7 +299,7 @@ def _worker(cfg, now) -> int:
         return 2
     s = sdb.connect(cfg.db)
     try:
-        versions = settings.core_versions(s)   # смена версии ядра — перезапуск службы subs-checks
+        versions = {k: install.normalized_version(v) for k, v in settings.core_versions(s).items()}   # смена версии ядра — перезапуск службы subshelf-checks.service
     finally:
         s.close()
     ex = SubprocessExec({core: cfg.cores_dir / f"{core}-{v}" for core, v in versions.items()})

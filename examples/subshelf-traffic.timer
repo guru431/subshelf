@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Subshelf traffic every 1min
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

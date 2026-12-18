@@ -3,6 +3,7 @@
 {% block heading %}Имена Reality{% endblock %}
 {% block description %}Годится ли имя для Reality: цель через туннель каждого сервера и DPI по каждому каналу. Серверы не меняются.{% endblock %}
 {% block body %}
+<p class="notice">DPI-тест может временно нарушить доступ к рабочему IP сервера. Планируйте проверку на период низкой нагрузки.</p>
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
 <form class="panel" method="post" action="{{ P }}/checks/names" id="names-form">
 <h2>{{ icon('names') }}Новая проверка</h2>
@@ -12,13 +13,14 @@
 <textarea name="names_text" rows="5" cols="40" required>{{ names_text }}</textarea></label>
 <p class="options"><b>Серверы</b>
 {% for key in ["ru", "foreign", "all"] %}<label><input type="radio" name="scope" value="{{ key }}"{% if scope == key %} checked{% endif %}> {{ scope_ru[key] }}</label> {% endfor %}</p>
-<p class="options">{% for s in servers %}<label class="cb"><input type="checkbox" name="server" value="{{ s.name }}" data-ru="{{ 1 if s.country|upper == 'RU' else 0 }}"{% if s.name in picked %} checked{% endif %}> {{ s.name }}</label> {% endfor %}</p>
+<p class="options">{% for s in servers %}<label class="cb"><input type="checkbox" name="server" value="{{ s.name }}" data-ru="{{ 1 if s.country|upper == 'RU' else 0 }}"{% if s.name in picked %} checked{% endif %}> {{ s.display_name }}</label> {% endfor %}</p>
 <p class="muted">Каналы: {% for ch in chans %}{{ ch.title }}{% if not loop.last %}, {% endif %}{% endfor %}</p>
-{% if needs_direct %}<details class="notice"><summary>Добавить прямой проводной канал без потери черновика</summary>
+{% if added %}<p role="status" class="msg">Проводной канал добавлен. Черновик сохранён.</p>{% endif %}
+{% if needs_direct %}<details class="notice"{% if direct %} open{% endif %}><summary>Добавить прямой проводной канал без потери черновика</summary>
 <p>Прямой канал добавит проверку цели через туннель. Проверка пути доступна на любом включённом канале.</p>
-<label>Название<input name="title" placeholder="Дом"></label>
-<label>Имя<input name="name" placeholder="home"></label>
-<label>Ожидаемый выход<input name="expect" placeholder="ip:192.0.2.10 или asn:AS64496"></label>
+<label>Название<input name="title" value="{{ direct.title }}" placeholder="Дом"></label>
+<label>Имя<input name="name" value="{{ direct.name }}" placeholder="home"></label>
+<label>Ожидаемый выход<input name="expect" value="{{ direct.expect }}" placeholder="ip:192.0.2.10 или asn:AS64496"></label>
 <button formnovalidate formaction="{{ P }}/checks/names/direct">Проверить выход и добавить</button></details>
 <a href="{{ P }}/checks/channels">Настроить каналы</a>{% endif %}
 <div class="form-actions">

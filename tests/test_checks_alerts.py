@@ -125,7 +125,7 @@ def test_unblock_dashboard_counts_from_current_mark_without_mail(c):
         mark = cdb.add_mark(c, "block", "mts", "uk01", "", "", "провайдер", T0)
         for count in (1, 2, 3):
             update_state(c, cell, R("ok"), None, "manual", "", T0)
-            tips = _unblock(cdb.states(c), cdb.list_marks(c), {"mts": "МТС"}, T0)
+            tips = _unblock(cdb.states(c), cdb.list_marks(c), {"mts": "МТС"})
             assert bool(tips) == (count == 3)
         cdb.delete_mark(c, mark)
 
@@ -242,7 +242,7 @@ def test_server_wide_unblock_requires_both_clients(c):
     for _ in range(3):
         assert not run(c, "mts", [(("mts", "happ", "uk01", "ws"), R("ok")),
                                   (("mts", "nekobox", "uk01", "ws"), R("fail"))])
-    [tip] = _unblock(cdb.states(c), cdb.list_marks(c), {}, T0)
+    [tip] = _unblock(cdb.states(c), cdb.list_marks(c), {})
     assert not tip["complete"] and "1/2" in tip["text"]
 
 

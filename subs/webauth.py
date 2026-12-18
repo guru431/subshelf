@@ -1,15 +1,18 @@
-"""Пароль дашборда. Basic Auth проверяет и Apache, и само приложение: к сокету /run/subs/web.sock
-ходят все процессы www-data (php-fpm, Nextcloud), и RCE в любом PHP-сайте иначе давало бы дашборд
-без пароля. Файл (/var/lib/subs/web-auth, 0600 subs) — строки
-`логин:pbkdf2_sha256$<итерации>$<соль b64>$<хэш b64>`, пишет `subs set-web-password` от subs."""
+"""Пароли дашборда в $SUBS_HOME/data/web-auth, управляются subshelf set-web-password."""
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
 import os
+import re
+import threading
 from pathlib import Path
 
+from .storage import private_parent
+
+WEB_USER_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}\Z")
+_CACHE_LOCK = threading.Lock()
 SCHEME = "pbkdf2_sha256"
 ITERATIONS = 600_000  # ~0.2 с; проверенный заголовок запоминается, на каждый запрос не считается
 
@@ -28,11 +31,11 @@ def hash_password(password: str, iterations: int | None = None, salt: bytes | No
 def verify(encoded: str, password: str) -> bool:
     try:
         scheme, iterations, salt, dk = encoded.split("$")
-        if scheme != SCHEME:
+        if scheme != SCHEME or not 1_000 <= int(iterations) <= 2_000_000:
             return False
         got = hashlib.pbkdf2_hmac("sha256", password.encode(), base64.b64decode(salt), int(iterations))
         return hmac.compare_digest(got, base64.b64decode(dk))
-    except ValueError:  # испорченная строка файла: не пускать
+    except (ValueError, OverflowError):  # испорченная строка файла: не пускать
         return False
 
 
@@ -58,23 +61,31 @@ def parse_basic(header: str) -> tuple[str, str] | None:
 
 
 def check(users: dict[str, str], header: str, seen: set[bytes]) -> bool:
-    """seen — отпечатки уже проверенных пар «строка файла + заголовок»: смена пароля их обнуляет."""
     creds = parse_basic(header)
-    if creds is None or creds[0] not in users:
+    if creds is None:
         return False
-    stored = users[creds[0]]
-    mark = hashlib.sha256(f"{stored}\0{header}".encode()).digest()
-    if mark in seen:
-        return True
-    if not verify(stored, creds[1]):
+    user, password = creds
+    stored = users.get(user)
+    if not stored:
+        hashlib.pbkdf2_hmac("sha256", password.encode(), bytes(16), ITERATIONS)
         return False
-    if len(seen) > 64:
-        seen.clear()
-    seen.add(mark)
+    mark = hashlib.sha256(f"{stored}\0{user}\0{password}".encode()).digest()
+    with _CACHE_LOCK:
+        if mark in seen:
+            return True
+    if not verify(stored, password):
+        return False
+    with _CACHE_LOCK:
+        if len(seen) >= 64:
+            seen.clear()
+        seen.add(mark)
     return True
 
 
 def set_password(path: Path, user: str, password: str, iterations: int | None = None) -> None:
+    if not WEB_USER_RE.fullmatch(user) or not password:
+        raise ValueError("Недопустимый логин или пустой пароль")
+    private_parent(path)
     users = read_users(path) if path.exists() else {}
     users[user] = hash_password(password, iterations)
     tmp = path.with_name(f".{path.name}.tmp")

@@ -5,6 +5,7 @@
 {% block actions %}{% if servers %}<a class="button primary" href="#add-server">{{ icon('plus') }}Добавить сервер</a>{% endif %}{% endblock %}
 {% block body %}
 <div id="sync-problems">
+{% if not verify_tls %}<p class="err">Проверка сертификатов панелей отключена (SUBS_PANEL_VERIFY_TLS=false).</p>{% endif %}
 {% if not local_sync %}<p class="notice">Локальная синхронизация недоступна на этой платформе. Запустите её на Linux.</p>{% endif %}
 {% if problems %}<ul class="err">{% for p in problems %}<li>{{ p }}</li>{% endfor %}</ul>{% endif %}
 </div>
@@ -29,8 +30,10 @@
 {% set link_id = 'protocol-' ~ s.name ~ '-' ~ transport.key ~ '-group-' ~ group.slug %}
 {% set qr_url = P ~ '/servers/' ~ s.name ~ '/protocols/' ~ transport.key ~ '/' ~ group.slug ~ '/qr.png?version=' ~ version %}
 <div class="protocol-connection">
+<p class="notice">Прямая ссылка даёт доступ по ключу группы. {% if group.isolated %}UUID отдельный для этого входа.{% else %}UUID общий для всех входов.{% endif %}{% if s.last_error or not group.published_at %} Готовность выдачи не подтверждена.{% endif %}{% if transport.network == 'xhttp' %} XHTTP не поддерживается NekoBox.{% endif %}</p>
+<label><input type="checkbox" data-nb> NekoBox · без fp</label>
 <label for="{{ link_id }}">{{ group.title }}</label>
-<input type="text" id="{{ link_id }}" value="{{ link }}" readonly spellcheck="false">
+<input type="text" id="{{ link_id }}" data-link="{{ qr_url.replace('/qr.png?', '/link?') }}" readonly spellcheck="false">
 <div class="form-actions">
 <button type="button" data-copy="{{ link_id }}">{{ icon('copy') }}Копировать ссылку</button>
 <button type="button" data-copy-qr="{{ qr_url }}&amp;inline=1">{{ icon('copy') }}Копировать QR</button>
@@ -45,7 +48,7 @@
 {% if not s.api_token %}<p class="notice">Сервер выключен до ввода API-токена и явного включения.</p>{% endif %}
 <div class="form-actions">
 <button type="button" data-open-dialog="edit-server-{{ s.name }}" aria-label="Изменить {{ s.display_name }}">{{ icon('edit') }}Изменить</button>
-<form method="post" action="{{ P }}/servers/{{ s.name }}/check"><button title="Проверить сохранённые настройки" aria-label="Проверить сохранённые настройки {{ s.display_name }}">{{ icon('checks') }}Проверить</button></form>
+<form method="post" action="{{ P }}/servers/{{ s.name }}/check"><button {% if not s.enabled or not s.api_token %}disabled title="Проверьте данные в форме изменения"{% else %}title="Проверить сохранённые настройки"{% endif %} aria-label="Проверить сохранённые настройки {{ s.display_name }}">{{ icon('checks') }}Проверить</button></form>
 {% if s.enabled and s.snapshot and s.snapshot != "{}" %}<a class="button" href="{{ P }}/groups/new?server={{ s.name }}" title="Создать группу с этим сервером">{{ icon('plus') }}Создать группу</a>{% endif %}
 </div>
 <dialog class="editor-sheet" id="edit-server-{{ s.name }}" aria-labelledby="edit-server-title-{{ s.name }}"
@@ -60,6 +63,7 @@
 <label>Идентификатор<input type="text" readonly value="{{ s.name }}"></label>
 <label>Внутренний адрес панели<input name="panel_url" type="text" value="{{ values.panel_url }}" required></label>
 {% if editing == s.name and reenter %}<input type="hidden" name="reenter" value="1">
+<label><input type="checkbox" name="keep_token" value="1" onchange="this.form.api_token.required = !this.checked; this.form.api_token.disabled = this.checked"> Оставить прежний API-токен при прежнем адресе</label>
 <label>Повторите новый API-токен перед сохранением<input name="api_token" type="password" autocomplete="new-password" required></label>
 {% else %}<label>API-токен<input name="api_token" type="password" autocomplete="new-password" placeholder="{{ 'Задан' if s.api_token else 'Не задан' }}"></label>{% endif %}
 <label>Домен<input type="text" name="domain" value="{{ values.domain }}" required></label>

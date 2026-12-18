@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import os
 import json
+import secrets
+
+from ..diagnostics import redact
+from ..db import write_transaction
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -94,6 +98,11 @@ def _what(cell) -> str:
 
 def evaluate_run(conn, ch, egress_ok: bool, egress_detail: str, done: list[Done], now: str,
                  *, configured: bool = True, initial=False, versions=None, recoveries=False) -> None:
+    with write_transaction(conn):
+        _evaluate(conn, ch, egress_ok, egress_detail, done, now, configured, initial, versions, recoveries)
+
+
+def _evaluate(conn, ch, egress_ok, egress_detail, done, now, configured, initial, versions, recoveries):
     generation = ch.generation
     ch = cdb.get_channel(conn, ch.name)
     if ch is None or ch.generation != generation or not alerts_active(conn, ch, now) or not configured:
@@ -104,13 +113,14 @@ def evaluate_run(conn, ch, egress_ok: bool, egress_detail: str, done: list[Done]
             cdb.set_channel(conn, ch.name, broken=1)
         return
     if ch.broken:
+        conn.execute("DELETE FROM notes WHERE channel=? AND kind='channel' AND sent_at IS NULL AND batch_id IS NULL",
+                     (ch.name,))
         cdb.set_channel(conn, ch.name, broken=0)
     scope = json.dumps(sorted((s, t, v.partition(":")[0]) for (s, t), v in (versions or {}).items()))
     if ch.mass and versions is not None:
         previous = conn.execute("SELECT scope FROM mass_scope WHERE channel=?", (ch.name,)).fetchone()
         if not previous or scope != previous[0]:
-            with conn:
-                conn.execute("DELETE FROM notes WHERE kind='mass' AND channel=? AND sent_at IS NULL", (ch.name,))
+            conn.execute("DELETE FROM notes WHERE kind='mass' AND channel=? AND sent_at IS NULL", (ch.name,))
             cdb.set_channel(conn, ch.name, mass=0)
             ch.mass = False
     marks = cdb.list_marks(conn)
@@ -126,13 +136,17 @@ def evaluate_run(conn, ch, egress_ok: bool, egress_detail: str, done: list[Done]
             cdb.add_note(conn, "mass", ch.name,
                          f"канал {ch.title}: массовый отказ — {len(bad)} из {len(counted)} ячеек; "
                          "вероятно, сам канал или контрольные URL, а не серверы", now)
-            with conn:
-                conn.execute("INSERT OR REPLACE INTO mass_scope VALUES (?,?)", (ch.name, scope))
+            conn.execute("INSERT OR REPLACE INTO mass_scope VALUES (?,?)", (ch.name, scope))
             cdb.set_channel(conn, ch.name, mass=1)
         return
     elif ch.mass:
+        conn.execute("DELETE FROM notes WHERE channel=? AND kind='mass' AND sent_at IS NULL AND batch_id IS NULL",
+                     (ch.name,))
         cdb.set_channel(conn, ch.name, mass=0)
     for d in done:
+        if d.res.status == "ok":
+            conn.execute("DELETE FROM notes WHERE channel=? AND client=? AND server=? AND transport=? "
+                         "AND kind IN ('cell','regress','suggest_block') AND sent_at IS NULL AND batch_id IS NULL", d.cell)
         if recoveries and d.res.status == "ok" and d.old in ("fail", "degraded"):
             _recovery_note(conn, ch, d.cell, now)
         _cell_note(conn, ch, d, marks, now, versions)
@@ -208,7 +222,7 @@ def _cell_note(conn, ch, d: Done, marks, now: str, versions) -> None:
 
 def render_digest(notes: list[cdb.Note], down: set[str], titles: dict[str, str]) -> tuple[str, str]:
     lines: list[str] = []
-    for kind in ("channel", "mass"):
+    for kind in ("operation", "channel", "mass"):
         lines += [f"• {n.text}" for n in notes if n.kind == kind]
     cells = [n for n in notes if n.kind in ("cell", "regress", "suggest_block")]
     for server in sorted({n.server for n in cells if n.server in down}):
@@ -254,7 +268,8 @@ def pending_digest(conn, now: str, versions=None) -> tuple[list[cdb.Note], str, 
                 continue
         notes.append(note)
     titles = {ch.name: ch.title for ch in cdb.list_channels(conn)}
-    subject, body = render_digest(notes, set(), titles)
+    subject, body = render_digest(notes, cdb.servers_down(conn, versions), titles)
+    body = redact(body)
     if notes:
         body += "\n\nПериод событий: " + min(n.at for n in notes) + " — " + max(n.at for n in notes)
     return notes, subject, body
@@ -265,24 +280,37 @@ def flush(conn, send, mail_to: str, dashboard_url: str, now: str, versions=None)
     cdb.expire_pending_notes(conn, deadline if mail_to.strip() else now)
     if not mail_to.strip():
         return 0
-    with conn:
-        # Выключение рассылки и отправка уже собранного письма сериализованы.
-        conn.execute("BEGIN IMMEDIATE")
+    batch = secrets.token_hex(16)
+    with write_transaction(conn):
+        conn.execute("UPDATE notes SET batch_id=NULL,sending_at=NULL WHERE batch_id IS NOT NULL "
+                     "AND julianday(?) - julianday(sending_at) > 5.0/1440", (now,))
         notes, subject, body = pending_digest(conn, now, versions)
         if not notes:
             conn.execute("UPDATE mail_status SET retry_at=NULL WHERE retry_at IS NOT NULL")
             return 0
-        if dashboard_url:
-            body += f"\n\nДашборд: {dashboard_url}\n"
+        conn.executemany("UPDATE notes SET batch_id=?,sending_at=? WHERE id=?", [(batch, now, n.id) for n in notes])
+    if dashboard_url:
+        body += f"\n\nДашборд: {dashboard_url}\n"
+    try:
         send(subject, body, mail_to)
+    except BaseException:
+        with conn:
+            conn.execute("UPDATE notes SET batch_id=NULL,sending_at=NULL WHERE batch_id=?", (batch,))
+        raise
+    with conn:
         conn.execute("UPDATE mail_status SET failed_at=NULL, reason=NULL, retry_at=NULL")
-        cdb.mark_sent(conn, [n.id for n in notes], now)
-        return len(notes)
+        conn.execute("UPDATE notes SET sent_at=?,batch_id=NULL,sending_at=NULL WHERE batch_id=?", (now, batch))
+    return len(notes)
 
 
 def send_mail(subject: str, body: str, to: str) -> None:
     """Отправка через локальный sendmail-совместимый MTA."""
+    if os.getenv("SUBS_NOTIFY_TRANSPORT", "sendmail") != "sendmail":
+        from .notify import send_digest
+        send_digest(subject, body)
+        return
     msg = EmailMessage()
     msg["Subject"], msg["From"], msg["To"] = subject, os.environ.get("SUBS_CHECK_MAIL_FROM", MAIL_FROM), to
     msg.set_content(body)
-    subprocess.run(["/usr/sbin/sendmail", "-t", "-oi"], input=msg.as_bytes(), check=True, timeout=60)
+    subprocess.run(["/usr/sbin/sendmail", "-t", "-oi"], input=msg.as_bytes(), check=True, timeout=60,
+                   env={"PATH": "/usr/bin:/bin"})

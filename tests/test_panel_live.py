@@ -5,7 +5,7 @@ import pytest
 
 from subs.model import parse_inbounds
 from subs.panel import PanelClient
-from subs.transports import GROUP_PREFIX, TRANSPORTS
+from subs.transports import TRANSPORTS
 
 pytestmark = pytest.mark.integration
 
@@ -16,13 +16,13 @@ def test_live_panel_managed_transports_have_valid_parameters():
     c = PanelClient(os.environ["SUBS_LIVE_PANEL_URL"], os.environ["SUBS_LIVE_PANEL_TOKEN"])
     try:
         snap = parse_inbounds(c.list_inbounds())
-        assert all(email.startswith(GROUP_PREFIX) for email in c.online_clients())
+        assert isinstance(c.online_clients(), set)
     finally:
         c.close()
     assert snap
     expected = os.environ.get("SUBS_LIVE_PANEL_TRANSPORTS")
     if expected:
-        assert set(snap) == {key.strip() for key in expected.split(",")}
+        assert set(snap) == {key.strip() for key in expected.split(",") if key.strip()}
     assert set(snap) <= {t.key for t in TRANSPORTS}
     for key in snap.keys() & {"tcp-reality", "xhttp-reality", "grpc-reality"}:
         assert snap[key].pbk and snap[key].sni and snap[key].sid

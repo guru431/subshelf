@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Subshelf sync every 15min
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=15min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -53,7 +53,7 @@ def current(conn):
     return {r["server"]: dict(r) for r in conn.execute("SELECT * FROM traffic_current")}
 
 
-def test_refresh_uses_only_selected_managed_clients_once_per_server(registry):
+def test_refresh_includes_unlisted_managed_clients_once_per_server(registry):
     conn, group = registry
     db.create_group(conn, "other", "Другие", ["pl01"], ["ws"], "", START)
     calls = []
@@ -72,8 +72,10 @@ def test_refresh_uses_only_selected_managed_clients_once_per_server(registry):
                              (("GET", "inbounds/list"), ("POST", "clients/onlines"))]
     assert sorted(map(tuple, conn.execute(
         "SELECT slug, server, transport, online, up, down, last_online FROM traffic_current"))) == [
+        ("family", "de02", "tcp-tls", 0, 100, 200, 1735680000000),
         ("family", "de02", "ws", 1, 100, 200, 1735680000000),
         ("family", "pl01", "tcp-tls", 0, 100, 200, 1735680000000),
+        ("family", "pl01", "ws", 1, 100, 200, 1735680000000),
         ("other", "pl01", "ws", None, None, None, None)]
     assert db.get_server(conn, "pl01").snapshot is None
 
@@ -109,8 +111,9 @@ def test_missing_online_and_malformed_stats_are_independent(registry):
         rows[8]["clientStats"][0]["down"] = -1
         return rows
 
-    assert traffic.refresh(conn, panel_factory(respond), START) == 2
-    rows = current(conn)
+    assert traffic.refresh(conn, panel_factory(respond), START) == 3
+    rows = {r["server"]: r for r in conn.execute("SELECT * FROM traffic_current")
+            if (r["server"], r["transport"]) in group.pairs}
     assert rows["pl01"]["online"] is None and rows["pl01"]["down"] == 200
     assert rows["de02"]["online"] == 0 and rows["de02"]["up"] is None
 
@@ -140,7 +143,7 @@ def test_rotation_server_changes_and_slug_reuse_isolate_counters(registry):
     server = db.get_server(conn, "pl01")
     server.api_token = "new"
     db.upsert_server(conn, server)
-    assert list(current(conn)) == ["de02"]
+    assert set(current(conn)) == {"de02", "pl01"}
     db.rotate_group(conn, g.slug, revoked_at=SECOND)
     assert current(conn) == {}
     traffic.refresh(conn, panels, NEXT)
@@ -249,12 +252,12 @@ def test_cli_and_dashboard_share_private_samples(tmp_path, web_auth, monkeypatch
         monkeypatch.setattr(cli, "PanelClient", lambda url, token: factory(db.Server("pl01", url, token, "", "")))
         assert cli.main(["traffic"]) == 0
         assert not cfg.pub_dir.exists()
-        assert "1 онлайн · 2 КиБ" in client.get("/").text
+        assert "1 онлайн · 4 КиБ" in client.get("/").text
         assert len(calls) == 2
         reply = client.post("/traffic/refresh", data={"group": g.slug, "transport": "tcp-tls", "days": 1},
                             follow_redirects=False)
         assert reply.status_code == 303
-        assert reply.headers["Location"] == "/subs/traffic?group=family&transport=tcp-tls&days=1"
+        assert reply.headers["Location"] == "/subs/traffic?group=family&transport=tcp-tls&days=1&poll=0"
         view = client.get("/traffic?group=family&days=1")
         assert view.status_code == 200 and view.headers["Cache-Control"] == "no-store"
         assert "4 КиБ" in view.text and "2 КиБ" in view.text and "31.12.2024, 21:20" in view.text

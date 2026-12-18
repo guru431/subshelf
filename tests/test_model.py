@@ -37,7 +37,7 @@ def test_parse_collects_clients_by_email():
     e = client_email("family", "tcp-reality")
     snap = parse_inbounds(server_inbounds(
         {"tcp-reality": [(e, "u-1"), ("cl_old_VLESS-tcp-reality", "u-old")]}))
-    assert snap["tcp-reality"].clients == {e: "u-1", "cl_old_VLESS-tcp-reality": "u-old"}
+    assert snap["tcp-reality"].clients == {e: "u-1"}
 
 
 def test_parse_accepts_legacy_json_strings():  # Review Focus 1

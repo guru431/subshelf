@@ -49,6 +49,14 @@ class FakePanel:
             if cl is not None:
                 ib["settings"]["clients"] = [c for c in cl if c["email"] != email]
 
+    def enable_client(self, email, enabled):
+        for inbound in self.inbounds:
+            for c in inbound["settings"].get("clients", []):
+                if c["email"] == email:
+                    c["enable"] = enabled
+                    return
+        raise AssertionError("unknown client")
+
     def restart_xray(self):
         self.calls.append(("restart",))
 
@@ -94,6 +102,44 @@ def test_new_group_gets_clients_on_all_eight_inbounds_and_is_published(env):
     assert panels["se02"].calls == []
     assert len(lines(pub, g.token)) == 4
     assert rep.groups["fam"] == "published 4/4"
+
+
+def test_strict_isolated_group_pause_revoke_and_restart(env):
+    registry, panels, pub, sync = env
+    g = group(registry, servers=["pl01"])
+    sync()
+
+    def policy(paused):
+        db.set_policy(registry, "fam", db.get_group(registry, "fam").version, paused=paused, strict=True,
+                      isolated=True, userinfo=True, unpublish=lambda token: (pub / token).unlink(missing_ok=True))
+
+    def clients():
+        return [c for ib in panels["pl01"].inbounds for c in ib["settings"].get("clients", [])
+                if c["email"].startswith("cl_g-fam_")]
+
+    policy(False)
+    assert sync().groups["fam"] == "published 2/2"
+    ids = {c["id"] for c in clients()}
+    assert len(clients()) == len(ids) == 2 and g.uuid not in ids
+    assert {line.partition("@")[0].removeprefix("vless://") for line in lines(pub, g.token)} == ids
+    policy(True)
+    sync()
+    assert not (pub / g.token).exists() and all(not c["enable"] for c in clients())
+    policy(False)
+    db.set_group_enabled(registry, g.slug, True)
+    sync()
+    assert all(c["enable"] for c in clients()) and {c["id"] for c in clients()} == ids
+    db.rotate_group(registry, g.slug, revoked_at=T0)
+    operation = db.list_revocations(registry)[0]
+    assert {row[0] for row in registry.execute("SELECT uuid_hash FROM revoked_keys WHERE operation=?",
+                                              (operation.id,))} == {db.fingerprint(i) for i in ids}
+    sync()
+    assert not db.pending_revocations(registry)
+    db.request_restart(registry, operation.id)
+    sync()
+    assert ("restart",) in panels["pl01"].calls
+    assert registry.execute("SELECT restarted_at FROM revocation_servers WHERE revocation_id=?",
+                            (operation.id,)).fetchone()[0] == T0
 
 
 def test_second_sync_is_idempotent(env):
@@ -369,8 +415,8 @@ def test_two_groups_on_one_server_do_not_mix(env):  # Review Focus 3
     a = group(conn, slug="ga", servers=["pl01"], transports=["tcp-reality"])
     b = group(conn, slug="gb", servers=["pl01"], transports=["tcp-reality"])
     sync()
-    assert all(a.uuid in l and b.uuid not in l for l in lines(pub, a.token))
-    assert all(b.uuid in l and a.uuid not in l for l in lines(pub, b.token))
+    assert all(a.uuid in link and b.uuid not in link for link in lines(pub, a.token))
+    assert all(b.uuid in link and a.uuid not in link for link in lines(pub, b.token))
 
 
 def test_panel_error_on_one_server_does_not_stop_others(env):  # Review Focus 4
@@ -386,7 +432,7 @@ def test_panel_error_on_one_server_does_not_stop_others(env):  # Review Focus 4
 
 def test_disabled_server_is_excluded(env):  # Review Focus 5
     conn, panels, pub, sync = env
-    g = group(conn, transports=["tcp-reality"])
+    group(conn, transports=["tcp-reality"])
     s = db.get_server(conn, "de02")
     s.enabled = False
     db.upsert_server(conn, s)
@@ -582,7 +628,7 @@ def test_failed_restart_retries_and_uppercase_uuid_is_stable(env, monkeypatch):
     assert not db.panel_work(conn)
 
 
-def test_refresh_failure_invalidates_saved_snapshot_and_recovers(env, monkeypatch):
+def test_refresh_failure_removes_only_deleted_clients_and_recovers(env, monkeypatch):
     conn, panels, pub, sync = env
     g = group(conn, servers=["pl01"], transports=["ws"])
     sync()
@@ -596,7 +642,8 @@ def test_refresh_failure_invalidates_saved_snapshot_and_recovers(env, monkeypatc
         patch.setattr(panel, "list_inbounds", lambda: next(reads))
         report = sync()
     assert "перечитать" in report.servers["pl01"]
-    assert db.get_server(conn, "pl01").snapshot is None
+    snapshot = db.get_server(conn, "pl01").snapshot
+    assert snapshot and "cl_g-fam_" not in snapshot
     assert not (pub / g.token).exists()
     assert sync().groups[g.slug] == "published 1/1"
 
@@ -647,7 +694,7 @@ def test_cli_checks_owner_before_creating_database_and_reports_confirmation_fail
     from subs.config import from_env
 
     conn, panels, pub, _ = env
-    cfg = replace(from_env({"SUBS_HOME": str(tmp_path)}), db=tmp_path / "t.sqlite", public_base="https://192.0.2.10")
+    cfg = replace(from_env({"SUBS_HOME": str(tmp_path)}), db=tmp_path / "t.sqlite", public_base="https://subscriptions.example.edu")
     monkeypatch.setattr(cli.sys, "platform", "linux")
     cfg.lock.parent.mkdir()
     monkeypatch.setattr(cli, "from_env", lambda: cfg)
@@ -747,7 +794,7 @@ def test_verified_batch_and_offline_restore(env, tmp_path, monkeypatch, capsys):
         if key.startswith("SUBS_"):
             monkeypatch.delenv(key)
     monkeypatch.setenv("SUBS_HOME", str(tmp_path))
-    monkeypatch.setenv("SUBS_PUBLIC_BASE", "https://192.0.2.10")
+    monkeypatch.setenv("SUBS_PUBLIC_BASE", "https://subscriptions.example.edu")
     cfg = from_env()
     cfg.db.parent.mkdir(exist_ok=True)
     for slug in ("ok", "bad", "newone"):

@@ -208,15 +208,15 @@ def test_reach_unknown_across_multiple_channels(home, seed_args, monkeypatch):
 
 def test_core_choice_must_be_installed(home, capsys):
     home.cores_dir.mkdir()
-    (home.cores_dir / "xray-local").write_bytes(b"test")
-    (home.cores_dir / "xray-local").chmod(0o755)
-    (home.cores_dir / "xray-empty").touch()
-    assert cli.main(["check", "set", "check_core_xray", "empty"]) == 2
-    assert cli.main(["check", "set", "check_core_xray", "local"]) == 0
-    assert cli.main(["check", "set", "check_core_xray", "missing"]) == 2
-    assert "xray-local" in capsys.readouterr().err
+    (home.cores_dir / "xray-1.2.3").write_bytes(b"test")
+    (home.cores_dir / "xray-1.2.3").chmod(0o755)
+    (home.cores_dir / "xray-1.2.4").touch()
+    assert cli.main(["check", "set", "check_core_xray", "1.2.4"]) == 2
+    assert cli.main(["check", "set", "check_core_xray", "1.2.3"]) == 0
+    assert cli.main(["check", "set", "check_core_xray", "1.2.5"]) == 2
+    assert "xray-1.2.3" in capsys.readouterr().err
     with closing(sdb.connect(home.db)) as s:
-        assert settings.core_versions(s)["xray"] == "local"
+        assert settings.core_versions(s)["xray"] == "1.2.3"
 
 
 def test_bad_checks_registry_names_its_own_setting(home, capsys):

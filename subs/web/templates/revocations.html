@@ -3,6 +3,7 @@
 {% block heading %}Отзыв доступа{% endblock %}
 {% block description %}Состояние ссылки и старого ключа после удаления или перевыпуска группы.{% endblock %}
 {% block actions %}
+<p class="notice">После отзыва обновите резервную копию. Открытые сессии могут сохраняться до перезапуска Xray.</p>
 {% if local_sync and (pending_count or work) %}<form method="post" action="{{ P }}/revocations/retry"><button>Повторить общую синхронизацию</button></form>{% endif %}
 {% endblock %}
 {% block body %}
@@ -27,16 +28,20 @@
 <tr>
 <td><b>{{ op.title }}</b>{% if op.id in delivery %}
 {% set item = delivery[op.id] %}<p>Новая ссылка · {{ item.state }}</p>
-{% if item.delivered %}Передано {{ item.delivered }}
-{% elif item.state == "готово" %}<form method="post" action="{{ P }}/revocations/{{ op.id }}/delivered">
+{% if item.delivered %}Передано {{ moment(item.delivered) }}
+{% elif item.state == "готово" %}<form method="post" action="{{ P }}/revocations/{{ op.id }}/delivered" data-confirm="Подтвердить передачу новой ссылки?">
 <button name="version" value="{{ item.version }}">Передано</button></form>
 {% else %}Ожидает проверки выдачи{% endif %} <a href="{{ P }}/#group-{{ op.slug }}">К актуальной карточке</a>{% endif %} <code>{{ op.slug }}</code><div class="muted">Отпечаток ссылки <code>{{ op.token_hash[:12] }}</code></div></td>
-<td>{{ "Перевыпуск" if op.action == "rotate" else "Удаление" }}<div class="muted">{{ op.created_at }}{% if op.id in ages %} · {{ ages[op.id] }}{% endif %}</div></td>
-<td>{% if published_hashes is none %}Файлы ссылки не удалось проверить{% elif op.token_hash in published_hashes %}Файлы ссылки ещё на диске{% else %}Ссылка погашена <span class="muted">(файлы сняты)</span>{% endif %}</td>
+<td>{{ "Перевыпуск" if op.action == "rotate" else "Изоляция ключей" if op.action == "isolate" else "Отсоединение" if op.action == "detach" else "Удаление" }}<div class="muted">{{ moment(op.created_at) }}{% if op.id in ages %} · {{ ages[op.id] }}{% endif %}</div></td>
+<td>{% if op.action in ('detach','isolate') %}Ссылка группы сохранена{% elif published_hashes is none %}Файлы ссылки не удалось проверить{% elif op.token_hash in published_hashes %}Файлы ссылки ещё на диске{% else %}Ссылка погашена <span class="muted">(файлы сняты)</span>{% endif %}</td>
 <td>{% if op.servers %}Подтверждён отзыв на {{ confirmed }}/{{ op.servers|length }} узлах
 <ul>{% for server, (at, detail) in op.servers.items() %}
-<li><a href="{{ P }}/servers#server-{{ server }}">{{ server }}</a> · {% if at %}ключ отсутствовал при проверке {{ at }}{% else %}ожидается подтверждение{% if detail %} · {{ detail }}{% endif %}{% endif %}</li>
-{% endfor %}</ul>{% elif op.external %}Доступом к узлам управляет внешний провайдер.{% else %}Нет узлов для подтверждения.{% endif %}</td>
+<li><a href="{{ P }}/servers#server-{{ server }}">{{ server_titles.get(server, server) }}</a> · {% if detail.startswith("decommissioned:") %}Списан без проверки · {{ detail[15:] }}{% elif at %}ключ отсутствовал при проверке {{ moment(at) }}{% else %}ожидается подтверждение{% if detail %} · {{ detail }}{% endif %}{% endif %}</li>
+{% if restarts.get((op.id, server)) %}<li>Перезапуск Xray · {{ restarts[(op.id, server)] }}</li>{% endif %}
+{% endfor %}</ul>
+{% if op.id in restartable %}<form method="post" action="{{ P }}/revocations/{{ op.id }}/restart" data-confirm="Прервать все соединения на подтверждённых серверах?">
+<button>Перезапустить Xray</button></form>{% endif %}
+{% elif op.external %}Доступом к узлам управляет внешний провайдер.{% else %}Нет узлов для подтверждения.{% endif %}</td>
 </tr>
 {% endfor %}
 </table></div>

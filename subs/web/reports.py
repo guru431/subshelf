@@ -6,6 +6,7 @@ import re
 
 from ..checks.alerts import STAGE_RU, STATUS_RU
 from ..checks.cores import BY_CLIENT
+from ..transports import BY_KEY
 
 
 def stamp(value):
@@ -61,7 +62,7 @@ def job_report(c, job):
     lines = [f"Измерения {stamp(job['created_at'])} — {stamp(job['finished_at'])}"]
     channels, servers, profiles = {}, {}, set()
     for sample in samples(c, job["id"]):
-        ch, client, server, _ = sample["cell"]
+        ch, client, server, transport = sample["cell"]
         meta = sample["observation"]
         profile = (build_summary(meta.get("build", "")), serving_summary(meta.get("delivery", {})), meta.get("release"))
         if profile not in profiles:
@@ -70,7 +71,8 @@ def job_report(c, job):
         channel_id = channels.setdefault(ch, len(channels) + 1)
         server_id = servers.setdefault(server, len(servers) + 1)
         label = BY_CLIENT[client].label if client in BY_CLIENT else "—"
-        lines.append(f"{stamp(sample['at'])} · канал {channel_id} · сервер {server_id} · {label} · "
+        protocol = BY_KEY[transport].label if transport in BY_KEY else "—"
+        lines.append(f"{stamp(sample['at'])} · канал {channel_id} · сервер {server_id} · {protocol} · {label} · "
                      f"{STATUS_RU.get(sample['status'], '—')} · {STAGE_RU.get(sample['stage'], '—')} · "
                      f"{core_name(sample['core'])}")
     if job["totals"]:

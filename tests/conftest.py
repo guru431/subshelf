@@ -70,4 +70,4 @@ def web_auth(tmp_path):
     """Файл пароля дашборда (дешёвый хэш — тесты быстрые) и заголовок, с которым пускает приложение."""
     path = tmp_path / "web-auth"
     webauth.set_password(path, "admin", "pw", iterations=1000)
-    return path, basic("admin", "pw")
+    return path, {**basic("admin", "pw"), "Origin": "http://testserver"}

@@ -7,7 +7,7 @@
 {% for group, host in sources %}
 <article class="panel">
 <div class="toolbar"><h2><a href="{{ P }}/external/{{ group.slug }}">{{ group.title }}</a></h2>
-<span class="pill{{ ' off' if not group.enabled else '' }}">{{ 'Выключена' if not group.enabled else 'Импортирована' if group.imported_at else 'Ожидает импорта' }}</span></div>
+<span class="pill{{ ' off' if not group.enabled or not group.imported_at else '' }}">{{ 'Выключена' if not group.enabled else 'Импортирована' if group.imported_at else 'Ожидает импорта' }}</span></div>
 <div class="fact"><span>Источник</span><strong>{{ host }}</strong></div>
 <div class="fact"><span>Последний импорт</span>{{ moment(group.imported_at) }}</div>
 <div class="form-actions">

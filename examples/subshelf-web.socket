@@ -1,0 +1,13 @@
+[Unit]
+Description=Subshelf private dashboard socket
+
+[Socket]
+ListenStream=/run/subshelf/web.sock
+SocketUser=subshelf
+SocketGroup=subshelf
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -9,6 +9,10 @@ import re
 import secrets
 import socket
 import subprocess
+from functools import lru_cache
+
+from ..diagnostics import redact
+from .proc import child_env
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,6 +21,7 @@ from typing import Callable
 from ..model import snapshot_from_json
 from ..publish import write_atomic
 from ..transports import TRANSPORTS
+from .asn import local_networks, lookup_asn
 from .channels import curl_proxy_config, curl_route
 from .cores import BY_CLIENT, build_config
 from .proc import CoreNotReady, SubprocessExec, curl_config, ready_core
@@ -108,7 +113,7 @@ MIN_CONN_BYTES = 30 * 1024
 MAX_REQUESTS = 600
 # Контроль пути: то же, что у кандидата, но с именем, которое никто не режет и не держит Reality-inbound — SSLH
 # ведёт его в тот же Apache. Не прошёл — виноват путь до сервера, а не имена (свой домен сервера — другой vhost)
-CONTROL_NAME = "www.example.com"
+CONTROL_NAME = os.getenv("SUBS_CONTROL_NAME", "www.example.com").strip()
 SKIP_RC = {5, 6, 7, 97}         # прокси, имя, TCP до сервера — дело не в имени: ячейка «неполно»
 
 
@@ -141,7 +146,8 @@ def dpi_destination(name: str, ip: str, connect_to: bool) -> list[str]:
     # Для HTTP CONNECT адрес назначения должен увидеть прокси. SNI и Host остаются именем из URL.
     if connect_to:
         return ["--connect-to", f"{name}:443:{authority(ip, 443)}"]
-    return ["--resolve", f"{name}:443:{ip}"]
+    literal = f"[{ip}]" if ":" in ip else ip
+    return ["--resolve", f"{name}:443:{literal}"]
 
 
 def classify_handshake(rc: int, err: str, secs: float) -> NameResult | None:
@@ -252,9 +258,9 @@ def run_target(ex, spec, kind: str, address: str, names: list[str], reply_url: s
         core, port = ready_core(ex, "xray", lambda p: build_config(BY_CLIENT["happ"], spec, kind, address,
                                                                   p, user, password))
     except CoreNotReady as e:
-        return {n: NameResult("skipped", f"ядро не поднялось: {e}") for n in names}
+        return {n: NameResult("skipped", f"ядро не поднялось: {redact(e, spec.uuid, address, password)}") for n in names}
     except OSError as e:
-        return {n: NameResult("skipped", f"ядро не запустилось: {e}") for n in names}
+        return {n: NameResult("skipped", f"ядро не запустилось: {redact(e, spec.uuid, address, password)}") for n in names}
     try:
         proxy = curl_config({"proxy": f"socks5h://{user}:{password}@127.0.0.1:{port}"})   # пароль — не в argv
         rc, _, err, _ = ex.curl(["-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "15", reply_url],
@@ -273,14 +279,12 @@ def run_target(ex, spec, kind: str, address: str, names: list[str], reply_url: s
 
 def resolve_ipv4(host: str) -> str | None:
     try:
-        return socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+        return socket.getaddrinfo(host, 443, socket.AF_UNSPEC, socket.SOCK_STREAM)[0][4][0]
     except OSError:
         return None
 
 
 WHITELIST_URL = "https://raw.githubusercontent.com/hxehex/russia-mobile-internet-whitelist/main/whitelist.txt"
-_PRIVATE = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
-                                               "0.0.0.0/32")]
 
 
 @dataclass
@@ -326,7 +330,7 @@ def is_private(addr: str) -> bool:
         ip = ipaddress.ip_address(addr)
     except ValueError:
         return False
-    return any(ip in net for net in _PRIVATE)
+    return not ip.is_global or ip.is_multicast or ip.is_reserved
 
 
 def gather_info(names: list[str], servers, lookup: Lookup, ru_rule: bool, budget: float = 20.0,
@@ -340,6 +344,10 @@ def gather_info(names: list[str], servers, lookup: Lookup, ru_rule: bool, budget
     except Exception:
         wl = None
     info = {}
+    txt = lru_cache(maxsize=256)(lookup.txt)
+    networks = local_networks()
+    allowed = os.getenv("SUBS_NAME_ASNS", "AS13238").upper().split(",")
+    suffixes = tuple(os.getenv("SUBS_NAME_TLDS", ".ru").lower().split(","))
     for n in names:
         d = {"addr": "", "asn": "?", "as_name": "", "rpz": None, "used": used_by(n, servers),
              "whitelist": "?" if wl is None else whitelist_status(n, wl), "rule_ok": None}
@@ -350,37 +358,45 @@ def gather_info(names: list[str], servers, lookup: Lookup, ru_rule: bool, budget
         if addrs:
             d["addr"], d["rpz"] = addrs[0], any(is_private(a) for a in addrs)
         public = next((a for a in addrs if not is_private(a)), "")
-        if public and clock() < deadline:
+        if public and networks is not None:
+            d["asn"], d["as_name"] = lookup_asn(networks, public)
+        elif public and ipaddress.ip_address(public).version == 4 and clock() < deadline:
             try:
                 rev = ".".join(reversed(public.split(".")))
-                origin = parse_cymru_origin(next(iter(lookup.txt(f"{rev}.origin.asn.cymru.com")), ""))
+                origin = parse_cymru_origin(next(iter(txt(f"{rev}.origin.asn.cymru.com")), ""))
                 if origin:
                     d["asn"] = origin
                     if clock() < deadline:
-                        d["as_name"] = parse_cymru_name(next(iter(lookup.txt(f"{origin}.asn.cymru.com")), ""))
+                        d["as_name"] = parse_cymru_name(next(iter(txt(f"{origin}.asn.cymru.com")), ""))
             except Exception:
                 pass
         if ru_rule:
-            d["rule_ok"] = d["asn"] == "AS13238" and n.endswith(".ru")
+            d["rule_ok"] = (None if d["asn"] == "?" else d["asn"] in allowed) if n.endswith(suffixes) else False
         info[n] = d
     return info
 
 
 def dig(qtype: str, name: str) -> list[str]:
-    r = subprocess.run(["dig", "+short", "+time=2", "+tries=1", "@127.0.0.1", qtype, name],
-                       capture_output=True, text=True, timeout=6)
+    r = subprocess.run(["/usr/bin/dig", "+short", "+time=2", "+tries=1", "@" + os.getenv("SUBS_RESOLVER", "127.0.0.1"), qtype, name],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=6, env=child_env())
     return [ln.strip() for ln in r.stdout.splitlines() if ln.strip() and not ln.startswith(";")]
 
 
 def load_whitelist(cache: Path, curl, now_ts: float, max_age: float = 86400.0) -> set[str]:
     """Кэш на сутки; не скачался — прежний кэш, и следующая попытка тоже через сутки (иначе каждая форма ждала бы
     недоступный GitHub); нет и кэша — OSError (сведение «?»)."""
+    failed = cache.with_suffix(".failed")
+    if not cache.exists() and failed.exists() and now_ts - failed.stat().st_mtime < 300:
+        raise OSError("Белый список временно недоступен")
     if not cache.exists() or now_ts - cache.stat().st_mtime >= max_age:
-        rc, out, _, _ = curl(["-sS", "--fail", "--max-time", "8", WHITELIST_URL], 12)
+        rc, out, _, _ = curl(["-sS", "--fail", "--max-time", "8", os.getenv("SUBS_WHITELIST_URL", WHITELIST_URL)], 12)
         if rc == 0 and out.strip():
             write_atomic(cache, out)        # обрыв записи не оставит обрезанный список кэшем на сутки
         elif cache.exists():
             os.utime(cache, (now_ts, now_ts))
+        else:
+            write_atomic(failed, "")
+            os.utime(failed, (now_ts, now_ts))
     return {ln.strip().lower() for ln in cache.read_text(encoding="utf-8").splitlines()
             if ln.strip() and not ln.lstrip().startswith("#")}
 

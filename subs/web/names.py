@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
-from contextlib import closing
+import secrets
+from threading import Lock
+from .registry import RegistryId, connections
 
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse
@@ -45,7 +47,7 @@ def summary_rows(t, cells, titles: dict[str, str]) -> list[dict]:
     return rows
 
 
-def matrices(t, cells, chans) -> tuple[list[dict], list[dict]]:
+def matrices(t, cells) -> tuple[list[dict], list[dict]]:
     """Столбцы «цель через сервер» + каналы теста; по каждому имени — строки серверов."""
     info = json.loads(t["info"])
     by = {(x["part"], x["channel"], x["server"], x["name"]): x for x in cells}
@@ -80,11 +82,9 @@ def list_row(t) -> dict:
 
 
 def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
-    def cconn():
-        return closing(cdb.connect(cfg.checks_db))
-
-    def sconn():
-        return closing(sdb.connect(cfg.db))
+    sconn, cconn = connections(cfg)
+    drafts = {}
+    draft_lock = Lock()
 
     def group_servers(s) -> list[sdb.Server]:
         """Серверы выбранной группы проверок в её порядке."""
@@ -98,13 +98,13 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
                                            [(x.name, x.revision) for x in group_servers(s)], sorted(jobs.versions(s).items()),
                                            [(ch.name, ch.generation) for ch in chans]]))
 
-    def form(request: Request, c, s, error="", names_text="", scope="ru", picked=None):
+    def form(request: Request, c, s, error="", names_text="", scope="ru", picked=None, direct=None, added=False):
         servers = group_servers(s)
         chans = cdb.list_channels(c, enabled_only=True)
         if picked is None:
             picked = names.scope_servers(servers, scope if scope in names.SCOPES else "ru")
         # без автообновления: оно стирало бы имена, которые набирают, пока идёт прошлый тест
-        return page(request, "names.html", error=error, names_text=names_text, scope=scope, servers=servers,
+        return page(request, "names.html", 400 if error else 200, direct=direct or {}, added=added, error=error, names_text=names_text, scope=scope, servers=servers,
                     picked=set(picked), selection=selection(s, chans), chans=chans, cost=names.pair_cost(chans), scope_ru=SCOPE_RU,
                     needs_direct=names.direct_channel(chans) is None,
                     tests=[list_row(t) for t in cdb.list_name_tests(c)])
@@ -119,12 +119,13 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
         all_servers = sdb.list_servers(s)
         country = {x.name: x.country.upper() for x in all_servers}
         info = names.gather_info(lst, all_servers, lookup, ru_rule=all(country.get(p) == "RU" for p in picked))
-        if expected != selection(s, chans):
-            raise ValueError("Цель изменилась. Пересчитайте проверку.")
-        cdb.purge_name_tests(c)
-        return cdb.create_name_test(c, lst, picked, scope, info, planned, now(), selection=expected,
-                                    revisions={x.name: x.revision for x in all_servers},
-                                    routes={ch.name: ch.generation for ch in chans})
+        with sdb.write_transaction(s):
+            if expected != selection(s, chans):
+                raise ValueError("Цель изменилась. Пересчитайте проверку.")
+            cdb.purge_name_tests(c)
+            return cdb.create_name_test(c, lst, picked, scope, info, planned, now(), selection=expected,
+                                        revisions={x.name: x.revision for x in all_servers},
+                                        routes={ch.name: ch.generation for ch in chans})
 
     @app.post("/checks/names/direct")
     def direct(request: Request, names_text: str = Form(""), scope: str = Form("ru"),
@@ -133,12 +134,21 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
             try:
                 add_direct(c, title, name, expect)
             except ValueError as error:
-                return form(request, c, s, str(error), names_text, scope, server)
-            return form(request, c, s, names_text=names_text, scope=scope, picked=server)
+                return form(request, c, s, str(error), names_text, scope, server, dict(name=name, title=title, expect=expect))
+        key = secrets.token_urlsafe(24)
+        with draft_lock:
+            if len(drafts) >= 64:
+                drafts.pop(next(iter(drafts)))
+            drafts[key] = (request.state.actor, names_text, scope, server)
+        return back(f"checks/names?draft={key}")
 
     @app.get("/checks/names", response_class=HTMLResponse)
-    def names_page(request: Request):
+    def names_page(request: Request, draft: str = ""):
+        with draft_lock:
+            previous = drafts.pop(draft, None)
         with cconn() as c, sconn() as s:
+            if previous and previous[0] == request.state.actor:
+                return form(request, c, s, names_text=previous[1], scope=previous[2], picked=previous[3], added=True)
             return form(request, c, s)
 
     @app.post("/checks/names", response_class=HTMLResponse)
@@ -162,8 +172,8 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
         return base, base.get("kept", []) + fresh
 
     @app.post("/checks/names/{test_id}/missing")
-    def repeat_missing(test_id: int, plan: str = Form(...)):
-        with cconn() as c, sconn() as s:
+    def repeat_missing(test_id: RegistryId, plan: str = Form(...)):
+        with sconn() as s, sdb.write_transaction(s), cconn() as c:
             t = cdb.name_test(c, test_id)
             channels = cdb.list_channels(c, True)
             if not t or not t["finished_at"] or t["selection"] != plan or plan != selection(s, channels):
@@ -183,7 +193,7 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
         return back(f"checks/names/{tid}")
 
     @app.get("/checks/names/{test_id}", response_class=HTMLResponse)
-    def name_test_page(request: Request, test_id: int):
+    def name_test_page(request: Request, test_id: RegistryId):
         with cconn() as c, sconn() as s:
             t = cdb.name_test(c, test_id)
             if t is None:
@@ -198,7 +208,7 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
         skips = [x for x in fresh if x["status"] == "skipped"]
         mobile = {ch.name for ch in chans if ch.klass == "mobile"}
         mb = round(sum(x["channel"] in mobile for x in skips) * names.DPI_MB, 2)
-        columns, mats = matrices(t, cells, chans)
+        columns, mats = matrices(t, cells)
         summary = summary_rows(t, cells, {x["channel"]: x["channel_title"] or x["channel"] for x in cells})
         bad = {r["name"] for r in summary if r["kind"] == "bad"}
         for m in mats:
@@ -208,8 +218,14 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
                     base=base, skips=skips, mb=mb, comparable=comparable, fresh=fresh,
                     total=len(fresh), running=bool(fresh) and t["finished_at"] is None, scope_ru=SCOPE_RU)
 
+    @app.post("/checks/names/{test_id}/cancel")
+    def cancel_names(test_id: RegistryId):
+        with cconn() as c:
+            cdb.cancel_name_test(c, test_id, now())
+        return back(f"checks/names/{test_id}")
+
     @app.post("/checks/names/{test_id}/repeat")
-    def name_test_repeat(request: Request, test_id: int, confirm: str = Form("")):
+    def name_test_repeat(request: Request, test_id: RegistryId):
         with cconn() as c, sconn() as s:
             t = cdb.name_test(c, test_id)
             if t is None:
@@ -218,7 +234,7 @@ def register(app: FastAPI, cfg, page, back, now, lookup: names.Lookup) -> None:
             picked = [srv.name for srv in group_servers(s) if srv.name in tested]
             lst = json.loads(t["names"])
             excluded = sorted(set(tested) - set(picked))
-            if excluded and not confirm:
+            if excluded:
                 return form(request, c, s, "Исключены недоступные серверы: " + ", ".join(excluded)
                             + ". Проверьте обновлённую оценку перед запуском.", "\n".join(lst), t["scope"], picked)
             try:

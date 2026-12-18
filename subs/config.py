@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 import os
 import re
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ class Config:
     cores_dir: Path = DEFAULT_HOME / "data" / "cores"
     web_auth: Path = DEFAULT_HOME / "data" / "web-auth"
     export_dir: Path = DEFAULT_HOME / "data" / "export"
+    web_sessions: bool = False
 
 
 def from_env(env=None) -> Config:
@@ -33,7 +35,8 @@ def from_env(env=None) -> Config:
         db=Path(env.get("SUBS_DB", home / "data" / "subs.sqlite")),
         pub_dir=Path(env.get("SUBS_PUB_DIR", home / "pub")),
         public_base=env.get("SUBS_PUBLIC_BASE", DEFAULT_PUBLIC_BASE).rstrip("/"),
-        root_path=env.get("SUBS_ROOT_PATH", "").rstrip("/"),
+        root_path=("/" + env.get("SUBS_ROOT_PATH", "").strip("/")).rstrip("/"),
+        web_sessions=env.get("SUBS_WEB_SESSIONS", "0") == "1",
         lock=Path(env.get("SUBS_LOCK", home / "data" / "sync.lock")),
         log=Path(env.get("SUBS_LOG", home / "data" / "sync.log")),
         checks_db=Path(env.get("SUBS_CHECKS_DB", home / "data" / "checks.sqlite")),
@@ -51,11 +54,22 @@ def read_inventory(path: Path) -> list[dict]:
     return items
 
 
+def public_host(host):
+    host = host.rstrip(".").lower()
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return bool(host and "." in host and not host.endswith((".localhost", ".local", ".internal"))
+                    and not re.fullmatch(r"[0-9.]+", host))
+    check = getattr(ip, "ipv4_mapped", None) or ip
+    return check.is_global and not check.is_multicast and not check.is_reserved and not getattr(check, "is_site_local", False)
+
+
 def public_base_error(value: str) -> str:
     try:
         url = urlsplit(value)
         host = (url.hostname or "").rstrip(".")
-        if (url.scheme == "https" and host and "." in host and url.port != 0
+        if (url.scheme == "https" and public_host(host) and url.port != 0
                 and url.username is None and not re.search(r'[\s\\?#]', value)
                 and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
                         for label in host.split("."))

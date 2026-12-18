@@ -36,7 +36,7 @@ class Ex:
     """curl исполнителя: выход канала и файл подписки. Стадии ячеек идут через подставной runner."""
     def __init__(self, sub=None, egress=None):
         self.sub = sub
-        self.egress = egress or {"direct": ("198.51.100.17", "AS42610 NCNet"),
+        self.egress = egress or {"direct": ("198.51.100.17", "AS64498 NCNet"),
                                  "socks": ("198.51.100.151", "AS64496 MTS PJSC")}
 
     def curl(self, args, timeout, stdin=""):
@@ -122,7 +122,7 @@ def make(env, ex, runner, probe=None, sleeps=None, letters=None, started=None, n
                   cell_runner=runner, **extra)
 
 
-def test_worker_retries_after_failed_tick(env, monkeypatch, capsys):
+def test_worker_retries_after_failed_tick(env, monkeypatch, caplog):
     worker = make(env, Ex(), Runner())
     calls = []
 
@@ -136,7 +136,7 @@ def test_worker_retries_after_failed_tick(env, monkeypatch, capsys):
     with pytest.raises(KeyboardInterrupt):
         worker.run_forever()
     assert calls == ["tick", "tick"]
-    assert "database is locked" in capsys.readouterr().err
+    assert "database is locked" in caplog.text
 
 
 def test_run_channel_checks_every_cell_in_order(env):
@@ -219,10 +219,27 @@ def test_freeze_also_holds_other_queued_cells_of_that_server(env):
     assert runner.calls[-1][:2] == ("pl01", "ws")
 
 
+def test_lost_proxy_stops_current_server_and_rest_of_batch(env):
+    _, total = enqueue(env, channels=["mts"])
+    assert total > 2
+    ex = Ex(body(["pl01", "uk01"]))
+    calls = []
+
+    def lost(*args):
+        calls.append(args)
+        ex.egress.clear()
+        return Stage(False, 0.1, "proxy offline", "proxy")
+
+    make(env, ex, Runner(), probe=lost).run_channel("mts")
+    results = env.checks().execute("SELECT status,stage FROM results").fetchall()
+    assert 0 < len(calls) <= 2 and len(results) == total
+    assert {tuple(row) for row in results} == {("skipped", "channel")}
+
+
 def test_wrong_egress_skips_channel(env):
     enqueue(env, channels=["mts"])
     runner = Runner()
-    make(env, Ex(sub=body(["pl01"]), egress={"socks": ("198.51.100.17", "AS42610 NCNet")}), runner).run_channel("mts")
+    make(env, Ex(sub=body(["pl01"]), egress={"socks": ("198.51.100.17", "AS64498 NCNet")}), runner).run_channel("mts")
     c = env.checks()
     assert runner.calls == [] and cdb.states(c) == {}
     run = cdb.last_channel_runs(c)["mts"]
@@ -476,7 +493,10 @@ def test_stamp_written_after_each_batch(env):
                 enqueue(env, channels=["home"], servers=["uk01"], clients=["happ"])
             seen.append((env.status / "checks-wired.stamp").exists())
             return super().__call__(ex, probe, client, spec, kind, address)
-    make(env, Ex(sub=body(["pl01", "uk01"])), R()).run_channel("home")
+    worker = make(env, Ex(sub=body(["pl01", "uk01"])), R())
+    worker.run_channel("home")
+    assert not any(seen)
+    worker.run_channel("home")
     assert seen[0] is False and seen[-1] is True        # метка для Zabbix — после каждого пакета
 
 
@@ -517,46 +537,49 @@ class Target:
 
 def test_name_cells_after_regular_and_outside_matrix(env):
     enqueue(env, channels=["home"], servers=["pl01"], clients=["happ"])
-    tid = name_test(env, ["a.ru", "b.ru"], ["pl01"])
+    tid = name_test(env, ["a.example.org", "b.example.org"], ["pl01"])
     runner, dpi, target = Runner(), Dpi(), Target()
-    make(env, Ex(sub=body(["pl01", "uk01"])), runner, dpi_runner=dpi, target_runner=target,
-         resolve=lambda host: "1.2.3.4").run_channel("home")
+    worker = make(env, Ex(sub=body(["pl01", "uk01"])), runner, dpi_runner=dpi, target_runner=target,
+                  resolve=lambda host: "192.0.2.43")
+    worker.run_channel("home")
+    assert not dpi.calls
+    worker.run_channel("home")
     c = env.checks()
     assert len(runner.calls) == len(TRS) and len(dpi.calls) == 3              # обычные — раньше
-    assert target.calls == [("vtt.pl01.nodes.example.org", "direct", ["a.ru", "b.ru"])]  # tcp-tls работает — он и взят
-    assert dpi.calls[:2] == [("direct", "", nm.CONTROL_NAME, "1.2.3.4"), ("direct", "", "a.ru", "1.2.3.4")]
+    assert target.calls == [("vtt.pl01.nodes.example.org", "direct", ["a.example.org", "b.example.org"])]  # tcp-tls работает — он и взят
+    assert dpi.calls[:2] == [("direct", "", nm.CONTROL_NAME, "192.0.2.43"), ("direct", "", "a.example.org", "192.0.2.43")]
     rows = cdb.name_cells(c, tid)
     assert {(r["part"], r["status"]) for r in rows} == {("target", "ok"), ("dpi", "ok")}
     assert "(через tcp-tls)" in next(r for r in rows if r["part"] == "target")["detail"]
     assert len(cdb.states(c)) == len(TRS)                                      # матрица — только обычные ячейки
     assert c.execute("SELECT COUNT(*) FROM results").fetchone()[0] == len(TRS)
-    assert not [n for n in cdb.pending_notes(c) if "a.ru" in n.text]
+    assert not [n for n in cdb.pending_notes(c) if "a.example.org" in n.text]
 
 
 def test_name_freeze_pauses_pair_and_defers_rest(env):
-    tid = name_test(env, ["a.ru", "b.ru"], ["pl01", "uk01"])
+    tid = name_test(env, ["a.example.org", "b.example.org"], ["pl01", "uk01"])
     clock = {"now": T0}
-    w = make(env, Ex(sub=body(["pl01", "uk01"])), Runner(), dpi_runner=Dpi({"a.ru": NameResult("frozen", "x")}),
-             target_runner=Target(), resolve=lambda host: "1.2.3.4", now=lambda: clock["now"])
+    w = make(env, Ex(sub=body(["pl01", "uk01"])), Runner(), dpi_runner=Dpi({"a.example.org": NameResult("frozen", "x")}),
+             target_runner=Target(), resolve=lambda host: "192.0.2.43", now=lambda: clock["now"])
     w.run_channel("home")                         # пакет pl01; после него поток отдаёт слот
     w.run_channel("home")                         # пакет uk01
     c = env.checks()
     left = {(r["server"], r["name"]) for r in cdb.name_cells(c, tid) if r["state"] == "queued"}
-    assert left == {("pl01", "b.ru"), ("uk01", "b.ru")}
+    assert left == {("pl01", "b.example.org"), ("uk01", "b.example.org")}
     assert cdb.channels_with_work(c, T0) == []
     assert cdb.channels_with_work(c, at(COOLDOWN / 60 + 1)) == ["home"]
 
 
 def test_name_cells_skipped_on_wrong_egress(env):
-    tid = name_test(env, ["a.ru"], ["pl01"], channels=("mts",))
-    ex = Ex(sub=body(["pl01"]), egress={"socks": ("192.0.2.1", "AS13335 Cloudflare")})
+    tid = name_test(env, ["a.example.org"], ["pl01"], channels=("mts",))
+    ex = Ex(sub=body(["pl01"]), egress={"socks": ("192.0.2.1", "AS64502 Cloudflare")})
     make(env, ex, Runner(), dpi_runner=Dpi(), target_runner=Target(), sleeps=[]).run_channel("mts")
     row = cdb.name_cells(env.checks(), tid)[0]
     assert row["status"] == "skipped" and row["detail"].startswith("канал:")
 
 
 def test_unresolved_server_and_missing_link_are_skipped(env):
-    tid = name_test(env, ["a.ru"], ["uk01"])
+    tid = name_test(env, ["a.example.org"], ["uk01"])
     dpi, target = Dpi(), Target()
     make(env, Ex(sub=body(["pl01"])), Runner(), dpi_runner=dpi, target_runner=target,
          resolve=lambda host: None).run_channel("home")
@@ -567,8 +590,9 @@ def test_unresolved_server_and_missing_link_are_skipped(env):
 
 
 def test_tick_closes_finished_name_tests(env):
-    tid = name_test(env, ["a.ru"], ["pl01"])
+    tid = name_test(env, ["a.example.org"], ["pl01"])
     c = env.checks()
+    cdb.take_name_cells(c, "home")
     for r in cdb.name_cells(c, tid):
         cdb.finish_name_cell(c, r["id"], "ok", "", {}, T0)
     make(env, Ex(), Runner(), started=[]).tick()
@@ -576,10 +600,10 @@ def test_tick_closes_finished_name_tests(env):
 
 
 def test_failed_path_control_skips_dpi_instead_of_blaming_names(env):
-    tid = name_test(env, ["a.ru"], ["pl01"])
+    tid = name_test(env, ["a.example.org"], ["pl01"])
     dpi, sleeps = Dpi({nm.CONTROL_NAME: NameResult("blocked", "таймаут")}), []
     make(env, Ex(sub=body(["pl01"])), Runner(), dpi_runner=dpi, target_runner=Target(),
-         resolve=lambda host: "1.2.3.4", sleeps=sleeps).run_channel("home")
+         resolve=lambda host: "192.0.2.43", sleeps=sleeps).run_channel("home")
     rows = {r["part"]: r for r in cdb.name_cells(env.checks(), tid)}
     assert [x[2] for x in dpi.calls] == [nm.CONTROL_NAME, nm.CONTROL_NAME] and sleeps == [30.0]
     assert rows["dpi"]["status"] == "skipped" and "контроль пути" in rows["dpi"]["detail"]
@@ -587,9 +611,9 @@ def test_failed_path_control_skips_dpi_instead_of_blaming_names(env):
 
 
 def test_names_batch_yields_channel_slot(env):
-    tid = name_test(env, ["a.ru"], ["pl01", "uk01"])
+    tid = name_test(env, ["a.example.org"], ["pl01", "uk01"])
     make(env, Ex(sub=body(["pl01", "uk01"])), Runner(), dpi_runner=Dpi(), target_runner=Target(),
-         resolve=lambda host: "1.2.3.4").run_channel("home")
+         resolve=lambda host: "192.0.2.43").run_channel("home")
     left = {r["server"] for r in cdb.name_cells(env.checks(), tid) if r["state"] == "queued"}
     assert left == {"uk01"}                       # поток отдал слот: остальное — со следующего tick
 

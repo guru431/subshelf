@@ -1,6 +1,6 @@
 """Калибровка проверки против реального клиента: ClientHello из захвата на сервере.
 
-  python -m subs.checks.calibrate traffic --link 'vless://…' --client happ --core-bin PATH [--count 6]
+  python -m subs.checks.calibrate traffic --link-stdin --client happ --core-bin PATH [--count 6]
   python -m subs.checks.calibrate analyze capture.pcap [--sni vtt.node.example.org --sni tcp.example.org]
 
 traffic — несколько новых соединений через ядро проверки (канал «Дом»); analyze — таблица ClientHello
@@ -14,6 +14,7 @@ import hashlib
 import secrets
 import socket
 import struct
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -32,6 +33,7 @@ class Hello:
     groups: list[int]
     ja3: str
     ja3n: str
+    alpn: list[str]
 
     @property
     def ja3n_md5(self) -> str:
@@ -39,6 +41,8 @@ class Hello:
 
 
 def _packets(blob: bytes):
+    if len(blob) < 24:
+        raise ValueError("Неполный заголовок pcap")
     magic = blob[:4]
     if magic in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1"):
         e = "<"
@@ -56,18 +60,23 @@ def _packets(blob: bytes):
         sec, frac, incl, _ = struct.unpack(e + "IIII", blob[off:off + 16])
         frame = blob[off + 16:off + 16 + incl]
         off += 16 + incl
-        if frame[et:et + 2] != b"\x08\x00":
+        kind, offset = int.from_bytes(frame[et:et + 2], "big"), hdr
+        while kind in (0x8100, 0x88A8):
+            kind = int.from_bytes(frame[offset + 2:offset + 4], "big")
+            offset += 4
+        ip = frame[offset:]
+        if kind == 0x0800 and len(ip) >= 20 and ip[9] == 6:
+            tcp = ip[(ip[0] & 15) * 4:int.from_bytes(ip[2:4], "big")]
+            src, dst = socket.inet_ntoa(ip[12:16]), ip[16:20]
+        elif kind == 0x86DD and len(ip) >= 40 and ip[6] == 6:
+            tcp = ip[40:40 + int.from_bytes(ip[4:6], "big")]
+            src, dst = socket.inet_ntop(socket.AF_INET6, ip[8:24]), ip[24:40]
+        else:
             continue
-        ip = frame[hdr:]
-        if len(ip) < 20 or ip[9] != 6:
+        if len(tcp) < 20 or tcp[12] >> 4 < 5:
             continue
-        ihl = (ip[0] & 0x0F) * 4
-        tcp = ip[ihl:int.from_bytes(ip[2:4], "big")]
-        if len(tcp) < 20:
-            continue
-        doff = (tcp[12] >> 4) * 4
-        yield (sec + frac / (1e9 if nano else 1e6), socket.inet_ntoa(ip[12:16]),
-               int.from_bytes(tcp[0:2], "big"), int.from_bytes(tcp[2:4], "big"), tcp[doff:])
+        sport, dport, seq = struct.unpack("!HHI", tcp[:8])
+        yield sec + frac / (1e9 if nano else 1e6), src, dst, sport, dport, seq, tcp[(tcp[12] >> 4) * 4:]
 
 
 def _ja3(version, ciphers, exts, groups, formats, sort_ext=False) -> str:
@@ -93,7 +102,9 @@ def parse_client_hello(rec: bytes) -> dict | None:
         p += 1 + body[p]
         end = p + 2 + int.from_bytes(body[p:p + 2], "big")
         p += 2
-        exts, groups, formats, sni = [], [], [], ""
+        if end > len(body):
+            return None
+        exts, groups, formats, sni, alpn = [], [], [], "", []
         while p + 4 <= end:
             t = int.from_bytes(body[p:p + 2], "big")
             ln = int.from_bytes(body[p + 2:p + 4], "big")
@@ -105,37 +116,49 @@ def parse_client_hello(rec: bytes) -> dict | None:
             elif t == 10 and len(data) >= 2:
                 size = int.from_bytes(data[:2], "big")
                 groups = [int.from_bytes(data[i:i + 2], "big") for i in range(2, 2 + size, 2)]
+            elif t == 16:
+                pos = 2
+                while pos < len(data):
+                    size = data[pos]
+                    pos += 1
+                    if pos + size > len(data):
+                        return None
+                    alpn.append(data[pos:pos + size].decode("ascii", "replace"))
+                    pos += size
             elif t == 11 and data:
                 formats = list(data[1:1 + data[0]])
     except IndexError:
         return None
-    return {"length": 5 + len(body), "sni": sni, "groups": [g for g in groups if g not in GREASE],
+    return {"length": 5 + len(body), "sni": sni, "alpn": alpn, "groups": [g for g in groups if g not in GREASE],
             "ja3": _ja3(version, ciphers, exts, groups, formats),
             "ja3n": _ja3(version, ciphers, exts, groups, formats, sort_ext=True)}
 
 
 def client_hellos(blob: bytes, port: int = 443) -> list[Hello]:
-    streams: dict[tuple[str, int], tuple[float, bytearray]] = {}
-    done: set[tuple[str, int]] = set()
-    out: list[Hello] = []
-    for at, src, sport, dport, payload in _packets(blob):
-        key = (src, sport)
-        if dport != port or not payload or key in done:
+    streams = {}
+    for at, src, dst, sport, dport, seq, payload in _packets(blob):
+        if dport != port or not payload:
             continue
-        if key not in streams:
-            if payload[0] != 0x16:
-                done.add(key)
-                continue
-            streams[key] = (at, bytearray())
-        start, buf = streams[key]
-        buf += payload
-        if len(buf) >= 5 and len(buf) >= 5 + int.from_bytes(buf[3:5], "big"):
-            done.add(key)
-            del streams[key]
-            h = parse_client_hello(bytes(buf))
-            if h:
-                out.append(Hello(start, src, sport, **h))
-    return out
+        segments = streams.setdefault((src, dst, sport), {})
+        if len(segments) < 256 and len(payload) > len(segments.get(seq, (0, b""))[1]):
+            segments[seq] = (at, payload)
+    out = []
+    for (src, _, sport), segments in streams.items():
+        buf = bytearray()
+        next_seq = 0
+        for seq, (at, payload) in sorted(segments.items()):
+            if not buf or seq > next_seq:
+                if payload[0] != 22:
+                    continue
+                start, next_seq, buf = at, seq, bytearray()
+            buf += payload[next_seq - seq:]
+            next_seq = max(next_seq, seq + len(payload))
+            if len(buf) >= 5 and len(buf) >= 5 + int.from_bytes(buf[3:5], "big"):
+                hello = parse_client_hello(bytes(buf))
+                if hello:
+                    out.append(Hello(start, src, sport, **hello))
+                break
+    return sorted(out, key=lambda h: h.at)
 
 
 def traffic(link: str, client_key: str, core_bin: str, count: int, url: str) -> int:
@@ -174,10 +197,10 @@ def traffic(link: str, client_key: str, core_bin: str, count: int, url: str) -> 
 
 def analyze(path: str, snis: list[str]) -> int:
     hellos = [h for h in client_hellos(Path(path).read_bytes()) if not snis or h.sni in snis]
-    print(f"{'время':8} {'источник':21} {'длина':>5}  {'SNI':28} {'JA3n md5':12}  группы")
+    print(f"{'время':8} {'источник':21} {'длина':>5}  {'SNI':28} {'JA3n md5':12}  группы  ALPN")
     for h in hellos:
         print(f"{datetime.fromtimestamp(h.at):%H:%M:%S} {h.src + ':' + str(h.sport):21} {h.length:5}  "
-              f"{h.sni:28} {h.ja3n_md5[:12]}  {','.join(map(hex, h.groups))}")
+              f"{h.sni:28} {h.ja3n_md5[:12]}  {','.join(map(hex, h.groups))}  {','.join(h.alpn)}")
     return 0
 
 
@@ -185,7 +208,10 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m subs.checks.calibrate")
     sub = ap.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser("traffic", help="соединения через ядро проверки по прямому каналу")
-    t.add_argument("--link", required=True)
+    link = t.add_mutually_exclusive_group(required=True)
+    link.add_argument("--link", help="Для закрытых ссылок используйте --link-stdin")
+    link.add_argument("--link-stdin", action="store_true")
+    link.add_argument("--link-file", type=Path)
     t.add_argument("--client", choices=("happ", "nekobox"), required=True)
     t.add_argument("--core-bin", required=True)
     t.add_argument("--count", type=int, default=6)
@@ -195,6 +221,10 @@ def main(argv=None) -> int:
     a.add_argument("--sni", action="append", default=[])
     args = ap.parse_args(argv)
     if args.cmd == "traffic":
+        if args.link_stdin:
+            args.link = sys.stdin.readline().strip()
+        elif args.link_file:
+            args.link = args.link_file.read_text(encoding="utf-8").strip()
         return traffic(args.link, args.client, args.core_bin, args.count, args.url)
     return analyze(args.pcap, args.sni)
 

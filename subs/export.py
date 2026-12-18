@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import shutil
 import re
 from hashlib import sha256
 from pathlib import Path
@@ -61,7 +62,7 @@ def qr_png(data: str) -> bytes:
     return buf.getvalue()
 
 
-def export_groups(out: Path, groups: list[tuple[str, str, str]], public_base: str, *, owner="") -> None:
+def export_groups(out: Path, groups: list[tuple[str, str, str]], public_base: str, *, owner="", images=None) -> None:
     """groups — (slug, название, токен) раздаваемых групп."""
     recover_export(out)
     files: dict[str, bytes | None] = {}
@@ -71,7 +72,7 @@ def export_groups(out: Path, groups: list[tuple[str, str, str]], public_base: st
             raise ValueError("Недопустимый или повторный идентификатор группы при экспорте")
         title = " ".join(title.splitlines()).replace("\t", " ")
         url = f"{public_base}/{token}"
-        png = qr_png(url)
+        png = images[slug] if images is not None else qr_png(url)
         files[f"{slug}.png"] = png
         files[f"{slug}.txt"] = f"{title}\n{url}\n".encode()
         index.append(f"{slug}\t{title}\t{url}\t{sha256(png).hexdigest()}")
@@ -141,10 +142,16 @@ def delivery_batch(cfg, conn, batch):
         if state == "готово":
             profile = conn.execute("SELECT title FROM release_profiles WHERE slug=?", (g.slug,)).fetchone()
             ready.append((g.slug, profile[0] if profile else g.title, g.token))
-    if batch:
+    if batch is not None:
+        if public_base_error(cfg.public_base):
+            raise ValueError(public_base_error(cfg.public_base))
         if not SLUG_RE.fullmatch(batch):
             raise ValueError("Укажите новое имя пакета из 2–20 строчных латинских букв, цифр или дефисов")
         dest = export_path(cfg) / batch
         dest.mkdir(mode=0o700, parents=True, exist_ok=False)
-        export_groups(dest, ready, cfg.public_base)
+        try:
+            export_groups(dest, ready, cfg.public_base)
+        except BaseException:
+            shutil.rmtree(dest)
+            raise
     return "\n".join(report)

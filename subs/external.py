@@ -6,6 +6,7 @@ import binascii
 import http.client
 import ipaddress
 import json
+import os
 import re
 import socket
 import ssl
@@ -14,6 +15,8 @@ from time import monotonic
 from urllib.parse import unquote, urlsplit
 
 import httpx
+
+from .config import public_host
 
 MAX_BYTES = 2 * 1024 * 1024
 MAX_REDIRECTS = 4
@@ -33,8 +36,12 @@ class SourceError(ValueError):
         self.keep_previous = keep_previous
 
 
+def unsafe_text(value):
+    return re.search(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]", value)
+
+
 def source_url(value: str) -> httpx.URL:
-    if not value or len(value) > 4096 or any(c.isspace() or ord(c) < 32 for c in value):
+    if not value or unsafe_text(value) or len(value) > 4096 or any(c.isspace() or ord(c) < 32 for c in value):
         raise SourceError(URL_ERROR)
     if "\\" in value:
         raise SourceError(URL_ERROR)
@@ -45,6 +52,9 @@ def source_url(value: str) -> httpx.URL:
     if (url.scheme != "https" or not url.host or url.userinfo or "#" in value
             or (url.port is not None and not 1 <= url.port <= 65535)):
         raise SourceError(URL_ERROR)
+    ports = os.getenv("SUBS_SOURCE_PORTS", "")
+    if ports and str(url.port or 443) not in {p.strip() for p in ports.split(",")}:
+        raise SourceError("Порт внешней подписки не разрешён")
     return url
 
 
@@ -72,7 +82,7 @@ def _provider_metadata(fields: dict[str, str | None]) -> dict:
         text = fields.get(key, "")
         if text.lower().startswith("base64:"):
             try:
-                text = _decode(text.split(":", 1)[1])
+                text = _decode(text.split(":", 1)[1].strip())
             except ValueError:
                 continue
         text = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", text).split())
@@ -84,20 +94,23 @@ def _provider_metadata(fields: dict[str, str | None]) -> dict:
     traffic = {}
     for item in fields.get("subscription-userinfo", "").split(";"):
         name, _, value = (part.strip() for part in item.partition("="))
+        name = name.lower()
         if name in {"upload", "download", "total", "expire"} and re.fullmatch(r"[0-9]{1,19}", value):
             number = int(value)
             if number <= (253402300799 if name == "expire" else 2**63 - 1):
                 traffic.setdefault(name, number)
     if traffic:
         info["traffic"] = traffic
-    for key, name, schemes in (("support-url", "support_url", {"http", "https", "tg"}),
-                               ("profile-web-page-url", "profile_url", {"http", "https"})):
+    for key, name, schemes in (("support-url", "support_url", {"https", "tg"}),
+                               ("profile-web-page-url", "profile_url", {"https"})):
         value = fields.get(key, "")
-        if any(c.isspace() or c == "\\" or ord(c) < 32 for c in value):
+        if unsafe_text(value) or any(c.isspace() or c == "\\" or ord(c) < 32 for c in value):
             continue
         try:
             url = urlsplit(value)
-            if url.scheme in schemes and url.hostname and url.username is None and url.port != 0:
+            if (url.scheme in schemes and url.hostname and url.username is None and url.port != 0
+                    and (url.scheme == "https" and public_host(url.hostname)
+                         or url.scheme == "tg" and re.fullmatch(r"tg://resolve[?]domain=[a-zA-Z0-9_]{5,32}", value))):
                 info[name] = value
         except ValueError:
             continue
@@ -120,9 +133,10 @@ def _share_endpoint(scheme: str, target: str) -> tuple[str, int] | None:
                 return host, int(port)
             return None
         if scheme == "ss" and "@" not in target:
-            target = _decode(target)
+            target = _decode(target.partition("?")[0].rstrip("/"))
         url = urlsplit(f"{scheme}://{target}")
-        if not url.hostname or url.port is None or not 1 <= url.port <= 65535 or not url.username:
+        port = 443 if url.port is None and scheme in {"hy2", "hysteria2"} else url.port
+        if not url.hostname or not port or not 1 <= port <= 65535 or not url.username:
             return None
         if scheme == "ss":
             credentials = (f"{unquote(url.username)}:{unquote(url.password)}" if url.password is not None
@@ -132,7 +146,7 @@ def _share_endpoint(scheme: str, target: str) -> tuple[str, int] | None:
                 return None
         if scheme == "tuic" and not url.password:
             return None
-        return url.hostname, url.port
+        return url.hostname, port
     except (ValueError, KeyError, TypeError):
         return None
 
@@ -141,7 +155,7 @@ def _share_links(text: str, headers: dict[str, str | None] | None = None) -> Lin
     links = LinkBatch()
     seen = set()
     fields = {}
-    for line in text.splitlines():
+    for line in text.split("\n"):
         line = line.strip()
         if line.startswith("#"):
             key, _, value = line[1:].partition(":")
@@ -152,11 +166,13 @@ def _share_links(text: str, headers: dict[str, str | None] | None = None) -> Lin
         scheme, separator, target = line.partition("://")
         scheme = scheme.lower()
         if not separator or scheme not in SHARE_SCHEMES:
+            if separator and re.fullmatch("[a-z][a-z0-9+.-]*", scheme):
+                links.reject("неподдерживаемая схема")
             continue
         # Имя узла после # может содержать пробелы. В остальной части ссылки они
         # должны быть экранированы. Управляющие символы не допускаются нигде.
         address = target.partition("#")[0]
-        if any(c.isspace() for c in address) or any(ord(c) < 32 for c in line):
+        if any(c.isspace() for c in address) or unsafe_text(unquote(line)):
             links.reject("пробелы или управляющие символы")
             continue
         if _share_endpoint(scheme, address) is None:
@@ -216,7 +232,7 @@ def node_fingerprints(links: list[str]) -> set[str]:
             if isinstance(data, dict):
                 data.pop("ps", None)
                 target = "vmess://" + json.dumps(data, sort_keys=True, separators=(",", ":"))
-        elif scheme.lower() in {"ssr", "vless"}:
+        elif scheme.lower() in SHARE_SCHEMES:
             body, sep = (_decode(payload), "/?") if scheme.lower() == "ssr" else (payload, "?")
             base, _, query = body.partition(sep)
             # Стабильная сортировка сохраняет порядок значений одного ключа.
@@ -279,7 +295,7 @@ def fetch_links(value: str) -> LinkBatch:
                 raise TimeoutError
             conn = _PinnedHTTPSConnection(url, remaining)
             try:
-                conn.request("GET", url.raw_path.decode("ascii"), headers={"User-Agent": USER_AGENT})
+                conn.request("GET", url.raw_path.decode("ascii"), headers={"User-Agent": os.getenv("SUBS_SOURCE_UA", USER_AGENT)})
                 with conn.getresponse() as response:
                     if response.status in REDIRECTS and response.getheader("Location"):
                         if hop == MAX_REDIRECTS:
@@ -293,6 +309,8 @@ def fetch_links(value: str) -> LinkBatch:
                     while len(body) <= MAX_BYTES:
                         if monotonic() >= deadline:
                             raise TimeoutError
+                        if getattr(conn, "sock", None):
+                            conn.sock.settimeout(max(0.1, deadline - monotonic()))
                         chunk = response.read1(min(65536, MAX_BYTES + 1 - len(body)))
                         if not chunk:
                             if response.length not in (0, None):
@@ -307,3 +325,83 @@ def fetch_links(value: str) -> LinkBatch:
     except (OSError, http.client.HTTPException, httpx.InvalidURL, ValueError):
         # Ошибки транспорта и разбора URL могут содержать исходную секретную ссылку.
         raise SourceError("Не удалось загрузить внешнюю подписку") from None
+
+
+def source_health(conn, slug):
+    row = conn.execute("SELECT * FROM source_health WHERE slug=?", (slug,)).fetchone()
+    return dict(row) if row else {}
+
+
+def _public_links(rows):
+    kept = LinkBatch()
+    kept.provider = getattr(rows, "provider", {})
+    kept.rejected = getattr(rows, "rejected", 0)
+    kept.reasons = dict(getattr(rows, "reasons", {}))
+    for link in rows:
+        nodes = node_addresses([link])
+        if nodes and not public_host(nodes[0][0]):
+            kept.reject("Непубличный адрес")
+        else:
+            scheme = link.partition(":")[0].lower()
+            kept.formats[scheme] = kept.formats.get(scheme, 0) + 1
+            kept.append(link)
+    return kept
+
+
+def check_import(conn, group, result):
+    """Decide under the same lock as publication. Approval binds the next fetch to its content."""
+    slug = group.slug
+    conn.execute("INSERT OR IGNORE INTO source_health(slug) VALUES (?)", (slug,))
+    health = source_health(conn, slug)
+    if isinstance(result, SourceError):
+        count = health["consecutive_unavailable"] + 1 if not result.keep_previous else 0
+        conn.execute("UPDATE source_health SET consecutive_unavailable=? WHERE slug=?", (count, slug))
+        if count:
+            threshold = max(1, int(os.getenv("SUBS_SOURCE_FAILURES", "3")))
+            return SourceError(f"{result} · подряд {count}/{threshold}", keep_previous=count < threshold)
+        return result
+    if not result:
+        return result
+    conn.execute("UPDATE source_health SET consecutive_unavailable=0 WHERE slug=?", (slug,))
+    drop = int(os.getenv("SUBS_SOURCE_DROP_PERCENT", "0"))
+    if drop and not 1 <= drop <= 100:
+        raise ValueError("SUBS_SOURCE_DROP_PERCENT: 0–100")
+    public = _public_links(result)
+    count = len(set(node_addresses(public)))
+    baseline = health["previous_count"]
+    if not baseline:
+        row = conn.execute("SELECT nodes FROM external_import_nodes WHERE slug=?", (slug,)).fetchone()
+        if row:
+            baseline = len(json.loads(row[0]))
+    if drop:
+        if not count:
+            return SourceError("Нет публичных узлов. Сохранена предыдущая версия при её наличии")
+        digest = sha256("\n".join(sorted(public)).encode()).hexdigest()
+        if count * 100 < baseline * (100 - drop) and digest != health["accepted"]:
+            conn.execute("UPDATE source_health SET candidate=?, candidate_count=? WHERE slug=?", (digest, count, slug))
+            return SourceError(f"Карантин: публичных узлов {count} вместо {baseline}")
+        result = public
+    conn.execute("UPDATE source_health SET previous_count=?,candidate=NULL,candidate_count=NULL,accepted=NULL WHERE slug=?",
+                 (count, slug))
+    return result
+
+
+def probe_nodes(rows):
+    """Only operator-approved public TLS endpoints, with the resolved IP pinned."""
+    from .checks.reach import tls_probe
+    approved = set(os.getenv("SUBS_SOURCE_PROBE_HOSTS", "").lower().split(","))
+    selected = sorted({host for host, port, _ in node_addresses(rows)
+                       if host in approved and port == 443 and public_host(host)})
+    deadline = monotonic() + 10
+    ok = attempted = 0
+    for host in selected[:8]:
+        if monotonic() >= deadline:
+            break
+        attempted += 1
+        try:
+            addresses = _public_addresses(host, 443)
+            if addresses and monotonic() < deadline:
+                ok += tls_probe("direct", "", addresses[0], 443, min(3, deadline - monotonic()), sni=host).ok
+        except (OSError, ValueError):
+            continue
+    return f"Ответили по TLS: {ok} из {attempted}" if attempted else ""

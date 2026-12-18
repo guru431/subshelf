@@ -55,14 +55,14 @@ def test_publish_restores_all_files_when_variant_replacement_fails(tmp_path, mon
     assert not (tmp_path / TOKEN).exists()
 
 
-FP_LINK = "vless://u@vtr.d:443/?type=tcp&security=reality&pbk=P&sni=ya.ru&sid=1&fp=firefox#n"
+FP_LINK = "vless://u@vtr.d:443/?type=tcp&security=reality&pbk=P&sni=target.example.org&sid=1&fp=firefox#n"
 
 
 def test_nekobox_variant_has_no_fingerprint(tmp_path):
     # NekoBox (sing-box) — ссылки без fp: решение владельца 2026-10-02, остальным клиентам — fp=firefox
     publish(tmp_path, [out([FP_LINK, "vless://u@vtt.d:443/?type=tcp&security=tls&fp=firefox&path=%2Fp#m"])], 1, "")
     assert "fp=firefox" in body(tmp_path / TOKEN)
-    assert body(tmp_path / f"{TOKEN}.nb") == ("vless://u@vtr.d:443/?type=tcp&security=reality&pbk=P&sni=ya.ru&sid=1#n\n"
+    assert body(tmp_path / f"{TOKEN}.nb") == ("vless://u@vtr.d:443/?type=tcp&security=reality&pbk=P&sni=target.example.org&sid=1#n\n"
                                               "vless://u@vtt.d:443/?type=tcp&security=tls&path=%2Fp#m")
 
 
@@ -72,7 +72,7 @@ def test_htaccess_serves_nekobox_variant_by_user_agent(tmp_path):
     assert "RewriteEngine On" in ht and "RewriteCond %{HTTP_USER_AGENT} neko [NC]" in ht
     assert "RewriteRule ^([A-Za-z0-9_-]+)$ $1.nb [L]" in ht
     # AllowOverride на debian пускает из Options только Indexes, остальное — 500 на всех подписках
-    assert [l for l in ht.splitlines() if l.startswith("Options")] == ["Options -Indexes"]
+    assert [link for link in ht.splitlines() if link.startswith("Options")] == ["Options -Indexes"]
     assert f'<FilesMatch "^{TOKEN}(\\.nb)?$">' in ht and 'Header set Vary "User-Agent"' in ht
 
 
@@ -158,23 +158,23 @@ def test_removed_group_file_is_deleted(tmp_path):
 
 def test_header_values_survive_quotes_emoji_newlines(tmp_path):  # Review Focus 2
     publish(tmp_path, [out(["a"], title='"Семья" 🏠', announce='Жмите "обновить"\nсегодня')],
-            1, "https://t.me/admin")
+            1, "https://support.example.org/admin")
     ht = (tmp_path / ".htaccess").read_text(encoding="utf-8")
-    headers = [l for l in ht.splitlines() if l.strip().startswith("Header set")]
-    assert headers and all(l.count('"') == 2 for l in headers)  # одно значение в кавычках
-    assert 'support-url "https://t.me/admin"' in ht
+    headers = [link for link in ht.splitlines() if link.strip().startswith("Header set")]
+    assert headers and all(link.count('"') == 2 for link in headers)  # одно значение в кавычках
+    assert 'support-url "https://support.example.org/admin"' in ht
 
 
 def test_bad_token_and_unsafe_support_url_rejected(tmp_path):
     with pytest.raises(ValueError):
         publish(tmp_path, [out(["a"], token="../x")], 1, "")
     with pytest.raises(ValueError):
-        publish(tmp_path, [out(["a"])], 1, 'https://t.me/x"')
+        publish(tmp_path, [out(["a"])], 1, 'https://support.example.org/x"')
 
 
 def test_support_url_with_trailing_newline_rejected(tmp_path):
     with pytest.raises(ValueError):
-        publish(tmp_path, [out(["a"])], 1, "https://t.me/x\n")
+        publish(tmp_path, [out(["a"])], 1, "https://support.example.org/x\n")
 
 
 def test_token_with_trailing_newline_rejected(tmp_path):
@@ -190,6 +190,6 @@ def test_foreign_file_survives_cleanup(tmp_path):
 
 
 def test_percent_in_support_url_escaped(tmp_path):
-    publish(tmp_path, [out(["a"])], 1, "https://t.me/a%20b")
+    publish(tmp_path, [out(["a"])], 1, "https://support.example.org/a%20b")
     ht = (tmp_path / ".htaccess").read_text(encoding="utf-8")
-    assert 'support-url "https://t.me/a%%20b"' in ht
+    assert 'support-url "https://support.example.org/a%%20b"' in ht

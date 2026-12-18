@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Subshelf schedule every 1h
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=1h
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

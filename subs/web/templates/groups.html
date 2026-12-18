@@ -5,7 +5,7 @@
 {% else %} ещё не запускалась{% endif %}</a>
 {% endblock %}
 {% block actions %}
-<a class="button reload" href="" aria-label="Обновить" title="Обновить">{{ icon('sync') }}<span>Обновить</span></a>
+<a class="button reload" href="{{ P }}/" aria-label="Обновить" title="Обновить">{{ icon('sync') }}<span>Обновить</span></a>
 {% if rows %}
 <details class="action-menu"><summary class="button primary">{{ icon('plus') }}Создать{{ icon('down') }}</summary><div>
 {% if has_servers %}<a class="button" href="{{ P }}/groups/new">{{ icon('groups') }}Управляемая группа</a>
@@ -35,7 +35,7 @@
 {{ configuration() }}
 {% for g,url,ready,state,badge in rows if saved == g.slug %}<p class="msg">Сохранена группа «{{ g.title }}» · {{ g.status or 'ожидает сборки' }}
 <button type="button" data-reveal="{{ g.slug }}">Показать группу</button></p>{% endfor %}
-{% if local_sync and (not sync_status or sync_status[0].finished_at) and (saved or (not sync_status and not rows[0][2]) or (sync_status and sync_status[0].status == 'прервано')) %}
+{% if local_sync and (not sync_status or sync_status[0].finished_at) and ((saved and (not sync_status or sync_status[0].status != "готово")) or (not sync_status and not rows[0][2]) or (sync_status and sync_status[0].status == 'прервано')) %}
 <form class="sync-retry" method="post" action="{{ P }}/sync/retry"><button>{{ icon('sync') }}Запустить синхронизацию</button></form>{% endif %}
 
 <div class="group-totals" role="group" aria-label="Подписки по состоянию">
@@ -117,7 +117,7 @@
       {% if g.enabled and state == 'pending' %}
         {% if not g.status or g.status == 'pending' %}<a href="{{ P }}/sync">Ход сборки</a>
         {% else %}<a href="{{ P }}/sync{% if item.report %}#run-{{ item.report }}-{{ g.slug }}{% endif %}">Отчёт по группе</a>{% endif %}
-      {% elif g.source_url %}<a href="{{ P }}/external/{{ g.slug }}">Серверы подписки</a>
+      {% endif %}{% if g.source_url %}<a href="{{ P }}/external/{{ g.slug }}">Серверы подписки</a>
       {% elif ready and not item.checks and (saved == g.slug or rows|length == 1) %}
         <a href="#share-{{ g.slug }}" data-open-dialog="share-{{ g.slug }}">Проверить клиентскую ссылку</a>
       {% endif %}
@@ -143,11 +143,12 @@
           {% if (server, transport) in monitored %}<a href="{{ P }}/checks?server={{ server }}#pair-{{ server }}-{{ transport }}">Открыть в матрице</a>
           {% else %}<a href="{{ P }}/sync">Причина в отчёте синхронизации</a>{% endif %}</li>{% endfor %}
           </ul></details>{% endif %}
-          {% if g.live_scope and g.live_scope|length != g.pairs|length %}
+          {% if g.live_scope and item.scope_differs %}
           <details><summary>Состав текущей выдачи</summary>
           <p>Запрошены {{ shown_servers | join(', ') }} · {{ g.transports | join(', ') }}</p>
           <ul>{% for server, transport in g.live_scope %}<li>{{ server }} · {{ transport }}</li>{% endfor %}</ul></details>{% endif %}
-        {% elif not g.enabled %}<div>Раздача остановлена.</div>{% endif %}
+        {% elif g.paused %}<div>Раздача остановлена. Проверьте результат приостановки доступа в журнале синхронизации.</div>
+        {% elif not g.enabled %}<div>Раздача остановлена. Клиенты 3x-ui сохраняют доступ. Для отзыва перевыпустите или удалите группу.</div>{% endif %}
         {% if badge %}<div>{{ badge }}</div>{% endif %}
       </details>
     </div>
@@ -162,7 +163,7 @@
 <a href="{{ P }}/?share={{ g.slug }}#group-{{ g.slug }}" data-refresh hidden>Обновить окно выдачи</a>
 <div data-materials{% if item.failed %} hidden{% endif %}>
 {% if not item.failed %}
-<label>Ссылка подписки<input type="text" id="u-{{ g.slug }}" value="{{ url }}" readonly></label>
+<label>Ссылка подписки<input type="text" id="u-{{ g.slug }}" data-subscription readonly></label>
 <p class="form-actions"><button class="primary" type="button" data-copy="u-{{ g.slug }}">{{ icon('copy') }}Копировать ссылку</button>
 <a class="button" href="{{ P }}/groups/{{ g.slug }}/qr.png?version={{ item.version }}" download>Скачать PNG</a></p>
 <details data-show-qr><summary>Показать QR-код</summary><img alt="QR-код подписки {{ g.title }}" hidden></details>
@@ -179,8 +180,20 @@
 <a class="button" href="{{ P }}/groups/{{ g.slug }}">{{ icon('edit') }}Изменить</a>
 <details class="card-menu action-menu"><summary class="button icon-button" title="Ещё" aria-label="Действия с группой {{ g.title }}">{{ icon('more') }}</summary><div>
 {% if not g.source_url %}<a class="button" href="{{ P }}/groups/new?template={{ g.slug }}">Создать по образцу</a>{% endif %}
-<form method="post" action="{{ P }}/groups/{{ g.slug }}/toggle"><input type="hidden" name="version" value="{{ g.version }}">
-<input type="hidden" name="enabled" value="{{ 0 if g.enabled else 1 }}"><button>{{ "Приостановить раздачу" if g.enabled else "Возобновить раздачу" }}</button></form>
+<details><summary>Параметры доступа и трафика</summary>
+<form method="post" action="{{ P }}/groups/{{ g.slug }}/policy" data-confirm="Применить политику при синхронизации? Изоляция заменит прежние ключи, строгий режим удалит клиентов на невыбранных входах.">
+<input type="hidden" name="version" value="{{ g.version }}">
+{% if not g.source_url %}
+<label><input type="checkbox" name="paused" value="1" {% if g.paused %}checked{% endif %}> Приостановить доступ в 3x-ui и раздачу</label>
+<p class="muted">После снятия паузы возобновите раздачу отдельно. До перезапуска Xray открытые соединения могут сохраняться.</p>
+<label><input type="checkbox" name="strict" value="1" {% if g.strict_pairs %}checked{% endif %}> Клиенты только на выбранных входах</label>
+<label><input type="checkbox" name="isolated" value="1" {% if g.isolated %}checked disabled{% endif %}> Отдельные UUID по серверам и протоколам (необратимо)</label>
+{% if g.isolated %}<input type="hidden" name="isolated" value="1">{% endif %}
+{% endif %}
+<label><input type="checkbox" name="userinfo" value="1" {% if g.userinfo %}checked{% endif %}> Показывать трафик{% if g.source_url %} и срок от провайдера{% endif %} в приложении</label>
+<button>Применить</button></form></details>
+{% if not g.paused %}<form method="post" action="{{ P }}/groups/{{ g.slug }}/toggle"{% if g.enabled %} data-confirm="Приостановить раздачу? Уже выданные ключи продолжат работать."{% endif %}><input type="hidden" name="version" value="{{ g.version }}">
+<input type="hidden" name="enabled" value="{{ 0 if g.enabled else 1 }}"><button>{{ "Приостановить раздачу" if g.enabled else "Возобновить раздачу" }}</button></form>{% endif %}
 <form method="post" action="{{ P }}/groups/{{ g.slug }}/rotate" data-confirm="Перевыпустить ссылку группы «{{ g.title }}»? Её потребуется раздать заново."><input type="hidden" name="version" value="{{ g.version }}"><button>Перевыпустить ссылку</button></form>
 <form method="post" action="{{ P }}/groups/{{ g.slug }}/delete" data-confirm="Удалить группу «{{ g.title }}»? Отзыв ключа управляемой группы можно проверить в журнале."><input type="hidden" name="version" value="{{ g.version }}"><button class="danger">Удалить группу</button></form>
 </div></details></div>

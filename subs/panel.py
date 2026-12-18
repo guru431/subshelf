@@ -7,7 +7,8 @@ from urllib.parse import quote
 
 import httpx
 
-from .transports import GROUP_PREFIX
+from .http import request
+from .transports import GROUP_PREFIX, MANAGED
 
 CSRF_RE = re.compile(r'name="csrf-token" content="([^"]+)"')
 
@@ -17,7 +18,7 @@ class PanelError(Exception):
 
 
 def _guard(email: str) -> None:
-    if not email.startswith(GROUP_PREFIX):
+    if not MANAGED.fullmatch(email):
         raise ValueError(f"subs управляет только клиентами {GROUP_PREFIX}*, отказ для {email!r}")
 
 
@@ -27,26 +28,30 @@ def _verify_tls() -> bool:
 
 def _call(http: httpx.Client, method: str, path: str, **kw):
     try:
-        resp = http.request(method, path, **kw)
+        resp = request(http, method, path, **kw)
     except httpx.HTTPError as e:
-        raise PanelError(f"{type(e).__name__}: {e}") from e
+        raise PanelError("connection refused" if str(e) == "connection refused" else type(e).__name__) from None
     if resp.status_code != 200:
-        raise PanelError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+        raise PanelError(f"HTTP {resp.status_code}")
     try:
         data = resp.json()
     except ValueError as e:
-        raise PanelError(f"ответ не JSON: {resp.text[:200]}") from e
-    if not data.get("success"):
-        raise PanelError(data.get("msg") or "success=false")
+        raise PanelError("ответ не JSON") from e
+    if not isinstance(data, dict):
+        raise PanelError("неверный формат ответа панели")
+    if data.get("success") is not True:
+        raise PanelError("Duplicate email" if data.get("msg") == "Duplicate email" else "success=false")
     return data.get("obj")
 
 
 class PanelClient:
     def __init__(self, panel_url: str, token: str, *, timeout: float = 15.0,
                  transport: httpx.BaseTransport | None = None):
+        from .db import validate_panel_url
+        validate_panel_url(panel_url)
         self._http = httpx.Client(base_url=panel_url.rstrip("/") + "/",
                                   headers={"Authorization": f"Bearer {token}"},
-                                  verify=_verify_tls(), timeout=timeout, transport=transport)
+                                  trust_env=False, verify=_verify_tls(), timeout=timeout, transport=transport)
 
     def list_inbounds(self) -> list[dict]:
         inbounds = _call(self._http, "GET", "panel/api/inbounds/list")
@@ -71,6 +76,13 @@ class PanelClient:
         _guard(email)
         _call(self._http, "POST", f"panel/api/clients/del/{quote(email, safe='')}")
 
+    def enable_client(self, email: str, enabled: bool) -> None:
+        _guard(email)
+        action = "bulkEnable" if enabled else "bulkDisable"
+        result = _call(self._http, "POST", f"panel/api/clients/{action}", json={"emails": [email]})
+        if not isinstance(result, dict) or result.get("changed") != 1:
+            raise PanelError("Панель не подтвердила изменение доступа")
+
     def restart_xray(self) -> None:
         _call(self._http, "POST", "panel/api/server/restartXrayService")
 
@@ -81,19 +93,21 @@ class PanelClient:
 def create_api_token(panel_url: str, username: str, password: str, name: str, *,
                      transport: httpx.BaseTransport | None = None) -> str:
     """Разовый вход по логину (cookie + CSRF) и выпуск постоянного API-токена."""
-    with httpx.Client(base_url=panel_url.rstrip("/") + "/", verify=_verify_tls(), timeout=15.0,
+    from .db import validate_panel_url
+    validate_panel_url(panel_url)
+    with httpx.Client(base_url=panel_url.rstrip("/") + "/", trust_env=False, verify=_verify_tls(), timeout=15.0,
                       transport=transport) as http:
         try:
-            page = http.get("")
+            page = request(http, "GET", "", limit=2 << 20)
         except httpx.HTTPError as e:
-            raise PanelError(f"{type(e).__name__}: {e}") from e
+            raise PanelError("connection refused" if str(e) == "connection refused" else type(e).__name__) from None
         m = CSRF_RE.search(page.text)
         if not m:
             raise PanelError("на странице панели нет csrf-token")
         hdr = {"X-CSRF-Token": m.group(1)}
         _call(http, "POST", "login", json={"username": username, "password": password}, headers=hdr)
         obj = _call(http, "POST", "panel/api/setting/apiTokens/create", json={"name": name}, headers=hdr)
-    token = (obj or {}).get("token")
-    if not token:
+    token = obj.get("token") if isinstance(obj, dict) else None
+    if not isinstance(token, str) or not token.strip():
         raise PanelError("панель не вернула токен")
     return token

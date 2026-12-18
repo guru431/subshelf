@@ -6,6 +6,7 @@ discussion #716). Нет `fp` в ссылке — нет его и в конфи
 калибровкой 2026-10-02): `encryption=none` у VLESS и uTLS у REALITY в sing-box."""
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass
 
 from .parse import LinkSpec
@@ -35,16 +36,11 @@ CORE_ENV: dict[str, dict[str, str]] = {"sing-box": {"GODEBUG": "tlsmlkem=1,cpu.a
 # Параметры стандарта ссылок, которые ядро проверки не переносит в конфиг (см. xray_config / singbox_config):
 # карточка ячейки предупреждает о них — проверка мерит не совсем то, что получит клиент
 _IGNORED_BOTH = frozenset({"extra", "headerType", "allowInsecure", "pqv"})
-IGNORED = {"xray": _IGNORED_BOTH, "sing-box": _IGNORED_BOTH | {"spx", "mode", "authority"}}
+IGNORED = {"xray": _IGNORED_BOTH, "sing-box": _IGNORED_BOTH | {"spx", "mode", "authority", "encryption"}}
 
 
 def supports(client: Client, spec: LinkSpec) -> bool:
     return (client.core, spec.network) not in UNSUPPORTED
-
-
-def _hostport(address: str) -> tuple[str, int]:
-    host, _, port = address.rpartition(":")
-    return host, int(port)
 
 
 def xray_config(spec: LinkSpec, kind: str, address: str, port: int, user: str, password: str) -> dict:
@@ -91,7 +87,8 @@ def xray_config(spec: LinkSpec, kind: str, address: str, port: int, user: str, p
              "streamSettings": stream}
     outbounds = [proxy]
     if kind == "socks":
-        host, sport = _hostport(address)
+        from .channels import socks_address
+        host, sport = socks_address(address)
         stream["sockopt"] = {"dialerProxy": "channel"}
         outbounds.append({"tag": "channel", "protocol": "socks",
                           "settings": {"servers": [{"address": host, "port": sport}]}})
@@ -143,7 +140,8 @@ def singbox_config(spec: LinkSpec, kind: str, address: str, port: int, user: str
         proxy["transport"] = {"type": "grpc", "service_name": p.get("serviceName", "")}
     outbounds = [proxy]
     if kind == "socks":
-        host, sport = _hostport(address)
+        from .channels import socks_address
+        host, sport = socks_address(address)
         proxy["detour"] = "channel"
         outbounds.append({"type": "socks", "tag": "channel", "server": host, "server_port": sport,
                           "version": "5"})
@@ -157,7 +155,7 @@ def singbox_config(spec: LinkSpec, kind: str, address: str, port: int, user: str
         proxy["detour"] = "channel"
         outbounds.append(channel)
     elif kind == "bind":
-        proxy["inet4_bind_address"] = address
+        proxy[f"inet{ipaddress.ip_address(address).version}_bind_address"] = address
     return {"log": {"level": "warn"},
             "inbounds": [{"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": port,
                           "users": [{"username": user, "password": password}]}],

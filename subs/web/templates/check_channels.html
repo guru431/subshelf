@@ -7,6 +7,21 @@
 <label>Пароль HTTP(S)-прокси<input name="proxy_password" type="password" autocomplete="new-password"></label>
 {% endmacro %}
 {% block body %}
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+  for (const kind of document.querySelectorAll('select[name=kind]')) {
+    function refresh() {
+      const http = ['http','https'].includes(kind.value);
+      for (const input of kind.form.querySelectorAll('[name=proxy_username], [name=proxy_password], [name=clear_proxy_auth]')) {
+        input.disabled = input.closest('label').hidden = !http;
+      }
+      kind.form.elements.address.placeholder = {direct:'Без адреса', bind:'192.0.2.10', socks:'proxy.example.org:1080', https:'proxy.example.org:8443'}[kind.value] || 'proxy.example.org:8080';
+    }
+    kind.addEventListener('change', refresh);
+    refresh();
+  }
+});
+</script>
 {% if msg %}<p class="msg" role="status">{{ msg }}</p>{% endif %}
 {% if error and not editing %}<p class="err" role="alert">{{ error }}</p>{% endif %}
 <div class="resource-grid">

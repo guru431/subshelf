@@ -17,21 +17,21 @@ def ep(key, **kw):
 R = dict(pbk="PBK", sid="19411945")
 GOLDEN = {  # формат vps/_vps-install.sh gen-clients-3x-ui.sh; fp=firefox — замер 2026-10-02 (runbook 4.1a)
     "tcp-reality": (ep("tcp-reality", sni="tcp.example.org", **R),
-                    f"vless://{U}@vtr.{D}:443/?type=tcp&flow=xtls-rprx-vision&security=reality&pbk=PBK&sni=tcp.example.org&sid=19411945&fp=firefox#n"),
+                    f"vless://{U}@vtr.{D}:443/?type=tcp&encryption=none&flow=xtls-rprx-vision&security=reality&pbk=PBK&sni=tcp.example.org&sid=19411945&fp=firefox#n"),
     "xhttp-reality": (ep("xhttp-reality", sni="xhttp.example.org", path="/vless-xhttp-vpn", **R),
-                      f"vless://{U}@vxr.{D}:443/?type=xhttp&security=reality&pbk=PBK&sni=xhttp.example.org&sid=19411945&fp=firefox&path=%2Fvless-xhttp-vpn#n"),
-    "grpc-reality": (ep("grpc-reality", sni="python.org", path="vless-grpc-vpn", **R),
-                     f"vless://{U}@vgr.{D}:443/?type=grpc&security=reality&pbk=PBK&sni=python.org&sid=19411945&fp=firefox&serviceName=vless-grpc-vpn#n"),
+                      f"vless://{U}@vxr.{D}:443/?type=xhttp&encryption=none&security=reality&pbk=PBK&sni=xhttp.example.org&sid=19411945&fp=firefox&path=%2Fvless-xhttp-vpn#n"),
+    "grpc-reality": (ep("grpc-reality", sni="grpc.example.org", path="vless-grpc-vpn", **R),
+                     f"vless://{U}@vgr.{D}:443/?type=grpc&encryption=none&security=reality&pbk=PBK&sni=grpc.example.org&sid=19411945&fp=firefox&serviceName=vless-grpc-vpn#n"),
     "tcp-tls": (ep("tcp-tls"),
-                f"vless://{U}@vtt.{D}:443/?type=tcp&flow=xtls-rprx-vision&security=tls&fp=firefox#n"),
+                f"vless://{U}@vtt.{D}:443/?type=tcp&encryption=none&flow=xtls-rprx-vision&security=tls&fp=firefox#n"),
     "xhttp-tls": (ep("xhttp-tls", path="/vless-xhttp-vpn"),
-                  f"vless://{U}@vxt.{D}:443/?type=xhttp&security=tls&fp=firefox&path=%2Fvless-xhttp-vpn#n"),
+                  f"vless://{U}@vxt.{D}:443/?type=xhttp&encryption=none&security=tls&fp=firefox&path=%2Fvless-xhttp-vpn#n"),
     "grpc-tls": (ep("grpc-tls", path="vless-grpc-vpn"),
-                 f"vless://{U}@vgt.{D}:443/?type=grpc&security=tls&fp=firefox&serviceName=vless-grpc-vpn#n"),
+                 f"vless://{U}@vgt.{D}:443/?type=grpc&encryption=none&security=tls&fp=firefox&serviceName=vless-grpc-vpn#n"),
     "ws-tls": (ep("ws-tls", path="/vless-ws-vpn"),
-               f"vless://{U}@vwt.{D}:443/?type=ws&path=%2Fvless-ws-vpn&security=tls&fp=firefox#n"),
+               f"vless://{U}@vwt.{D}:443/?type=ws&encryption=none&path=%2Fvless-ws-vpn&security=tls&fp=firefox#n"),
     "ws": (ep("ws", path="/vless-ws-vpn"),
-           f"vless://{U}@xr.{D}:443/?type=ws&path=%2Fvless-ws-vpn&security=tls&fp=firefox#n"),
+           f"vless://{U}@xr.{D}:443/?type=ws&encryption=none&path=%2Fvless-ws-vpn&security=tls&fp=firefox#n"),
 }
 
 
@@ -78,7 +78,7 @@ def test_group_links_orders_tls_before_reality_and_counts_expected():
     view = ServerView("pl01", D, "PL", snapshot("fam", U))
     links, problems, expected = group_links("fam", U, [view], ["ws", "grpc-reality", "tcp-reality", "tcp-tls"])
     assert expected == 4 and problems == []
-    assert [l.split("@")[1].split(".")[0] for l in links] == ["vtt", "vtr", "vgr", "xr"]
+    assert [link.split("@")[1].split(".")[0] for link in links] == ["vtt", "vtr", "vgr", "xr"]
 
 
 def test_group_links_skips_server_without_data_and_foreign_uuid():

@@ -7,6 +7,11 @@ import ipaddress
 import json
 import re
 import socket
+import time
+
+from .asn import local_networks, lookup_asn
+
+from ..diagnostics import redact
 from dataclasses import dataclass
 from typing import Callable
 
@@ -50,7 +55,13 @@ def curl_route(kind: str, address: str, *, remote_dns: bool = True) -> list[str]
 
 def curl_proxy_config(kind: str, address: str) -> str:
     # URI экранирует логин и пароль, конфиг передаёт его через stdin.
-    return curl_config({"proxy": http_proxy(kind, address).url}) if kind in HTTP_KINDS else ""
+    if kind not in HTTP_KINDS:
+        return ""
+    proxy = http_proxy(kind, address)
+    options = {"proxy": f"{kind}://{proxy.endpoint}"}
+    if proxy.username:
+        options["proxy-user"] = f"{proxy.username}:{proxy.password}"
+    return curl_config(options)
 
 
 def expect_matches(expect: str, ip: str, asn: str) -> bool:
@@ -136,7 +147,7 @@ def _ask(curl: Curl, route: list[str], urls, errors: list[str], *, config="", ne
             errors.append(f"{url}: {e}")
             continue
         if not ip:                                  # ответ без адреса (лимит, ошибка сервиса) — к запасному
-            errors.append(f"{url}: в ответе нет адреса: {out.strip()[:120]}")
+            errors.append(f"{url}: в ответе нет адреса")
             continue
         if same_ip and same_ip != ip:
             continue
@@ -159,11 +170,21 @@ def _zone_ip(curl: Curl, route: list[str], errors: list[str], config: str) -> st
             raise ValueError("не строка")
         return str(ipaddress.ip_address(answer))
     except ValueError as e:
-        errors.append(f"{ZONE_IP_URL}: в ответе нет адреса ({e}): {out.strip()[:120]}")
+        errors.append(f"{ZONE_IP_URL}: в ответе нет адреса ({e})")
         return ""
 
 
-def check_egress(curl: Curl, kind: str, address: str, expect: str) -> Egress:
+def check_egress(curl: Curl, kind: str, address: str, expect: str, *, need_asn=False) -> Egress:
+    deadline = time.monotonic() + 35
+    run = curl
+    secret = http_proxy(kind, address).password if kind in HTTP_KINDS else ""
+
+    def curl(args, timeout, stdin):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return 28, "", "Истёк срок проверки", 0
+        rc, out, err, secs = run(args, min(timeout, left), stdin)
+        return rc, out, redact(err, secret), secs
     if expect:
         try:
             expect = normalize_expect(expect)
@@ -172,14 +193,19 @@ def check_egress(curl: Curl, kind: str, address: str, expect: str) -> Egress:
     errors: list[str] = []
     route = curl_route(kind, address)
     config = curl_proxy_config(kind, address)
-    need_asn = expect.startswith("asn:")
-    found = _ask(curl, route, EGRESS_URLS, errors, config=config, need_asn=need_asn)
+    need_asn = need_asn or expect.startswith("asn:")
+    networks = local_networks()
+    found = (_ask(curl, route, EGRESS_URLS, errors, config=config, need_asn=need_asn)
+             if networks is None else None)
     if found is None:
         ip = _zone_ip(curl, route, errors, config)
         if not ip:
             return Egress(False, detail="; ".join(errors))
         found = ip, "", ""
-    if not found[1] and (need_asn or errors):
+    if networks is not None:
+        asn, title = lookup_asn(networks, ip)
+        found = (ip, "" if asn == "?" else asn, title)
+    elif not found[1] and (need_asn or not expect):
         ip = str(ipaddress.ip_address(found[0]))
         found = _ask(curl, [], [u.format(ip=ip) for u in ASN_BY_IP_URLS], errors,
                      need_asn=True, same_ip=ip) or found
@@ -201,11 +227,15 @@ def fetch_subscription(curl: Curl, kind: str, address: str, url: str, user_agent
                            config)
     if rc == 0 and out.strip():
         return out, ""
-    return None, f"curl rc={rc} {err.strip()}".strip()
+    secret = http_proxy(kind, address).password if kind in HTTP_KINDS else ""
+    return None, redact(f"curl rc={rc} {err.strip()}".strip(), secret, url.rsplit("/", 1)[-1])
 
 
 def http_connect(sock: socket.socket, proxy: HTTPProxy, host: str, port: int) -> None:
-    target = authority(host.strip("[]").encode("idna").decode("ascii"), port)
+    try:
+        target = authority(host.strip("[]").encode("idna").decode("ascii"), port)
+    except UnicodeError:
+        raise OSError("CONNECT: неверный адрес цели") from None
     if not re.fullmatch(r"[A-Za-z0-9.:[\]%-]+", target):
         raise OSError("CONNECT: неверный адрес цели")
     request = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
@@ -225,9 +255,14 @@ def http_connect(sock: socket.socket, proxy: HTTPProxy, host: str, port: int) ->
         raise OSError(f"CONNECT: прокси отклонил туннель (HTTP {status})")
 
 
-def _recv(s: socket.socket, n: int) -> bytes:
+def _recv(s: socket.socket, n: int, deadline=None) -> bytes:
     buf = b""
     while len(buf) < n:
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError
+            s.settimeout(left)
         chunk = s.recv(n - len(buf))
         if not chunk:
             raise SocksError("SOCKS5: прокси закрыл соединение")
@@ -235,7 +270,7 @@ def _recv(s: socket.socket, n: int) -> bytes:
     return buf
 
 
-def socks5_connect(s: socket.socket, host: str, port: int) -> None:
+def socks5_connect(s: socket.socket, host: str, port: int, *, deadline=None) -> None:
     literal = host[1:-1] if host.startswith("[") and host.endswith("]") else host
     try:
         address = ipaddress.ip_address(literal)
@@ -250,13 +285,13 @@ def socks5_connect(s: socket.socket, host: str, port: int) -> None:
     else:
         target = bytes([1 if address.version == 4 else 4]) + address.packed
     s.sendall(b"\x05\x01\x00")
-    if _recv(s, 2) != b"\x05\x00":
+    if _recv(s, 2, deadline) != b"\x05\x00":
         raise SocksError("SOCKS5: прокси не принял вход без пароля")
     s.sendall(b"\x05\x01\x00" + target + port.to_bytes(2, "big"))
-    reply = _recv(s, 4)
+    reply = _recv(s, 4, deadline)
     if reply[1] != 0:
         raise SocksError(f"SOCKS5: {SOCKS_REPLIES.get(reply[1], f'код {reply[1]}')}")
     size = {1: 4, 4: 16}.get(reply[3])
     if size is None:
-        size = _recv(s, 1)[0]
-    _recv(s, size + 2)
+        size = _recv(s, 1, deadline)[0]
+    _recv(s, size + 2, deadline)

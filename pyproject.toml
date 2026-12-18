@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,19 +7,22 @@ name = "subshelf"
 version = "0.1.0"
 description = "Self-hosted VPN subscription management and monitoring for 3x-ui"
 readme = "README.md"
+license = "LicenseRef-Proprietary"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
-    "httpx>=0.27",
-    "cryptography>=42",
-    "fastapi>=0.110",
-    "jinja2>=3.1",
-    "python-multipart>=0.0.9",
-    "qrcode[png]>=7.4",
-    "uvicorn>=0.29",
+    "httpx>=0.28.1",
+    "cryptography>=46",
+    "fastapi>=0.135",
+    "jinja2>=3.1.6",
+    "python-multipart>=0.0.22",
+    "qrcode[png]>=8.2",
+    "uvicorn>=0.35",
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "pytest-timeout>=2.3", "httpx2"]
+# Starlette TestClient uses httpx2. The runtime panel transport targets the httpx API.
+test = ["pytest>=8.4", "pytest-timeout>=2.4", "httpx2>=2.18", "pypng>=0.20220715.0", "build>=1.3"]
 browser = ["playwright>=1.49"]
 
 [project.scripts]
@@ -30,7 +33,7 @@ subs = "subs.cli:main"
 include = ["subs", "subs.*"]
 
 [tool.setuptools.package-data]
-"subs.web" = ["templates/*.html", "static/*"]
+"subs.web" = ["templates/**/*.html", "static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -41,3 +44,13 @@ markers = [
     "integration: запускает локальный Chromium или обращается к живой панели 3x-ui",
     "manual: запускается руками",
 ]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+"tools/capture_screenshots.py" = ["E402"]
