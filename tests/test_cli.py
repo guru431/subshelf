@@ -21,8 +21,9 @@ SERVERS = [
 ]
 
 
-def test_help_on_cp1252_stdout(monkeypatch):
-    with io.BytesIO() as output, io.TextIOWrapper(output, encoding="cp1252") as stream:
+@pytest.mark.parametrize("errors", ["strict", "surrogateescape"])
+def test_help_on_cp1252_stdout(monkeypatch, errors):
+    with io.BytesIO() as output, io.TextIOWrapper(output, encoding="cp1252", errors=errors) as stream:
         with monkeypatch.context() as patch:
             patch.setattr("sys.stdout", stream)
             with pytest.raises(SystemExit) as result:

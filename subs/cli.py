@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import getpass
 import io
 import json
@@ -255,7 +256,9 @@ def _open_registry(cfg):
 
 
 def main(argv=None) -> int:
-    if isinstance(sys.stdout, io.TextIOWrapper) and sys.stdout.errors == "strict":
+    if (isinstance(sys.stdout, io.TextIOWrapper)
+            and sys.stdout.errors in {"strict", "surrogateescape"}
+            and codecs.lookup(sys.stdout.encoding).name not in {"utf-8", "utf-8-sig"}):
         sys.stdout.reconfigure(errors="backslashreplace")
     ap = argparse.ArgumentParser(description="Subshelf — подписки VPN по группам")
     sub = ap.add_subparsers(dest="cmd", required=True)
