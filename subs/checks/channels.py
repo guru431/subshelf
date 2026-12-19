@@ -9,7 +9,7 @@ import re
 import socket
 import time
 
-from .asn import local_networks, lookup_asn
+from .asn import local_networks, lookup_asn, normalize_asn
 
 from ..diagnostics import redact
 from dataclasses import dataclass
@@ -86,10 +86,8 @@ def normalize_expect(expect: str, *, required: bool = True) -> str:
             return f"ip:{ipaddress.ip_address(value)}"
         except ValueError:
             pass
-    elif prefix == "asn" and re.fullmatch(r"AS[0-9]{1,10}", value.upper()):
-        number = int(value[2:])
-        if 1 <= number <= 4294967295:
-            return f"asn:AS{number}"
+    elif prefix == "asn" and (asn := normalize_asn(value)):
+        return f"asn:{asn}"
     raise ValueError("Укажите ожидаемый выход ip:<адрес> или asn:AS<номер>")
 
 

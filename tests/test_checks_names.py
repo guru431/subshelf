@@ -1,5 +1,7 @@
 import math
+import shutil
 from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
 
@@ -213,6 +215,17 @@ def test_run_target_core_not_ready():
     ex = TargetEx({}, Core(ready=False))
     res = names.run_target(ex, SPEC, "direct", "", ["a.example.org"], "https://cp/x")
     assert res["a.example.org"].status == "skipped" and "xray: failed" in res["a.example.org"].detail and ex.core.stopped
+
+
+def test_dig_uses_path_and_reports_missing_executable(monkeypatch, caplog):
+    run = Mock(return_value=Mock(stdout="192.0.2.1\n"))
+    monkeypatch.setattr(names.subprocess, "run", run)
+    monkeypatch.setattr(shutil, "which", lambda name: "/opt/tools/" + name)
+    assert names.dig("A", "node.example.org") == ["192.0.2.1"]
+    assert run.call_args.args[0][0] == "/opt/tools/dig"
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert names.dig("A", "node.example.org") == []
+    assert "dig" in caplog.text and "PATH" in caplog.text and run.call_count == 1
 
 
 def test_parse_cymru():

@@ -75,6 +75,12 @@ def _decode(value: str) -> str:
     return base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True).decode()
 
 
+def valid_traffic_field(name, value):
+    if name not in {"upload", "download", "total", "expire"} or type(value) is not int:
+        return False
+    return 0 <= value <= (253402300799 if name == "expire" else 2**63 - 1)
+
+
 def _provider_metadata(fields: dict[str, str | None]) -> dict:
     fields = {key: value.strip() for key, value in fields.items() if value and len(value) <= 4096}
     info = {}
@@ -95,9 +101,9 @@ def _provider_metadata(fields: dict[str, str | None]) -> dict:
     for item in fields.get("subscription-userinfo", "").split(";"):
         name, _, value = (part.strip() for part in item.partition("="))
         name = name.lower()
-        if name in {"upload", "download", "total", "expire"} and re.fullmatch(r"[0-9]{1,19}", value):
+        if re.fullmatch(r"[0-9]{1,19}", value):
             number = int(value)
-            if number <= (253402300799 if name == "expire" else 2**63 - 1):
+            if valid_traffic_field(name, number):
                 traffic.setdefault(name, number)
     if traffic:
         info["traffic"] = traffic

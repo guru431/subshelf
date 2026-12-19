@@ -88,6 +88,9 @@ def register(app, cfg, now, icons):
             attempts.remove(ticket)
         return ok
 
+    def rate_limited():
+        return PlainTextResponse("Повторите через 30 секунд", 429, headers={"Retry-After": "30"})
+
     async def dispatch(request, call_next):
         path = request.url.path
         safe = request.method in {"GET", "HEAD", "OPTIONS"}
@@ -115,8 +118,10 @@ def register(app, cfg, now, icons):
                     return PlainTextResponse("Вход не выполнен", 401)
                 header = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
                 good = await authenticate(users, header)
+                if good is None:
+                    return rate_limited()
                 if not good:
-                    return PlainTextResponse("Вход не выполнен", 429 if good is None else 401)
+                    return PlainTextResponse("Вход не выполнен", 401)
                 if len(sessions) >= 128:
                     sessions.pop(next(iter(sessions)))
                 sessions.pop(sid, None)
@@ -150,7 +155,7 @@ def register(app, cfg, now, icons):
             header = request.headers.get("authorization", "")
             good = await authenticate(users, header)
             if good is None:
-                return PlainTextResponse("Повторите через 30 секунд", 429, headers={"Retry-After": "30"})
+                return rate_limited()
             if not good:
                 return PlainTextResponse("401: нужен пароль", 401, headers={"WWW-Authenticate": 'Basic realm="subs"'})
             request.state.actor = webauth.parse_basic(header)[0]

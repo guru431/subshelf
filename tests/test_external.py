@@ -183,6 +183,22 @@ def never_panel(server):
     pytest.fail("Запрос панели для внешней группы")
 
 
+def test_sync_relays_latest_external_traffic_header_when_enabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("SUBS_SOURCE_DROP_PERCENT", "50")
+    header = "upload=1; download=2; total=0; expire=1798761600"
+    monkeypatch.setattr(external, "fetch_links", lambda _: external.extract_links(
+        (f"#subscription-userinfo: {header}\n" + NODE).encode()))
+    with closing(db.connect(":memory:")) as c:
+        group = db.create_group(c, "other", "Other VPN", [], [], "", NOW, upstream=SOURCE)
+        db.set_policy(c, group.slug, group.version, paused=False, strict=False, isolated=False,
+                      userinfo=True, unpublish=None)
+        run_sync(c, never_panel, tmp_path, lambda: NOW)
+        assert f'Header set subscription-userinfo "{header}"' in (tmp_path / ".htaccess").read_text("utf-8")
+        monkeypatch.setattr(external, "fetch_links", lambda _: external.extract_links(NODE.encode()))
+        run_sync(c, never_panel, tmp_path, lambda: NOW)
+        assert "subscription-userinfo" not in (tmp_path / ".htaccess").read_text("utf-8")
+
+
 def test_sync_publishes_only_nodes_handles_stale_and_unavailable_source(tmp_path, monkeypatch):
     path = tmp_path / "pub"
     monkeypatch.setattr(external, "fetch_links", lambda url: external.extract_links(

@@ -13,6 +13,7 @@ from contextlib import ExitStack, closing
 
 from ..diagnostics import redact, RedactFilter
 from ..file_batch import replace_files
+from ..publish import uses_nb_variant
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
@@ -39,6 +40,20 @@ def _start_thread(fn: Callable[[], None]):
     t = threading.Thread(target=fn, daemon=True)
     t.start()
     return t
+
+
+def _published_links(conn, slug):
+    return conn.execute("SELECT server, transport, digest, nb_digest FROM publication_links WHERE slug=?",
+                        (slug,)).fetchall()
+
+
+def _expected_digests(rows, user_agent):
+    column = "nb_digest" if uses_nb_variant(user_agent) else "digest"
+    return {(r["server"], r["transport"]): r[column] for r in rows}
+
+
+def _current_target(server, revision):
+    return server is not None and server.enabled and server.revision == revision
 
 
 class Worker:
@@ -77,8 +92,8 @@ class Worker:
                 try:
                     self.tick()
                     failures = 0
-                except Exception as error:
-                    log.error("Ошибка цикла: %s", error)
+                except Exception:
+                    log.exception("Ошибка цикла")
                     failures = min(failures + 1, 7)
                 (self.stop.wait if self.sleep is time.sleep else self.sleep)(interval * 2**failures)
         finally:
@@ -192,11 +207,11 @@ class Worker:
                         cdb.clear_worker_error(c, name)
                     break                            # слот — следующему: tick вернёт канал, обычные каналы первыми
         except Exception as error:
-            log.error("Канал %s: %s", name, error)
+            log.exception("Ошибка проверки канала %s", name)
             try:
                 cdb.requeue_failed_channel(c, name, self.now(), redact(f"{type(error).__name__}: {error}"))
-            except Exception as retry:
-                log.error("Возврат в очередь: %s", retry)
+            except Exception:
+                log.exception("Ошибка возврата в очередь")
         finally:
             stack.close()
 
@@ -230,16 +245,15 @@ class Worker:
         if egress.ok:
             url = f"{self.public_base}/{group.token}"
             domains = parse.domain_index(x for x in sdb.list_servers(s) if x.name in allowed)
+            published = _published_links(s, group.slug)
             for client in dict.fromkeys(t.cell[1] for t in taken):
-                links[client], subs_status[client] = self._links(s, ch, client, url, domains)
+                ua = settings.get(s, f"check_ua_{client}")
+                links[client], subs_status[client] = self._links(ch, ua, url, domains)
                 if links[client] is None:
                     continue
-                expected = s.execute("SELECT server, transport, digest, nb_digest FROM publication_links WHERE slug=?",
-                                     (group.slug,))
-                for row in expected:
-                    pair = row["server"], row["transport"]
+                for pair, digest in _expected_digests(published, ua).items():
                     spec = links[client].get(pair)
-                    if spec and sdb.fingerprint(spec.key()) != row["nb_digest" if client == "nekobox" else "digest"]:
+                    if spec and sdb.fingerprint(spec.key()) != digest:
                         links[client][pair] = None
         if (not ch.alerts_off and destination(s)
                 and any("файл получен напрямую" in text for text in subs_status.values())):
@@ -267,9 +281,8 @@ class Worker:
                             configured=bool(destination(s)), versions=current,
                             recoveries=settings.get(s, "check_recoveries") == "1")
 
-    def _links(self, s, ch, client: str, url: str, domains: dict[str, str]):
+    def _links(self, ch, ua: str, url: str, domains: dict[str, str]):
         """Подписка через канал с User-Agent клиента; не вышло — напрямую (серверы проверяются всё равно)."""
-        ua = settings.get(s, f"check_ua_{client}")
         body, err = chan.fetch_subscription(self.ex.curl, ch.kind, ch.address, url, ua)
         status = "ok" if body else f"через канал не скачалась: {err}"
         if body is None and ch.kind != "direct":
@@ -332,7 +345,7 @@ class Worker:
             try:
                 res = self._run_cell(ch, probe, server, t, links, subs_status, network)
             except Exception as e:               # ошибка кода в одной ячейке не снимает весь пакет канала
-                log.error("Ошибка проверки: %s", e)
+                log.exception("Ошибка проверки подключения")
                 res = CellResult("fail", "core", detail=f"внутренняя ошибка: {type(e).__name__}: {redact(e, ch.address)}")
             self._record(c, t, res, done, dict(observed, subscription=subs_status[t.cell[1]],
                                               has_link=None if links[t.cell[1]] is None else
@@ -427,7 +440,7 @@ class Worker:
         target = sdb.get_server(s, server)
         current = []
         for cell in named:
-            if target and target.revision == cell.revision:
+            if _current_target(target, cell.revision):
                 current.append(cell)
             else:
                 self._finish_name(c, cell, NameResult("skipped", "цель сервера изменилась, пересчитайте тест"))
@@ -457,13 +470,19 @@ class Worker:
                 for target in targets:
                     self._finish_name(c, target, NameResult("skipped", "нет прямого проводного канала"))
         dpi = [x for x in named if x.part == "dpi"]
+        if not dpi:
+            return
         configured = sdb.get_server(s, server)
-        domain = configured.domain if configured else ""
+        if not _current_target(configured, dpi[0].revision):
+            for x in dpi:
+                self._finish_name(c, x, NameResult("skipped", "цель сервера изменилась"))
+            return
+        domain = configured.domain
         ip = None
-        if domain and dpi:
+        if domain:
             from ..transports import BY_KEY
             ip = self.resolve(f"{BY_KEY['tcp-reality'].host}.{domain}") or self.resolve(domain)
-        if ip is None and dpi and configured:
+        if ip is None:
             domain = reach.published_host(configured, [k for n, k in group.pairs if n == server])
             ip = self.resolve(domain) if domain else None
         broken = self._control_path(c, s, ch, server, ip) if ip else ""
@@ -474,7 +493,7 @@ class Worker:
             current = cdb.get_channel(c, ch.name)
             if not current or not current.enabled or current.generation != x.generation:
                 res = NameResult("skipped", "канал выключен или маршрут изменился")
-            elif sdb.get_server(s, server).revision != x.revision:
+            elif not _current_target(sdb.get_server(s, server), x.revision):
                 res = NameResult("skipped", "цель сервера изменилась")
             elif ip is None:
                 res = NameResult("skipped", f"адрес сервера {server} не определился ({domain or 'нет домена'})")
@@ -484,7 +503,7 @@ class Worker:
                 try:
                     res = self.dpi_runner(self.ex.curl, ch.kind, ch.address, x.name, ip)
                 except Exception as e:           # ошибка кода в одной ячейке не снимает пакет
-                    log.error("Ошибка проверки: %s", e)
+                    log.exception("Ошибка проверки имени")
                     res = NameResult("skipped", f"внутренняя ошибка: {type(e).__name__}: {redact(e, ch.address)}")
             self._finish_name(c, x, res)
             if res.status == "frozen":           # пара «канал + сервер» в заморозке — остаток после паузы
@@ -513,7 +532,7 @@ class Worker:
         try:
             return self.dpi_runner(self.ex.curl, ch.kind, ch.address, nm.CONTROL_NAME, ip)
         except Exception as e:
-            log.error("Ошибка проверки: %s", e)
+            log.exception("Ошибка контроля пути")
             return NameResult("skipped", f"внутренняя ошибка: {type(e).__name__}: {redact(e, ch.address)}")
 
     def _run_targets(self, c, s, ch, server: str, cells: list[cdb.NameCell]) -> None:
@@ -521,14 +540,14 @@ class Worker:
         specs, why = {}, "группа проверок не найдена"
         if group is not None and group.enabled:
             domains = parse.domain_index(x for x in sdb.list_servers(s) if x.name in group.servers and x.enabled)
-            specs, why = self._links(s, ch, "happ", f"{self.public_base}/{group.token}", domains)
-            expected = {(r[0], r[1]): r[2] for r in s.execute(
-                "SELECT server,transport,digest FROM publication_links WHERE slug=?", (group.slug,))}
+            ua = settings.get(s, "check_ua_happ")
+            specs, why = self._links(ch, ua, f"{self.public_base}/{group.token}", domains)
+            expected = _expected_digests(_published_links(s, group.slug), ua)
             if expected or group.published_at:
                 specs = {pair: v for pair, v in (specs or {}).items() if pair in group.pairs
                          and sdb.fingerprint(v.key()) == expected.get(pair)}
         key, spec = nm.pick_transport(specs or {}, cdb.states(c, jobs.versions(s)), ch.name, server)
-        if sdb.get_server(s, server).revision != cells[0].revision:
+        if not _current_target(sdb.get_server(s, server), cells[0].revision):
             for x in cells:
                 self._finish_name(c, x, NameResult("skipped", "цель сервера изменилась"))
             return
@@ -541,7 +560,7 @@ class Worker:
             results = self.target_runner(self.ex, spec, ch.kind, ch.address, [x.name for x in cells],
                                          settings.probe(s).reply_url)
         except Exception as e:
-            log.error("Ошибка проверки: %s", e)
+            log.exception("Ошибка проверки цели")
             results = {x.name: NameResult("skipped", f"внутренняя ошибка: {type(e).__name__}: {redact(e, ch.address)}") for x in cells}
         for x in cells:
             r = results[x.name]

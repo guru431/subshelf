@@ -93,6 +93,14 @@ def published_token_hashes(pub_dir: Path) -> set[str] | None:
     return {db.fingerprint(name) for name in names if TOKEN_RE.fullmatch(name)}
 
 
+def _messages(value):
+    try:
+        items = json.loads(value)
+    except (TypeError, ValueError):
+        return []
+    return [item for item in items if isinstance(item, str)] if isinstance(items, list) else []
+
+
 def server_snapshot(server):
     try:
         return snapshot_from_json(server.snapshot or "{}")
@@ -309,8 +317,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                 ready = bool(g.enabled and g.published_at and not invalid and not public_base_error(cfg.public_base))
                 checks = db.serving(c, g, cfg.public_base)
                 failed = any(row["result"] != "ok" for row in checks)
-                release = db.release(c, g)
-                warnings = json.loads(release["warnings"])
+                warnings = _messages(db.release(c, g)["warnings"])
                 history = [r for r in db.external_import_history(c, g.slug) if r["series"] == g.series]
                 disabled = [n for n in g.servers if n not in servers or not servers[n].enabled]
                 report = next((r for r in runs if g.slug in r["detail"].get("groups", {})), None)
@@ -727,10 +734,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
 
     def servers_form(request, c, status=200, *, msg="", error="", draft=None, editing=""):
         last_sync = db.get_setting(c, "last_sync_at", "")
-        try:
-            problems = json.loads(db.get_setting(c, "last_sync_problems", "[]"))
-        except ValueError:
-            problems = []
+        problems = _messages(db.get_setting(c, "last_sync_problems", "[]"))
         groups = db.list_groups(c)
         servers = db.list_servers(c)
         associated = {s.name: [g for g in groups if s.name in g.servers] for s in servers}
@@ -746,7 +750,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                         plans={name: db.detach_version(items) for name, items in associated.items()},
                         draft=draft, editing=editing, associated=associated, protocols=protocols,
                         reenter=bool(draft and any(s.name == editing and s.api_token != draft.api_token for s in servers)),
-                        last_sync=last_sync, verify_tls=_verify_tls(), problems=problems if isinstance(problems, list) else [])
+                        last_sync=last_sync, verify_tls=_verify_tls(), problems=problems)
         response.headers["Cache-Control"] = "no-store"
         return response
 

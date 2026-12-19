@@ -16,6 +16,7 @@ from datetime import datetime
 from . import db, webauth
 from .checks import db as checks_db
 from .checks import jobs, settings
+from .checks.notify import notification_transport
 from .config import DEFAULT_HOME, from_env, public_base_error
 from .export import INDEX, _read_previous, qr_png
 from .ownership import RegistryMismatch, check_directories
@@ -138,10 +139,12 @@ def system_checks(cfg, conn):
             st = path.stat()
             ok = not path.is_symlink() and st.st_uid == os.geteuid() and not st.st_mode & (0o027 if path == cfg.pub_dir else 0o077)
             checks.append((path.name, ok, "права и владелец" if ok else "проверьте права и владельца"))
-    if settings.get(conn, "check_mail_to"):
+    if notification_transport() == "sendmail" and settings.get(conn, "check_mail_to").strip():
         checks.append(("sendmail", os.access("/usr/sbin/sendmail", os.X_OK), "Локальная отправка уведомлений"))
     resolver = os.getenv("SUBS_RESOLVER", "127.0.0.1")
-    checks.append(("DNS", command_ok(["/usr/bin/dig", "@" + resolver, "+time=2", "+tries=1", ".", "NS"]), resolver))
+    dig = shutil.which("dig")
+    checks.append(("DNS", bool(dig) and command_ok([dig, "@" + resolver, "+time=2", "+tries=1", ".", "NS"]),
+                   resolver if dig else "Не найден dig в PATH"))
     return checks
 
 

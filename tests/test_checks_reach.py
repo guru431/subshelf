@@ -6,6 +6,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from ipaddress import ip_address
+from unittest.mock import Mock
 
 import pytest
 from cryptography import x509
@@ -81,6 +82,15 @@ def test_tls_probe_needs_an_answer_not_just_a_connect():
         assert not s.ok and s.issue == "timeout"
     finally:
         srv.close()
+
+
+def test_tls_probe_recognizes_alert_without_reason(monkeypatch):
+    sock = Mock()
+    monkeypatch.setattr("subs.checks.reach._connect", lambda *args: sock)
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", Mock(side_effect=ssl.SSLError("tlsv1 alert protocol version")))
+    result = tls_probe("direct", "", "target.example.org", 443)
+    assert result.ok and "alert protocol version" in result.detail
+    sock.close.assert_called_once()
 
 
 def test_tls_probe_rejects_early_eof():

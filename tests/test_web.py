@@ -139,6 +139,18 @@ def test_groups_page_survives_broken_checks_db(web, tmp_path, monkeypatch):
     assert r.status_code == 200 and db.get_group(conn, "family").token not in r.text and "data-share" in r.text
 
 
+@pytest.mark.parametrize("warnings", ["{bad-json", "42", '[{"detail": "bad-data"}]'])
+def test_groups_page_survives_invalid_release_warnings(web, tmp_path, warnings):
+    client, conn, _ = web
+    client.post("/groups/new", data=FORM)
+    publish_local(tmp_path / "pub", db.get_group(conn, "family"), conn)
+    with conn:
+        conn.execute("INSERT INTO releases VALUES ('family','digest','version',?)", (warnings,))
+    response = client.get("/")
+    assert response.status_code == 200 and "Семья" in response.text
+    assert "bad-data" not in response.text and "bad-json" not in response.text
+
+
 def test_partial_group_card_shows_its_sync_diagnostic(web, tmp_path):
     c, conn, _ = web
     c.post("/groups/new", data=FORM)
@@ -266,6 +278,22 @@ def test_external_section_displays_imported_addresses_without_credentials(web, t
     detail = client.get("/external/source").text
     assert "Новый источник" in detail and "next.example" in detail and "vmess.example" not in detail
     assert "Уведомление" not in detail and client.get(path).text == "https://next.example/sub"
+
+
+@pytest.mark.parametrize("invalid", [{"expire": "bad-date"}, {"expire": 253402300800},
+                                    {"expire": False, "download": "invalid"}])
+def test_invalid_provider_values_do_not_hide_valid_usage(web, invalid):
+    client, conn, _ = web
+    group = db.create_group(conn, "source", "Внешняя", [], [], "", T0, upstream="https://provider.example/source")
+    traffic = dict(upload=1024, total=0, **invalid)
+    with conn:
+        db.record_external_import(conn, group.slug, set(), T0)
+        conn.execute("UPDATE external_import_history SET formats=?",
+                     (json.dumps({"provider": {"traffic": traffic}}),))
+    response = client.get("/external/source")
+    assert response.status_code == 200 and "1 КиБ" in response.text and "Без лимита" in response.text
+    assert "Срок действия" not in response.text and "Загружено" not in response.text
+    assert client.get("/").status_code == 200
 
 
 def test_dashboard_at_domain_root_without_prefix(tmp_path, web_auth):
@@ -481,6 +509,9 @@ def test_add_server(web):
     assert r.status_code == 303
     s = db.get_server(conn, "fi01")
     assert (s.country, s.enabled, s.position) == ("FI", True, 2)
+    page = c.get("/servers")
+    card = page.text.partition('id="server-fi01"')[2].partition("</article>")[0]
+    assert page.status_code == 200 and "Проверьте сервер, чтобы получить список протоколов." in card
 
 
 def test_servers_page_shows_last_sync_and_problems(web):

@@ -236,12 +236,17 @@ def set_channel(conn, name: str, /, **fields) -> bool:
         raise ValueError(f"неизвестные поля канала: {', '.join(sorted(bad))}")
     if not fields:
         return False
-    values = [int(v) if isinstance(v, bool) else v for v in fields.values()]
     with nullcontext() if conn.in_transaction else conn:
-        if fields.get("enabled"):
+        if fields.get("enabled") or fields.keys() & {"title", "kind", "address", "expect", "klass", "note"}:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             channel = get_channel(conn, name)
             if channel is not None:
-                validate_channel(replace(channel, enabled=True))
+                if "enabled" in fields and fields["enabled"] in (0, 1):
+                    fields["enabled"] = bool(fields["enabled"])
+                updated = validate_channel(replace(channel, **fields))
+                fields = {key: getattr(updated, key) for key in fields}
+        values = [int(v) if isinstance(v, bool) else v for v in fields.values()]
         result = conn.execute(f"UPDATE channels SET {', '.join(f'{k}=?' for k in fields)} WHERE name=?",
                               (*values, name))
         if fields.get("alerts_off"):

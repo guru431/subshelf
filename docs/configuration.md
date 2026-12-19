@@ -19,7 +19,7 @@ Use one protected environment file for all units and cron jobs. Defaults below r
 | `SUBS_FINGERPRINT` | `firefox`. Empty omits the explicit fingerprint. |
 | `SUBS_SERVER_ALIASES` | Empty JSON object. Map private server identifiers to public display names. |
 | `SUBS_DNS_PREFIXES` | Empty JSON object. Map transport keys to unique DNS labels, for example `{"tcp-tls":"edge"}`. |
-| `SUBS_NB_UA` | `neko`. Case-insensitive literal alternatives such as `neko|exclave|matsuri`. |
+| `SUBS_NB_UA` | Defaults to `neko`. Use case-insensitive literal alternatives such as `neko\|exclave\|matsuri`. The worker and serving checks use the configured User-Agent to select the expected file. |
 | `SUBS_NB_KEEP_FP`, `SUBS_NB_FILTER_XHTTP` | Both `0`. Set to `1` to keep fingerprints or discard XHTTP when there is another managed link. Imported profiles preserve their parameters. |
 | `SUBS_SOURCE_PORTS` | Empty allows all HTTPS ports. Otherwise a comma-separated list such as `443,8443`. |
 | `SUBS_SOURCE_UA` | Default provider request User-Agent is v2rayN. |
@@ -29,12 +29,12 @@ Use one protected environment file for all units and cron jobs. Defaults below r
 | `SUBS_RESOLVER`, `SUBS_CONTROL_NAME` | `127.0.0.1`, `www.example.com`. An empty control name skips the path control. |
 | `SUBS_OPEN_CONTROLS`, `SUBS_CLOSED_CONTROLS` | `ya.ru` and `ipinfo.io,api.ip.sb`. Use independent controls. Mixed results are inconclusive. |
 | `SUBS_NAME_ASNS`, `SUBS_NAME_TLDS` | `AS13238`, `.ru`. Comma-separated sets for the Russian name rule. Unknown ASN leaves the rule unverified. |
-| `SUBS_ASN_DB` | Optional local UTF-8 file with one CIDR, ASN and optional provider name per line. Name lookups use longest-prefix match and skip Cymru. |
+| `SUBS_ASN_DB` | Optional local UTF-8 file with one CIDR, ASN and optional provider name per line, for example `192.0.2.0/24 AS64496 Example`. Invalid lines are skipped and logged by line number. Name lookups use longest-prefix match and skip Cymru. |
 | `SUBS_WHITELIST_URL` | HTTPS whitelist override. Default below. |
 | `SUBS_ALLOW_PRIVATE_CHECKS` | `0`. Explicit `1` permits HTTP and private measurement endpoints. |
 | `SUBS_CHECK_MAIL_TO`, `SUBS_CHECK_MAIL_FROM` | Empty recipient disables mail. Sender defaults to `subshelf@localhost`. |
 | `SUBS_CHECK_DASHBOARD_URL` | Optional private dashboard link in mail. |
-| `SUBS_NOTIFY_TRANSPORT` | `sendmail`, `webhook`, `ntfy` or `telegram`. Choose one. |
+| `SUBS_NOTIFY_TRANSPORT` | Defaults to `sendmail`. Set `webhook`, `ntfy` or `telegram` to use a remote service. |
 | `SUBS_NOTIFY_URL` | Required public HTTPS endpoint for webhook JSON or ntfy text. |
 | `SUBS_TELEGRAM_TOKEN`, `SUBS_TELEGRAM_CHAT` | Private bot token and destination for Telegram. |
 

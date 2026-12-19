@@ -13,7 +13,7 @@ from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .external import node_addresses, source_url
+from .external import node_addresses, source_url, valid_traffic_field
 from .model import client_id
 from .storage import local_day, open_database
 from .transports import BY_KEY, GROUP_PREFIX, MANAGED, TRANSPORTS, client_email
@@ -719,18 +719,34 @@ def external_import_nodes(conn, slug):
     return json.loads(row["nodes"]) if row else None
 
 
+def _import_formats(value):
+    try:
+        formats = json.loads(value)
+    except (TypeError, ValueError):
+        return {}
+    return formats if isinstance(formats, dict) else {}
+
+
 def external_provider_info(conn, group: Group) -> dict:
     row = conn.execute("SELECT formats FROM external_import_history WHERE slug=? ORDER BY id DESC LIMIT 1",
                        (group.slug,)).fetchone()
-    formats = json.loads(row["formats"]) if row else {}
-    return formats.get("provider", {}) if formats.get("series", 1) == group.series else {}
+    formats = _import_formats(row["formats"]) if row else {}
+    provider = formats.get("provider")
+    if formats.get("series", 1) != group.series or not isinstance(provider, dict):
+        return {}
+    traffic = provider.pop("traffic", None)
+    if isinstance(traffic, dict):
+        values = {k: v for k, v in traffic.items() if valid_traffic_field(k, v)}
+        if values:
+            provider["traffic"] = values
+    return provider
 
 
 def external_import_history(conn, slug: str) -> list[dict]:
     rows = [dict(row) for row in conn.execute(
         "SELECT * FROM external_import_history WHERE slug=? ORDER BY id DESC", (slug,))]
     for row in rows:
-        formats = json.loads(row["formats"])
+        formats = _import_formats(row["formats"])
         row["series"] = formats.get("series", 1)
         row["formats"] = formats.get("accepted", formats)
         row["rejections"] = formats.get("rejected", {})

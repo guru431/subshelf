@@ -55,6 +55,19 @@ def test_channels_roundtrip_and_validation(conn):
         cdb.set_channel(conn, "mts", name="other")
 
 
+def test_enable_validates_and_normalizes_the_updated_route(conn):
+    cdb.set_channel(conn, "mts", enabled=False)
+    before = cdb.get_channel(conn, "mts")
+    with pytest.raises(ValueError, match="хост:порт"):
+        cdb.set_channel(conn, "mts", enabled=True, address="proxy.example.org")
+    assert cdb.get_channel(conn, "mts") == before
+    cdb.set_channel(conn, "mts", enabled=True, address=" Proxy.example.org:8080 ", expect="asn:as64497")
+    updated = cdb.get_channel(conn, "mts")
+    assert updated.enabled and updated.address == "proxy.example.org:8080" and updated.expect == "asn:AS64497"
+    with pytest.raises(ValueError):
+        cdb.set_channel(conn, "mts", expect="")
+
+
 @pytest.mark.parametrize("recovery", ["restart", "defer"])
 def test_requeued_cells_keep_one_change_job(conn, recovery):
     change, _ = cdb.create_job(conn, "change", "changed", [CELL], T0)

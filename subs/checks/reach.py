@@ -164,7 +164,7 @@ def _tls_over_tls(sock: socket.socket, ctx: ssl.SSLContext, name: str | None, ti
                 return
             data = sock.recv(16384)
         except ssl.SSLError as error:
-            raise OSError(f"TLS до прокси: {error.reason or error}") from error
+            raise OSError(f"TLS до прокси: {getattr(error, 'reason', None) or error}") from error
         if not data:
             raise ssl.SSLEOFError("туннель закрыт до ответа цели")
         incoming.write(data)
@@ -203,9 +203,10 @@ def tls_probe(kind: str, address: str, host: str, port: int, timeout: float = TI
     except TimeoutError:
         return Stage(False, time.monotonic() - t0, "таймаут ответа на ClientHello", "timeout")
     except ssl.SSLError as e:
-        if not (e.reason and "ALERT" in e.reason):
-            return Stage(False, time.monotonic() - t0, f"рукопожатие не завершилось: {e.reason or e}", "tls")
-        return Stage(True, time.monotonic() - t0, f"TLS: {e.reason}")
+        reason = getattr(e, "reason", None)
+        if "ALERT" not in f"{reason or ''} {e}".upper():
+            return Stage(False, time.monotonic() - t0, f"рукопожатие не завершилось: {reason or e}", "tls")
+        return Stage(True, time.monotonic() - t0, f"TLS: {reason or e}")
     except OSError as e:
         return Stage(False, time.monotonic() - t0, f"соединение оборвалось: {e}", "closed")
     finally:

@@ -1,20 +1,18 @@
 """Состояние ячеек и правила писем (spec §9, §9а): когда писать, о чём молчать, одной сводкой."""
 from __future__ import annotations
 
-import os
 import json
 import secrets
 
 from ..diagnostics import redact
 from ..db import write_transaction
-import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from email.message import EmailMessage
 
 from ..transports import BY_KEY
 from . import db as cdb
 from .cores import BY_CLIENT
+from .notify import send_digest
 
 STATUS_RU = {"ok": "работает", "degraded": "деградация", "fail": "не работает",
              "unsupported": "клиент не поддерживает", "skipped": "не проверялось", "new": "новая"}
@@ -26,7 +24,6 @@ STAGE_RU = {"net": "сеть до сервера", "core": "ядро не зап
 GRACE_DAYS = 7       # без «разметка закончена» алерты по каналу включаются сами через неделю
 MASS_MIN_CELLS = 4   # одна упавшая ячейка из одной проверенной — не «массовый отказ»
 MASS_MIN_SERVERS = 3  # пакет по одному-двум серверам (после изменения, ручной) о канале не говорит
-MAIL_FROM = '"Subshelf checks" <subshelf@localhost>'
 
 
 @dataclass
@@ -304,13 +301,4 @@ def flush(conn, send, mail_to: str, dashboard_url: str, now: str, versions=None)
 
 
 def send_mail(subject: str, body: str, to: str) -> None:
-    """Отправка через локальный sendmail-совместимый MTA."""
-    if os.getenv("SUBS_NOTIFY_TRANSPORT", "sendmail") != "sendmail":
-        from .notify import send_digest
-        send_digest(subject, body)
-        return
-    msg = EmailMessage()
-    msg["Subject"], msg["From"], msg["To"] = subject, os.environ.get("SUBS_CHECK_MAIL_FROM", MAIL_FROM), to
-    msg.set_content(body)
-    subprocess.run(["/usr/sbin/sendmail", "-t", "-oi"], input=msg.as_bytes(), check=True, timeout=60,
-                   env={"PATH": "/usr/bin:/bin"})
+    send_digest(subject, body, to)

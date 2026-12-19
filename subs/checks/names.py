@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import math
 import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 from functools import lru_cache
@@ -377,7 +379,12 @@ def gather_info(names: list[str], servers, lookup: Lookup, ru_rule: bool, budget
 
 
 def dig(qtype: str, name: str) -> list[str]:
-    r = subprocess.run(["/usr/bin/dig", "+short", "+time=2", "+tries=1", "@" + os.getenv("SUBS_RESOLVER", "127.0.0.1"), qtype, name],
+    executable = shutil.which("dig")
+    if not executable:
+        logging.getLogger(__name__).warning("Для проверки имён нужна программа dig в PATH")
+        return []
+    resolver = os.getenv("SUBS_RESOLVER", "127.0.0.1")
+    r = subprocess.run([executable, "+short", "+time=2", "+tries=1", "@" + resolver, qtype, name],
                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=6, env=child_env())
     return [ln.strip() for ln in r.stdout.splitlines() if ln.strip() and not ln.startswith(";")]
 

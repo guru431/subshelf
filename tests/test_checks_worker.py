@@ -14,7 +14,7 @@ from subs.checks import jobs
 from subs.checks import names as nm
 from subs.checks import reach
 from subs.checks.names import NameResult
-from subs.checks.parse import identify
+from subs.checks.parse import identify, parse_vless, split_subscription
 from subs.checks.runner import CellResult, Stage
 from subs.checks.worker import COOLDOWN, MAX_CHANNELS, Worker
 from subs.links import build_link, remark
@@ -136,7 +136,7 @@ def test_worker_retries_after_failed_tick(env, monkeypatch, caplog):
     with pytest.raises(KeyboardInterrupt):
         worker.run_forever()
     assert calls == ["tick", "tick"]
-    assert "database is locked" in caplog.text
+    assert "database is locked" in caplog.text and "in tick" in caplog.text
 
 
 def test_run_channel_checks_every_cell_in_order(env):
@@ -348,6 +348,28 @@ def test_worker_rejects_stale_served_link_and_skips_superseded_job(env):
     results = cdb.history(c, ("home", "happ", "pl01", "ws"))
     assert len(results) == 1 and results[0]["stage"] == "version"
     assert not runner.calls
+
+
+def test_link_verification_uses_served_variant_for_each_user_agent(env, monkeypatch):
+    s, c = env.subs(), env.checks()
+    monkeypatch.setenv("SUBS_NB_UA", "neko|custom")
+    sdb.set_setting(s, "check_ua_happ", "Custom/1")
+    sdb.set_setting(s, "check_ua_nekobox", "Standard/1")
+    subscription = body(["pl01"])
+    spec = parse_vless(split_subscription(subscription)[0])
+    assert identify(spec, DOMAINS) == ("pl01", "tcp-tls")
+    with s:
+        s.execute("INSERT INTO publication_links VALUES ('my','pl01','tcp-tls','other',?)",
+                  (sdb.fingerprint(spec.key()),))
+    enqueue(env, channels=["home"], servers=["pl01"], transports=["tcp-tls"])
+    runner = Runner()
+    worker = make(env, Ex(sub=subscription), runner)
+    queries = []
+    s.set_trace_callback(queries.append)
+    worker._run_taken(c, s, cdb.get_channel(c, "home"), cdb.take_cells(c, "home", T0, claim=False))
+    assert [call[2] for call in runner.calls] == ["happ"]
+    assert cdb.history(c, ("home", "nekobox", "pl01", "tcp-tls"))[0]["stage"] == "version"
+    assert len([q for q in queries if "nb_digest" in q]) == 1
 
 
 def test_late_result_from_previous_route_is_history_only(env):
@@ -696,6 +718,36 @@ def test_name_test_skips_changed_server_before_network(env):
     make(env, Ex(), Runner(), resolve=lambda _: pytest.fail("unexpected DNS")).run_channel("home")
     cells = cdb.name_cells(env.checks(), tid)
     assert len(cells) == 2 and all(r["status"] == "skipped" and "цель" in r["detail"] for r in cells)
+
+
+@pytest.mark.parametrize("channel", ["home", "mts"])
+def test_name_test_skips_server_removed_during_checks(env, channel, monkeypatch):
+    tid = name_test(env, ["test.example.org"], ["pl01"], channels=[channel])
+    s, c = env.subs(), env.checks()
+    ex = Ex(sub=body(["pl01"]))
+    curl = ex.curl
+
+    def remove_server():
+        sdb.detach_server(s, "pl01")
+        sdb.remove_server(s, "pl01", "removed", T0)
+
+    def remove_on_fetch(args, timeout, stdin=""):
+        if "subscriptions.example.org" in stdin:
+            remove_server()
+        return curl(args, timeout, stdin)
+
+    def remove_on_control(curl, kind, address, name, ip):
+        assert name == nm.CONTROL_NAME
+        remove_server()
+        return NameResult("ok")
+
+    monkeypatch.setattr(ex, "curl", remove_on_fetch)
+    target = Target()
+    make(env, ex, Runner(), dpi_runner=remove_on_control, target_runner=target,
+         resolve=lambda host: "192.0.2.43").run_channel(channel)
+    cells = cdb.name_cells(c, tid)
+    assert cells and all(r["status"] == "skipped" and "цель" in r["detail"] for r in cells)
+    assert not cdb.worker_errors(c) and not target.calls
 
 
 def test_cancelling_last_event_clears_retry(env):

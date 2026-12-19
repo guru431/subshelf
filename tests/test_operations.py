@@ -105,6 +105,29 @@ def test_publisher_matches_variants_and_rejects_non_tokens(tmp_path, monkeypatch
     assert extra.is_file() and not (tmp_path / TOKEN).exists()
 
 
+@pytest.mark.parametrize("sessions", ["0", "1"])
+def test_login_rate_limit_returns_retry_after(tmp_path, monkeypatch, sessions):
+    cfg = from_env({"SUBS_HOME": str(tmp_path), "SUBS_WEB_SESSIONS": sessions})
+    webauth.set_password(cfg.web_auth, "admin", "test-password", iterations=1000)
+    monkeypatch.setattr(webauth, "check", Mock(return_value=False))
+    clock = Mock()
+    clock.monotonic.return_value = 10
+    monkeypatch.setattr("subs.web.access.time", clock)
+    with TestClient(create_app(cfg, now=lambda: AT), base_url=BASE) as client:
+        def attempt():
+            if cfg.web_sessions:
+                return client.post("/login", data={"user": "admin", "password": "bad"}, headers={"Origin": BASE})
+            return client.get("/", auth=("admin", "bad"))
+
+        for _ in range(12):
+            assert attempt().status_code == 401
+        denied = attempt()
+        assert denied.status_code == 429 and denied.headers.get("retry-after") == "30"
+        assert webauth.check.call_count == 12
+        clock.monotonic.return_value += 30
+        assert attempt().status_code == 401 and webauth.check.call_count == 13
+
+
 def test_cookie_session_origin_csrf_logout_and_audit(tmp_path):
     cfg = from_env({"SUBS_HOME": str(tmp_path), "SUBS_WEB_SESSIONS": "1"})
     webauth.set_password(cfg.web_auth, "admin", "test-password", iterations=1000)
@@ -214,6 +237,52 @@ def test_operation_digest_retries_without_sql_lock(tmp_path):
         assert not checks.pending_notes(queue)
 
 
+def test_system_checks_use_active_notification_transport_and_dig_path(tmp_path, monkeypatch):
+    from subs import doctor
+
+    cfg = from_env({"SUBS_HOME": str(tmp_path / "empty")})
+    probe = Mock(return_value=True)
+    monkeypatch.setattr(doctor, "command_ok", probe)
+    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/opt/tools/" + name)
+    monkeypatch.setenv("SUBS_NOTIFY_TRANSPORT", "webhook")
+    with closing(db.connect(":memory:")) as registry:
+        db.set_setting(registry, "check_mail_to", "operator@example.org")
+        report = {name: ok for name, ok, _ in doctor.system_checks(cfg, registry)}
+        assert report["DNS"] and "sendmail" not in report
+        assert probe.call_args.args[0][0] == "/opt/tools/dig"
+        monkeypatch.setattr(doctor.shutil, "which", lambda name: None)
+        assert any(name == "DNS" and not ok and "dig" in why for name, ok, why in doctor.system_checks(cfg, registry))
+        assert probe.call_count == 1
+
+
+def test_default_digest_transport_uses_configured_recipient(monkeypatch):
+    monkeypatch.delenv("SUBS_NOTIFY_TRANSPORT", raising=False)
+    monkeypatch.setenv("SUBS_CHECK_MAIL_TO", "default@example.org")
+    send = Mock()
+    monkeypatch.setattr(subprocess, "run", send)
+    with closing(db.connect(":memory:")) as registry, closing(checks.connect(":memory:")) as queue:
+        db.set_setting(registry, "check_mail_to", "operator@example.org")
+        checks.operation_note(queue, "sync", "event", AT)
+        checks.operation_note(queue, "sync", "event", AT)
+        assert alerts.flush(queue, alerts.send_mail, notify.destination(registry), "", AT) == 1
+        assert b"To: operator@example.org" in send.call_args.kwargs["input"]
+    notify.send_digest("Report", "Message https://node.example.org/private-path")
+    assert b"To: default@example.org" in send.call_args.kwargs["input"]
+    assert b"private-path" not in send.call_args.kwargs["input"]
+
+
+@pytest.mark.parametrize("url", ["", "http://events.example.org", "https://user:private@events.example.org"])
+def test_invalid_notification_url_is_delivery_error(monkeypatch, url):
+    monkeypatch.setenv("SUBS_NOTIFY_TRANSPORT", "webhook")
+    monkeypatch.setenv("SUBS_NOTIFY_URL", url)
+    client = Mock()
+    monkeypatch.setattr(notify.httpx, "Client", client)
+    with pytest.raises(OSError, match="HTTPS") as error:
+        notify.send_digest("Report", "Message")
+    assert "private" not in str(error.value)
+    client.assert_not_called()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX flock")
 def test_cli_sync_takes_exclusive_lock(tmp_path):
     import fcntl
@@ -226,11 +295,12 @@ def test_cli_sync_takes_exclusive_lock(tmp_path):
         os.close(fd)
 
 
-def test_offline_asn_uses_specific_entry_without_external_asn_lookup(tmp_path, monkeypatch):
+def test_offline_asn_uses_specific_entry_without_external_asn_lookup(tmp_path, monkeypatch, caplog):
     from subs.checks import channels
 
     networks = tmp_path / "networks"
-    networks.write_text("192.0.2.0/24 AS64496 One\n192.0.2.0/28 AS64497 Two\n")
+    networks.write_bytes(b"192.0.2.0/24 AS64496 One\n192.0.2.3/32\nbad-secret AS64496\n"
+                         b"192.0.2.3/32 invalid\n\xff\n192.0.2.0/28 AS64497 Two\n")
     monkeypatch.setenv("SUBS_ASN_DB", str(networks))
 
     def curl(args, *rest):
@@ -239,6 +309,8 @@ def test_offline_asn_uses_specific_entry_without_external_asn_lookup(tmp_path, m
 
     result = channels.check_egress(curl, "direct", "", "asn:AS64497")
     assert result.ok and result.asn == "AS64497" and result.org == "Two"
+    assert all(f"строка {n}" in caplog.text for n in (2, 3, 4, 5))
+    assert "bad-secret" not in caplog.text
 
 
 def test_migration_of_unversioned_registry_with_publication(tmp_path):

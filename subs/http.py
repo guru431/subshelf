@@ -10,5 +10,6 @@ def request(client, method, path, *, limit=16 << 20, **options):
                 raise httpx.DecodingError("Слишком большой ответ")
             body.extend(block)
         return httpx.Response(response.status_code, headers=[
-            (k, v) for k, v in response.headers.multi_items() if k != "content-encoding"
+            (k, v) for k, v in response.headers.multi_items()
+            if k not in {"content-encoding", "content-length", "transfer-encoding"}
         ], content=bytes(body), request=response.request)

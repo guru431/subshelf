@@ -55,6 +55,10 @@ def nb_pattern():
     return pattern
 
 
+def uses_nb_variant(user_agent: str) -> bool:
+    return re.search(nb_pattern(), user_agent, re.I) is not None
+
+
 def nb_variant(links):
     if os.getenv("SUBS_NB_FILTER_XHTTP") == "1":
         filtered = [s for s in links if "xhttp" not in parse_qs(urlsplit(s).query).get("type", [])]
@@ -228,7 +232,7 @@ def served_problems(pub_dir: Path, public_base: str, token: str, user_agents: di
         expected = {key.lower(): value.replace("%%", "%") for key, value in
                     re.findall(r'Header set ([\w-]+) "([^"]*)"', block)}
     for client, ua in user_agents.items():
-        name = token + NB_SUFFIX if re.search(nb_pattern(), ua, re.I) else token
+        name = token + NB_SUFFIX if uses_nb_variant(ua) else token
         try:
             want = (pub_dir / name).read_text(encoding="utf-8")
             code, headers, text = get(f"{public_base}/{token}", ua)

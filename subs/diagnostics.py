@@ -22,5 +22,11 @@ def redact(error, *secrets):
 class RedactFilter(logging.Filter):
     def filter(self, record):
         record.msg, record.args = redact(record.getMessage()), ()
-        record.exc_info = record.exc_text = None
+        if record.exc_info:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+            record.exc_info = None
+        if record.exc_text:
+            record.exc_text = redact(record.exc_text)
+        if record.stack_info:
+            record.stack_info = redact(record.stack_info)
         return True

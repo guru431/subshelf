@@ -1,7 +1,9 @@
 """Queue operational events alongside health checks. Never include a subscription URL."""
 from contextlib import closing
 from datetime import datetime
+from email.message import EmailMessage
 import os
+import subprocess
 
 import httpx
 
@@ -10,14 +12,33 @@ from .. import db as registry
 from ..config import public_host
 from ..diagnostics import redact
 
+MAIL_FROM = '"Subshelf checks" <subshelf@localhost>'
+
+
+def notification_transport():
+    return os.getenv("SUBS_NOTIFY_TRANSPORT", "sendmail")
+
 
 def destination(conn):
-    transport = os.getenv("SUBS_NOTIFY_TRANSPORT", "sendmail")
+    transport = notification_transport()
     return settings.get(conn, "check_mail_to").strip() if transport == "sendmail" else transport
 
 
-def send_digest(title, body):
-    transport = os.environ["SUBS_NOTIFY_TRANSPORT"]
+def send_digest(title, body, to=None):
+    transport = notification_transport()
+    if transport == "sendmail":
+        if to is None:
+            # The queue already redacts the digest before appending the private dashboard link.
+            to = os.getenv("SUBS_CHECK_MAIL_TO", "").strip()
+            body = redact(body)
+        if not to:
+            raise OSError("Укажите получателя уведомлений")
+        msg = EmailMessage()
+        msg["Subject"], msg["From"], msg["To"] = title, os.getenv("SUBS_CHECK_MAIL_FROM", MAIL_FROM), to
+        msg.set_content(body)
+        subprocess.run(["/usr/sbin/sendmail", "-t", "-oi"], input=msg.as_bytes(), check=True, timeout=60,
+                       env={"PATH": "/usr/bin:/bin"})
+        return
     body = redact(body)
     if transport == "telegram":
         token = os.environ.get("SUBS_TELEGRAM_TOKEN", "")
@@ -35,11 +56,13 @@ def send_digest(title, body):
     try:
         target = httpx.URL(url)
         if target.scheme != "https" or not public_host(target.host) or target.userinfo:
-            raise ValueError("Проверьте HTTPS-адрес уведомлений")
+            raise OSError("Проверьте HTTPS-адрес уведомлений")
         with httpx.Client(timeout=10, trust_env=False) as http, http.stream("POST", target, **options) as response:
             if not response.is_success:
                 raise OSError(f"HTTP {response.status_code}")
-    except (httpx.HTTPError, httpx.InvalidURL):
+    except (httpx.InvalidURL, ValueError):
+        raise OSError("Проверьте HTTPS-адрес уведомлений") from None
+    except httpx.HTTPError:
         raise OSError("Не удалось доставить уведомление") from None
 
 
