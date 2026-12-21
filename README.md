@@ -174,3 +174,7 @@ The dashboard reads the local registries. Opening a traffic report does not poll
 | [Server inventory](examples/servers.json) and [channel inventory](examples/channels.json) | Bulk import examples |
 | [Connection checks](docs/deployment.md#run-checks) | Worker setup, client cores, schedules and alerts |
 | [Backup and restore](docs/deployment.md#preserve-an-existing-installation) | Preserve the registry, publication files and access across upgrades |
+
+## Contributors
+
+[Codex](https://github.com/codex) and [Claude](https://github.com/claude) assist with this project.
