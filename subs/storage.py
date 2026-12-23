@@ -62,13 +62,20 @@ def _connect_file(path):
     # SQLite locks. Only open a new file, and finish closing it before
     # another thread can start using it through SQLite.
     with _creation_lock:
+        # On Windows O_EXCL can still follow a dangling symlink and create
+        # its target. Inspect the directory entry before attempting creation.
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-        except FileExistsError:
-            if not stat.S_ISREG(path.lstat().st_mode):
-                raise OSError("Expected a regular database file") from None
-        else:
-            os.close(fd)
+            info = path.lstat()
+        except FileNotFoundError:
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            except FileExistsError:
+                pass  # Another process created it first.
+            else:
+                os.close(fd)
+            info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("Expected a regular database file")
     return sqlite3.connect(path.absolute().as_uri() + "?mode=rw", uri=True, timeout=30)
 
 
