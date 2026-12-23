@@ -78,11 +78,7 @@ class Worker:
     # --- цикл -----------------------------------------------------------------
 
     def run_forever(self, interval: float = 2.0) -> None:
-        c = self.cconn()
-        try:
-            cdb.requeue_running(c)          # задание, оборванное перезапуском, — снова в очередь
-        finally:
-            c.close()
+        recovering = True
         failures = 0
         if threading.current_thread() is threading.main_thread() and self.sleep is time.sleep:
             for sig in (signal.SIGINT, signal.SIGTERM):
@@ -90,10 +86,15 @@ class Worker:
         try:
             while not self.stop.is_set():
                 try:
+                    # До восстановления очереди не запускаем проверки и не обновляем метку worker.
+                    if recovering:
+                        with closing(self.cconn()) as c:
+                            cdb.requeue_running(c)
+                        recovering = False
                     self.tick()
                     failures = 0
                 except Exception:
-                    log.exception("Ошибка цикла")
+                    log.exception("Не удалось восстановить очередь проверок" if recovering else "Ошибка цикла")
                     failures = min(failures + 1, 7)
                 (self.stop.wait if self.sleep is time.sleep else self.sleep)(interval * 2**failures)
         finally:

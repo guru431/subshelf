@@ -122,20 +122,30 @@ def make(env, ex, runner, probe=None, sleeps=None, letters=None, started=None, n
                   cell_runner=runner, **extra)
 
 
-def test_worker_retries_after_failed_tick(env, monkeypatch, caplog):
-    worker = make(env, Ex(), Runner())
-    calls = []
+def test_worker_recovers_queue_before_retrying_ticks(env, monkeypatch, caplog):
+    calls, sleeps = [], []
+    worker = make(env, Ex(), Runner(), sleeps=sleeps)
+    original = cdb.requeue_running
+
+    def requeue(conn):
+        calls.append("requeue")
+        if len(calls) == 1:
+            raise sqlite3.DatabaseError("database disk image is malformed")
+        original(conn)
 
     def tick():
         calls.append("tick")
-        if len(calls) == 1:
+        if calls.count("tick") == 1:
             raise sqlite3.OperationalError("database is locked")
         raise KeyboardInterrupt
 
+    monkeypatch.setattr(cdb, "requeue_running", requeue)
     monkeypatch.setattr(worker, "tick", tick)
     with pytest.raises(KeyboardInterrupt):
         worker.run_forever()
-    assert calls == ["tick", "tick"]
+    assert calls == ["requeue", "requeue", "tick", "tick"]
+    assert sleeps == [4.0, 8.0]
+    assert "database disk image is malformed" in caplog.text
     assert "database is locked" in caplog.text and "in tick" in caplog.text
 
 
