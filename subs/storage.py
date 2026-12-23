@@ -1,9 +1,14 @@
 """Общее открытие баз. Блокировка записи нужна только при миграции."""
 import os
 import sqlite3
+import stat
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
+
+
+_creation_lock = Lock()
 
 
 def private_parent(path):
@@ -51,12 +56,27 @@ def migrate(conn, schema, columns, triggers):
         conn.execute("PRAGMA user_version=1")
 
 
+def _connect_file(path):
+    private_parent(path)
+    # On POSIX, closing any fd for the same inode discards the process's
+    # SQLite locks. Only open a new file, and finish closing it before
+    # another thread can start using it through SQLite.
+    with _creation_lock:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        except FileExistsError:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise OSError("Expected a regular database file") from None
+        else:
+            os.close(fd)
+    return sqlite3.connect(path.absolute().as_uri() + "?mode=rw", uri=True, timeout=30)
+
+
 def open_database(path, schema, *, migrations=(), columns=(), triggers="", read_copy=False):
-    if not read_copy and str(path) != ":memory:":
-        private_parent(path)
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        os.close(fd)
-    conn = sqlite3.connect(":memory:" if read_copy else str(path), timeout=30)
+    if read_copy or str(path) == ":memory:":
+        conn = sqlite3.connect(":memory:", timeout=30)
+    else:
+        conn = _connect_file(Path(path))
     try:
         if read_copy and Path(path).is_file():
             with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=30)) as source:

@@ -1,4 +1,7 @@
+import os
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 
 import pytest
@@ -6,6 +9,41 @@ import pytest
 from subs import db
 
 NOW = "2026-09-29T12:00:00"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process locks")
+def test_reopening_database_preserves_sqlite_locks(tmp_path):
+    path = tmp_path / "groups #1.sqlite"
+    probe = """
+import fcntl, sys
+with open(sys.argv[1], 'r+b') as f:
+    try:
+        fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+    sys.exit('SQLite lock was released')
+"""
+    with closing(db.connect(path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        with closing(db.connect(path)) as reader:
+            assert reader.execute("PRAGMA user_version").fetchone()[0] > 0
+            subprocess.run([sys.executable, "-c", probe, str(path)], check=True, timeout=5)
+
+
+def test_database_does_not_follow_symlinks(tmp_path):
+    target = tmp_path / "groups.sqlite"
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(str(exc))
+    with pytest.raises(OSError):
+        db.connect(link)
+    assert not target.exists()
+    target.touch()
+    with pytest.raises(OSError):
+        db.connect(link)
+    assert target.stat().st_size == 0
 
 
 @pytest.fixture
