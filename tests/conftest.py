@@ -66,6 +66,18 @@ def basic(user: str, password: str) -> dict[str, str]:
 
 
 @pytest.fixture
+def documentation_egress(monkeypatch):
+    """Treat the stub providers' TEST-NET addresses as simulated public exits."""
+    from subs.checks import channels
+    from subs.config import public_host
+
+    def stub(ip):
+        return ip.startswith(("192.0.2.", "198.51.100.", "203.0.113.")) or public_host(ip)
+
+    monkeypatch.setattr(channels, "public_host", stub)
+
+
+@pytest.fixture
 def web_auth(tmp_path):
     """Файл пароля дашборда (дешёвый хэш — тесты быстрые) и заголовок, с которым пускает приложение."""
     path = tmp_path / "web-auth"

@@ -108,6 +108,13 @@ For external groups, select a reference import under **Сравнить импо
 
 ## Run checks
 
+Egress checks ask ipinfo.io and api.ip.sb through the selected channel. If neither
+returns a public IP address, the worker tries Yandex, checkip.amazonaws.com and
+ifconfig.me through that same channel. A local ASN database skips the first two
+services. Without a local database, an ASN lookup may use the direct connection
+only for the public IP already observed. The reply must match that IP.
+The entire egress check has a 35-second deadline.
+
 The worker uses `curl`, and name checks use `dig` with a local DNS resolver at `127.0.0.1`. Install these tools and compatible Xray and sing-box binaries before starting checks. On Linux amd64 and arm64, run `subshelf check install-core xray VERSION` or `subshelf check install-core sing-box VERSION` to download and verify a release. The dashboard shows installed files, configured versions and the filenames reported by the running worker. Select an installed version with `subshelf check set check_core_xray VERSION` or `subshelf check set check_core_sing-box VERSION`. Let active checks finish, then restart `subshelf-checks.service`. Each cell records the core version used. Defaults reflect the Happ 4.12.0 and NekoBox 1.4.2 calibration from 2026-10-02. Repeat a local calibration with your deployed versions and routes.
 
 The dashboard and `subshelf doctor` look up `dig` in the service account's `PATH`. If it is missing, DNS details remain unknown and the log reports the missing executable.

@@ -345,7 +345,7 @@ def test_channel_email_switch_rejects_invalid_requests(web):
     assert "нет канала missing" in post(client, "/checks/channels/missing/alerts", state="off")
 
 
-def test_add_socks_channel_takes_expect_from_egress(web, monkeypatch):
+def test_add_socks_channel_takes_expect_from_egress(web, monkeypatch, documentation_egress):
     client, s, c = web
     curl = EgressCurl()
     monkeypatch.setattr(web_checks, "egress_curl", curl)

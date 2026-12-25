@@ -11,6 +11,7 @@ import time
 
 from .asn import local_networks, lookup_asn, normalize_asn
 
+from ..config import public_host
 from ..diagnostics import redact
 from dataclasses import dataclass
 from typing import Callable
@@ -20,9 +21,10 @@ from .proxy import HTTP_KINDS, HTTPProxy, authority, http_proxy
 
 Curl = Callable[..., tuple[int, str, str, float]]   # (args, timeout, stdin="") — как Exec.curl
 EGRESS_URLS = ("https://ipinfo.io/json", "https://api.ip.sb/geoip")
-# В зоне «белых списков» сервисы выше могут быть недоступны. Адрес выхода отдаёт
-# Яндекс — он в списке, а чей это адрес, спрашиваем уже напрямую, мимо канала
+# Все источники IP опрашиваем через проверяемый канал. Только ASN уже
+# подтверждённого публичного адреса можно запросить напрямую.
 ZONE_IP_URL = "https://yandex.ru/internet/api/v0/ip"
+IP_ECHO_URLS = (ZONE_IP_URL, "https://checkip.amazonaws.com/", "https://ifconfig.me/ip")
 ASN_BY_IP_URLS = ("https://ipinfo.io/{ip}/json", "https://api.ip.sb/geoip/{ip}")
 SOCKS_REPLIES = {1: "общий отказ", 2: "запрещено правилами", 3: "сеть недоступна",
                  4: "узел недоступен (или имя не резолвится)", 5: "соединение отклонено",
@@ -128,19 +130,30 @@ def parse_egress(body: str) -> tuple[str, str, str]:
     return ip, asn, org
 
 
+def _public_ip(value: str) -> str:
+    if not isinstance(value, str) or "%" in value:
+        raise ValueError("ожидался IP-адрес без идентификатора интерфейса")
+    ip = str(ipaddress.ip_address(value.strip()))
+    if not public_host(ip):
+        raise ValueError("получен непубличный IP-адрес")
+    return ip
+
+
 def _ask(curl: Curl, route: list[str], urls, errors: list[str], *, config="", need_asn=False,
          same_ip="") -> tuple[str, str, str] | None:
     """Первый сервис, ответивший адресом: (ip, asn, org)."""
     partial = None
+    # Leave room for both ASN services after the IP-only fallbacks.
+    limit = 3 if same_ip else 8
     for url in urls:
-        rc, out, err, _ = curl(["-sS", "--fail", "--max-time", "10", *route, url], 15, config)
+        rc, out, err, _ = curl(["-sS", "--fail", "--max-time", str(limit), *route, url], limit + 1, config)
         if rc != 0:
             errors.append(f"{url}: curl rc={rc} {err.strip()}")
             continue
         try:
             ip, asn, org = parse_egress(out)
             if ip:
-                ip = str(ipaddress.ip_address(ip))
+                ip = _public_ip(ip)
         except (ValueError, KeyError, AttributeError) as e:
             errors.append(f"{url}: {e}")
             continue
@@ -158,18 +171,16 @@ def _ask(curl: Curl, route: list[str], urls, errors: list[str], *, config="", ne
 
 
 def _zone_ip(curl: Curl, route: list[str], errors: list[str], config: str) -> str:
-    rc, out, err, _ = curl(["-sS", "--fail", "--max-time", "10", *route, ZONE_IP_URL], 15, config)
-    if rc != 0:
-        errors.append(f"{ZONE_IP_URL}: curl rc={rc} {err.strip()}")
-        return ""
-    try:
-        answer = json.loads(out)                    # тело — строка JSON: "188.170.196.21"
-        if not isinstance(answer, str):
-            raise ValueError("не строка")
-        return str(ipaddress.ip_address(answer))
-    except ValueError as e:
-        errors.append(f"{ZONE_IP_URL}: в ответе нет адреса ({e})")
-        return ""
+    for url in IP_ECHO_URLS:
+        rc, out, err, _ = curl(["-sS", "--fail", "--max-time", "4", *route, url], 5, config)
+        if rc != 0:
+            errors.append(f"{url}: curl rc={rc} {err.strip()}")
+            continue
+        try:
+            return _public_ip(json.loads(out) if url == ZONE_IP_URL else out)
+        except ValueError:
+            errors.append(f"{url}: в ответе нет публичного IP-адреса")
+    return ""
 
 
 def check_egress(curl: Curl, kind: str, address: str, expect: str, *, need_asn=False) -> Egress:

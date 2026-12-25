@@ -295,7 +295,7 @@ def test_cli_sync_takes_exclusive_lock(tmp_path):
         os.close(fd)
 
 
-def test_offline_asn_uses_specific_entry_without_external_asn_lookup(tmp_path, monkeypatch, caplog):
+def test_offline_asn_uses_specific_entry_without_external_asn_lookup(tmp_path, monkeypatch, caplog, documentation_egress):
     from subs.checks import channels
 
     networks = tmp_path / "networks"

@@ -64,7 +64,7 @@ class Runner:
 
 
 @pytest.fixture
-def env(tmp_path, sqlite_templates):
+def env(tmp_path, sqlite_templates, documentation_egress):
     registry, checks = sqlite_templates
     spath, cpath = tmp_path / "s.sqlite", tmp_path / "c.sqlite"
     copyfile(registry, spath)

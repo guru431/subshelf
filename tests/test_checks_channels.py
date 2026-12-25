@@ -34,7 +34,7 @@ def test_curl_route():
     ("http", "http://operator:p%40ss%3Aword@proxy.example.org:3128"),
     ("https", "https://operator:p%40ss%3Aword@[2001:db8::8]:8443"),
 ])
-def test_http_proxy_egress_and_subscription_use_proxy_credentials_on_stdin(kind, address):
+def test_http_proxy_egress_and_subscription_use_proxy_credentials_on_stdin(kind, address, documentation_egress):
     curl = Curl([("ipinfo", (0, IPINFO, "", 0.1)), ("subscriptions.example.org", (0, "body", "", 0.1))])
     assert check_egress(curl, kind, address, "ip:198.51.100.151").ok
     assert fetch_subscription(curl, kind, address, "https://subscriptions.example.org/token", "Happ") == ("body", "")
@@ -88,14 +88,14 @@ def test_parse_egress_both_services():
     assert parse_egress(IPSB) == ("198.51.100.207", "AS64497", "JSC ER-Telecom Holding")
 
 
-def test_partial_egress_needs_asn_for_same_address():
+def test_partial_egress_needs_asn_for_same_address(documentation_egress):
     first = ("ipinfo", (0, '{"ip":"198.51.100.207"}', "", 0.1))
     assert check_egress(Curl([first, ("ip.sb", (0, IPSB, "", 0.1))]), "direct", "", "asn:AS64497").ok
     mismatch = Curl([first, ("ip.sb", (0, IPINFO, "", 0.1))])
     assert "нет данных об ASN" in check_egress(mismatch, "direct", "", "asn:AS64496").detail
 
 
-def test_egress_falls_back_and_checks_expectation():
+def test_egress_falls_back_and_checks_expectation(documentation_egress):
     curl = Curl([("ip.sb", (0, IPSB, "", 0.2))])
     e = check_egress(curl, "socks", "192.0.2.22:43132", "ip:198.51.100.207")
     assert e.ok and e.asn == "AS64497" and len(curl.calls) == 2 and "--proxy" in curl.calls[0]
@@ -109,7 +109,7 @@ YANDEX_IP = '"198.51.100.21"'
 MEGAFON = json.dumps({"ip": "198.51.100.21", "org": "AS64501 PJSC MegaFon"})
 
 
-def test_egress_in_whitelist_zone_takes_ip_from_yandex_and_asn_directly():
+def test_egress_in_whitelist_zone_takes_ip_from_yandex_and_asn_directly(documentation_egress):
     # backup, 2026-10-12: в зоне «белых списков» ipinfo.io и api.ip.sb через канал молчат, Яндекс отвечает
     curl = Curl([("yandex.ru/internet", (0, YANDEX_IP, "", 0.2)), ("ipinfo.io/198.51.100.21", (0, MEGAFON, "", 0.2))])
     e = check_egress(curl, "socks", "192.0.2.23:34032", "asn:AS64501")
@@ -121,7 +121,7 @@ def test_egress_in_whitelist_zone_takes_ip_from_yandex_and_asn_directly():
     assert not wrong.ok and wrong.ip == "198.51.100.21" and "ожидался asn:AS64496" in wrong.detail
 
 
-def test_egress_in_whitelist_zone_without_asn_lookup():
+def test_egress_in_whitelist_zone_without_asn_lookup(documentation_egress):
     # адрес известен, а чей он — узнать не вышло: ip-ожидание сверяется, asn-ожидание — отказ с причиной
     curl = Curl([("yandex.ru/internet", (0, YANDEX_IP, "", 0.2))])
     assert check_egress(curl, "socks", "x:1", "ip:198.51.100.21").ok
@@ -150,8 +150,61 @@ def test_subscription_token_never_in_curl_argv():
     assert body is None and "rc=7" in err
 
 
-def test_egress_uses_fail_and_skips_answer_without_ip():
+def test_egress_uses_fail_and_skips_answer_without_ip(documentation_egress):
     limited = json.dumps({"error": {"title": "Rate limit exceeded"}})
     curl = Curl([("ipinfo", (0, limited, "", 0.1)), ("ip.sb", (0, IPSB, "", 0.2))])
     e = check_egress(curl, "socks", "192.0.2.22:43132", "ip:198.51.100.207")
     assert e.ok and len(curl.calls) == 2 and all("--fail" in a for a in curl.calls)
+
+
+def test_fallback_keeps_the_proxy_and_looks_up_only_the_observed_public_ip():
+    curl = Curl([
+        ("yandex.ru/internet", (0, '"127.0.0.1"', "", 0.1)),
+        ("checkip.amazonaws.com", (0, "1.1.1.1\n", "", 0.1)),
+        ("ipinfo.io/1.1.1.1/", (0, '{"ip":"1.1.1.1","org":"AS64496 Example"}', "", 0.1)),
+    ])
+    address = "https://operator:private@proxy.example.org:3128"
+    e = check_egress(curl, "https", address, "asn:AS64496")
+    assert e.ok and (e.ip, e.asn) == ("1.1.1.1", "AS64496")
+    assert all("--proxytunnel" in args for args in curl.calls[:-1])
+    assert all("proxy-user" in config for config in curl.stdins[:-1])
+    assert not curl.stdins[-1] and "--proxytunnel" not in curl.calls[-1]
+    assert not any("127.0.0.1" in call[-1] or "private" in str(call) for call in curl.calls)
+
+
+@pytest.mark.parametrize("ip", ["::1", "::ffff:127.0.0.1", "10.1.2.3", "100.64.0.1", "224.0.0.1", "fe80::a%eth0"])
+def test_non_public_egress_never_confirms_an_operator_or_leaves_the_channel(ip):
+    curl = Curl([
+        ("ipinfo.io/json", (0, json.dumps({"ip": ip, "org": "AS64496 Example"}), "", 0.1)),
+        ("yandex.ru/internet", (0, json.dumps(ip), "", 0.1)),
+        ("checkip.amazonaws.com", (0, ip, "", 0.1)),
+        ("ifconfig.me/ip", (0, "<html>error</html>", "", 0.1)),
+    ])
+    e = check_egress(curl, "socks", "192.0.2.2:1080", "asn:AS64496")
+    assert not e.ok and not e.ip and not e.asn
+    assert all("--proxy" in args for args in curl.calls)
+
+
+def test_egress_budget_includes_the_last_ip_service_and_asn_lookup(monkeypatch):
+    from subs.checks import channels
+
+    elapsed = 0.0
+    monkeypatch.setattr(channels.time, "monotonic", lambda: elapsed)
+
+    def curl(args, timeout, stdin):
+        nonlocal elapsed
+        url = args[-1]
+        assert elapsed + timeout <= 35
+        if url == "https://ifconfig.me/ip":
+            assert "--interface" in args
+            elapsed += 0.1
+            return 0, "1.1.1.1\n", "", 0.1
+        if url == "https://api.ip.sb/geoip/1.1.1.1":
+            assert "--interface" not in args
+            return 0, '{"ip":"1.1.1.1","asn":64497}', "", 0.1
+        spent = min(timeout, float(args[args.index("--max-time") + 1]))
+        elapsed += spent
+        return 28, "", "timeout", spent
+
+    e = check_egress(curl, "bind", "192.0.2.2", "asn:AS64496")
+    assert not e.ok and e.asn == "AS64497" and e.ip == "1.1.1.1"
