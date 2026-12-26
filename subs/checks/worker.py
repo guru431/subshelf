@@ -197,14 +197,13 @@ class Worker:
                 ch = cdb.validate_channel(ch)
                 taken = cdb.take_cells(c, name, self.now(), claim=False)
                 if taken:
-                    self._run_taken(c, s, ch, taken)
-                    cdb.clear_worker_error(c, name)
-                    self._stamp(ch.klass)
+                    if self._run_taken(c, s, ch, taken):
+                        cdb.clear_worker_error(c, name)
+                        self._stamp(ch.klass)
                     break
                 else:                                # тест имён — после обычных ячеек, по серверу за пакет
                     named = cdb.take_name_cells(c, name, self.now())
-                    if named:
-                        self._run_names(c, s, ch, named)
+                    if named and self._run_names(c, s, ch, named):
                         cdb.clear_worker_error(c, name)
                     break                            # слот — следующему: tick вернёт канал, обычные каналы первыми
         except Exception as error:
@@ -216,7 +215,7 @@ class Worker:
         finally:
             stack.close()
 
-    def _run_taken(self, c, s, ch, taken: list[cdb.TakenCell]) -> None:
+    def _run_taken(self, c, s, ch, taken: list[cdb.TakenCell]) -> bool:
         probe = settings.probe(s)
         slug = settings.get(s, "check_group")
         group = sdb.get_group(s, slug)
@@ -233,7 +232,7 @@ class Worker:
             elif cdb.start_cell(c, t):
                 cdb.finish_cell(c, t.id, skipped=True, reason="изменились группа, ссылка или маршрут")
         if not active:
-            return
+            return False
         taken = active
         release = sdb.release(s, group)["version"]
         delivery = sdb.serving_codes(s, group, self.public_base)
@@ -281,6 +280,7 @@ class Worker:
         alerts.evaluate_run(c, ch, egress.ok, egress.detail, done, self.now(),
                             configured=bool(destination(s)), versions=current,
                             recoveries=settings.get(s, "check_recoveries") == "1")
+        return True
 
     def _links(self, ch, ua: str, url: str, domains: dict[str, str]):
         """Подписка через канал с User-Agent клиента; не вышло — напрямую (серверы проверяются всё равно)."""
@@ -429,14 +429,14 @@ class Worker:
     def _finish_name(self, c, cell: cdb.NameCell, res: NameResult) -> None:
         cdb.finish_name_cell(c, cell.id, res.status, redact(res.detail), res.timings, self.now(), attempt=cell.attempt)
 
-    def _run_names(self, c, s, ch, named: list[cdb.NameCell]) -> None:
+    def _run_names(self, c, s, ch, named: list[cdb.NameCell]) -> bool:
         """Пакет — ячейки одного сервера. Результаты — только в name_cells: матрица и письма их не видят."""
         for cell in named:
             if cell.generation != ch.generation:
                 self._finish_name(c, cell, NameResult("skipped", "маршрут изменился, пересчитайте повтор"))
         named = [cell for cell in named if cell.generation == ch.generation]
         if not named:
-            return
+            return False
         server = named[0].server
         target = sdb.get_server(s, server)
         current = []
@@ -447,12 +447,12 @@ class Worker:
                 self._finish_name(c, cell, NameResult("skipped", "цель сервера изменилась, пересчитайте тест"))
         named = current
         if not named:
-            return
+            return False
         group = sdb.get_group(s, settings.get(s, "check_group"))
         if group is None or server not in jobs.enabled_servers(s, group):
             for cell in named:
                 self._finish_name(c, cell, NameResult("skipped", "сервер исключён из активной группы проверок"))
-            return
+            return False
         egress = chan.check_egress(self.ex.curl, ch.kind, ch.address, ch.expect)
         if not egress.ok and (not egress.ip or (ch.expect.startswith("asn:") and not egress.asn)):
             self.sleep(settings.probe(s).reply_retry_delay)
@@ -460,7 +460,7 @@ class Worker:
         if not egress.ok:
             for x in named:
                 self._finish_name(c, x, NameResult("skipped", f"канал: {egress.detail}"))
-            return
+            return True
         targets = [x for x in named if x.part == "target"]
         if targets:
             current = cdb.get_channel(c, ch.name)
@@ -472,12 +472,12 @@ class Worker:
                     self._finish_name(c, target, NameResult("skipped", "нет прямого проводного канала"))
         dpi = [x for x in named if x.part == "dpi"]
         if not dpi:
-            return
+            return True
         configured = sdb.get_server(s, server)
         if not _current_target(configured, dpi[0].revision):
             for x in dpi:
                 self._finish_name(c, x, NameResult("skipped", "цель сервера изменилась"))
-            return
+            return True
         domain = configured.domain
         ip = None
         if domain:
@@ -511,7 +511,8 @@ class Worker:
                 until = datetime.fromisoformat(self.now()) + timedelta(seconds=COOLDOWN)
                 cdb.defer_name_cells(c, ch.name, server, [y.id for y in dpi[i + 1:]],
                                      until.isoformat(timespec="seconds"))
-                return
+                break
+        return True
 
     def _control_path(self, c, s, ch, server: str, ip: str) -> str:
         """Тот же DPI-прогон с нейтральным именем. Не прошёл — путь до сервера (адрес закрыт, сервер лежит, ТСПУ

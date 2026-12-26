@@ -1,4 +1,5 @@
 import base64
+from pathlib import Path
 
 import pytest
 
@@ -32,7 +33,7 @@ def test_publish_writes_file_and_htaccess(tmp_path):
     ht = (tmp_path / ".htaccess").read_text(encoding="utf-8")
     assert f'<FilesMatch "^{TOKEN}(\\.nb)?$">' in ht and 'profile-update-interval "1"' in ht
     assert "base64:" + base64.b64encode("Семья".encode()).decode() in ht
-    assert "announce" not in ht and "Options -Indexes" in ht
+    assert "announce" not in ht and "RewriteRule ^$ - [R=404,L]" in ht
 
 
 def test_publish_restores_all_files_when_variant_replacement_fails(tmp_path, monkeypatch):
@@ -71,8 +72,10 @@ def test_htaccess_serves_nekobox_variant_by_user_agent(tmp_path):
     ht = (tmp_path / ".htaccess").read_text(encoding="utf-8")
     assert "RewriteEngine On" in ht and "RewriteCond %{HTTP_USER_AGENT} neko [NC]" in ht
     assert "RewriteRule ^([A-Za-z0-9_-]+)$ $1.nb [L]" in ht
-    # AllowOverride на debian пускает из Options только Indexes, остальное — 500 на всех подписках
-    assert [link for link in ht.splitlines() if link.startswith("Options")] == ["Options -Indexes"]
+    # Запрет листинга задаёт сервер. Правила публикации должны работать с AllowOverride FileInfo.
+    apache = (Path(__file__).resolve().parents[1] / "examples/apache.conf").read_text(encoding="utf-8")
+    assert " -Indexes" in apache and "AllowOverride FileInfo\n" in apache
+    assert not any(line.lstrip().startswith("Options") for line in ht.splitlines())
     assert f'<FilesMatch "^{TOKEN}(\\.nb)?$">' in ht and 'Header set Vary "User-Agent"' in ht
 
 

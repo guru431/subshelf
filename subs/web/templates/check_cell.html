@@ -69,7 +69,7 @@
 <div class="panel">
 <h2>{{ icon('filters') }}Отметки</h2>
 <ul>{% for m in marks %}<li>{{ "блокирует провайдер" if m.kind == "block" else "заглушено" }} · {{ m.channel or "все каналы" }} · {{ m.server or "все серверы" }} · {{ m.transport or "все протоколы" }} · {{ m.client or "все приложения" }} · {{ m.comment }}
-{% if m.until %} · {{ "истекло" if m.until <= stamp else "до" }} {{ m.until }}{% endif %}
+{% if m.until %} · {{ "истекло" if m.id in expired else "до" }} {{ m.until[:10] }}{% endif %}
 <form class="inline" method="post" action="{{ P }}/checks/marks/{{ m.id }}/delete"><input type="hidden" name="back_to" value="{{ back_to }}"><button>Снять</button></form></li>
 {% else %}<li class="muted">нет</li>{% endfor %}</ul>
 <form method="post" action="{{ P }}/checks/marks"><input type="hidden" name="matrix" value="{{ matrix_back }}">

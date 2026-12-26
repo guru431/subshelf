@@ -33,6 +33,8 @@ Use neutral server identifiers or public aliases for client labels. A wildcard c
 
 The HTTPS subscription origin serves only `pub/`. The generated `.htaccess` chooses the client variant and sets response headers. Subscription URLs grant access to anyone holding the link. Keep them out of access logs, screenshots and issue reports. Put the dashboard behind the private network or VPN allowlist and expose its Unix socket only to the proxy and service users.
 
+Disable directory listings in the Apache virtual host with `Options -Indexes`. The generated rules need only [FileInfo overrides](https://httpd.apache.org/docs/2.4/mod/overrides.html). On upgrade, keep the previous override policy until a successful sync with the new version has regenerated `pub/.htaccess` without an `Options` line. Then apply `AllowOverride FileInfo`, run `apachectl configtest`, reload Apache and verify both client variants. Applying the new policy to the old file can cause HTTP 500 for every subscription.
+
 Review [configuration and outbound endpoints](configuration.md) before enabling network checks or alerts. The Apache example discards access and error logs to avoid retaining tokens. Install a protected, redacted error log if needed. Run `subshelf doctor --live` after HTTPS setup to confirm that the three private files return 403 or 404.
 
 For Nginx or Caddy, run `subshelf serve-pub --uds /run/subshelf-public/http.sock` behind a private proxy socket directory. Give only the service and proxy access to that directory. Forward the token path and User-Agent, disable proxy access logs and caching, and terminate TLS on the proxy. This process accepts GET and HEAD for published tokens only. Keep the dashboard on its own private origin.
@@ -93,7 +95,8 @@ External subscriptions contribute only the provider's upload and download counte
 | --- | --- |
 | Full build | All links and both client variants are published. |
 | Managed group with at least half the expected links, including exactly 50% | The valid subset replaces the previous files. |
-| External source with at least one valid link | Accepted links replace the previous set. Rejected malformed links are counted and cause a partial result. A smaller valid list alone is a normal update. |
+| External source with at least one eligible link | Malformed links and non-public node addresses are rejected and counted as a partial result. Accepted links replace the previous set unless the configured drop threshold triggers quarantine. |
+| External source with no eligible links | Keep the previous set only if both variants are intact and all previous nodes still pass the address filter. |
 | Below 50%, or a temporary source failure | The previous complete set can be retained when its servers, hostnames, transports, token and source are still eligible. |
 | No eligible prior set | Files are removed. Turning off, rotating or deleting a group also removes the old URL. External HTTP 401, 403, 404 or 410 responses withdraw the publication after three consecutive failures by default. |
 | Serving check failed | Files are already written. The sync reports a serving failure independently of the build. |
@@ -144,7 +147,7 @@ Under **Настройки**, choose the channels allowed to run checks immediat
 
 Queue entries and current measurements refer to a particular group, link version and channel route. A stale queued check is skipped. Historical results remain in the cell view. Job totals survive removal of detailed queue items after one day. The dashboard offers retries while those details are available. Cancelled cells stay cancelled. Changed routes and link versions have a separate estimate. Name checks retain the route and title at submission time. Repeating a test with a changed scope opens the estimate for review.
 
-Open **Недельный расход и недостающее покрытие** in the control group settings to estimate scheduled payload and extra full checks on selected mobile channels. Carrier billing may include overhead and retries. The coverage plan excludes fresh measurements, pending work and missing links. Confirm the current group and volume before starting. The matrix also offers a separate retry of fresh failed and degraded cells in visible rows.
+Open **Недельный расход и недостающее покрытие** in the control group settings to estimate scheduled payload and extra full checks on selected mobile channels. Carrier billing may include overhead and retries. The coverage plan excludes fresh measurements, pending work and missing links. Confirm the current group and volume before starting. **Только проблемы** includes failures, degraded results and provider blocks even when stale or muted. The separate retry selects fresh failures and degraded cells without provider blocks. A mute lasts through the selected UTC date.
 
 Each queued cell has a payload limit. If a later configuration would exceed it, the worker skips the cell for a new estimate. Jobs from older versions without limits and name checks without server revisions need a new submission. The worker checks the group and pair before starting each measurement. The jobs view shows transfers to higher-priority checks. Only proxy channels can be deleted, once all channels of their jobs finish. Use `subshelf check channels add < channel.json` with a single private JSON object, `check channels set NAME --proxy-auth-stdin` with one username and password separated by a colon, or `check channels delete NAME`. The two registries retain 30 days of traffic and detailed check history respectively. Name checks keep the latest 50 tests.
 
@@ -157,6 +160,8 @@ The historical client defaults can be compared with a local capture using `pytho
 To include confirmed recoveries for delivered failure alerts, enable the option under **Уведомления** or run `subshelf check set check_recoveries 1`. The default is off. A changed route or link starts a separate comparison.
 
 Set `SUBS_CHECK_MAIL_TO` and optionally `SUBS_CHECK_MAIL_FROM` and `SUBS_CHECK_DASHBOARD_URL` to send alerts through a local sendmail-compatible MTA. Settings show delivery failures, the next retry and expired event counts. The worker retries delivery after five minutes and expires pending events after two days. `check_mail_to` and `check_dashboard_url` values set through the CLI take precedence over the corresponding environment defaults.
+
+Include trusted directories for `curl`, `dig` and any local `sendmail` executable in the service account's `PATH`. Subshelf also checks `/usr/sbin/sendmail` when `sendmail` is absent from `PATH`. For remote notifications, configure the [transport and destination](configuration.md) before enabling alerts. An incomplete destination disables queuing. Run `subshelf doctor` under the service environment to check the configuration.
 
 ## Preserve an existing installation
 

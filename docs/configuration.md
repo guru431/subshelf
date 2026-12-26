@@ -24,7 +24,7 @@ Use one protected environment file for all units and cron jobs. Defaults below r
 | `SUBS_SOURCE_PORTS` | Empty allows all HTTPS ports. Otherwise a comma-separated list such as `443,8443`. |
 | `SUBS_SOURCE_UA` | Default provider request User-Agent is v2rayN. |
 | `SUBS_SOURCE_FAILURES` | `3`. Consecutive unavailable responses before withdrawal. Set `1` for immediate withdrawal. |
-| `SUBS_SOURCE_DROP_PERCENT` | `0` disables quarantine. Set `50` to filter private placeholders and hold a drop greater than half. Accept the candidate in the source details. A changed candidate needs fresh approval. |
+| `SUBS_SOURCE_DROP_PERCENT` | Preview and publication always filter non-public node addresses. `0` disables the drop threshold. Set `50` to quarantine a drop greater than half. Accept the candidate in the source details. A changed candidate needs fresh approval. |
 | `SUBS_SOURCE_PROBE_HOSTS` | Empty disables probes. Enable only for authorised hostnames, comma-separated. A sync checks up to eight distinct public TLS endpoints on port 443. |
 | `SUBS_RESOLVER`, `SUBS_CONTROL_NAME` | `127.0.0.1`, `www.example.com`. An empty control name skips the path control. |
 | `SUBS_OPEN_CONTROLS`, `SUBS_CLOSED_CONTROLS` | `ya.ru` and `ipinfo.io,api.ip.sb`. Use independent controls. Mixed results are inconclusive. |

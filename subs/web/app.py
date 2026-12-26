@@ -39,7 +39,7 @@ from ..file_batch import file_batch, recover_publication
 from ..ownership import check_directories
 from ..model import parse_panel_snapshot, snapshot_from_json, snapshot_to_json
 from ..panel import PanelClient, _verify_tls
-from ..publish import NB_SUFFIX, SAFE_HEADER_RE, TOKEN_RE, invalid_variants, served_problems, without_fp
+from ..publish import NB_SUFFIX, SAFE_HEADER_RE, TOKEN_RE, ascii_header, invalid_variants, served_problems, without_fp
 from ..sync import preview_sync
 from ..transports import TRANSPORTS, client_email
 from . import traffic as traffic_view
@@ -395,7 +395,9 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
     def preview_source(source_url: str = Form(""), slug: str = Form("")):
         try:
             url = sources.source_url(source_url.strip())
-            rows = sources.fetch_links(str(url))
+            rows = sources.public_links(sources.fetch_links(str(url)))
+            if not rows:
+                return PlainTextResponse(f"Нет публичных узлов. Отклонено ссылок: {rows.rejected}", 400)
         except ValueError as exc:
             return PlainTextResponse(str(exc), 400)
         with conn() as c:
@@ -979,7 +981,7 @@ def create_app(cfg: Config, trigger_sync=None, panel_for=None, now=None, name_lo
                       restart_after_delete="1" if restart_after_delete == "1" else "0")
         error = ""
         try:
-            target = urlsplit(values["support_url"])
+            target = urlsplit(ascii_header("support-url", values["support_url"]))
             destination = target.hostname and target.port != 0 and not re.search(r"\s", values["support_url"])
         except ValueError:
             destination = False

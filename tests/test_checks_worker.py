@@ -346,6 +346,18 @@ def test_changed_group_does_not_consume_previous_work_or_state(env):
     assert cdb.transitions(c, cell)[0]["old"] == "new"
 
 
+def test_entirely_skipped_batch_preserves_worker_error_and_last_check(env):
+    s, c = env.subs(), env.checks()
+    enqueue(env, channels=["home"], clients=["happ"], servers=["pl01"], transports=["ws"])
+    cdb.requeue_failed_channel(c, "home", T0, "offline")
+    with s:
+        s.execute("INSERT INTO publication_links VALUES ('my','pl01','ws','changed','changed')")
+    make(env, Ex(), Runner()).run_channel("home")
+    assert not cdb.channels_with_work(c) and not cdb.last_channel_runs(c)
+    assert cdb.worker_errors(c)["home"]["detail"] == "offline"
+    assert not (env.status / "checks-wired.stamp").exists()
+
+
 def test_worker_rejects_stale_served_link_and_skips_superseded_job(env):
     s, c = env.subs(), env.checks()
     scope = dict(channels=["home"], clients=["happ"], servers=["pl01"], transports=["ws"])
@@ -674,10 +686,12 @@ def test_name_test_route_is_fixed_at_creation(env):
     ch.address = "192.0.2.31:1080"
     ch.title = "Другой"
     cdb.upsert_channel(c, ch)
+    cdb.requeue_failed_channel(c, "mts", T0, "offline")
     make(env, Ex(), Runner(), resolve=lambda _: pytest.fail("unexpected DNS")).run_channel("mts")
     [cell] = cdb.name_cells(c, tid)
     assert cell["status"] == "skipped" and "маршрут" in cell["detail"]
     assert cell["channel_title"] == "МТС"
+    assert cdb.worker_errors(c)["mts"]["detail"] == "offline"
 
 
 def test_failed_mail_records_retry_and_success_clears_error(env):

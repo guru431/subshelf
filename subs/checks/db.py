@@ -778,6 +778,11 @@ def last_channel_runs(conn) -> dict:
 
 # --- отметки ------------------------------------------------------------------
 
+def mark_expired(until: str | None, now: str) -> bool:
+    # Срок в форме — дата включительно. В старых записях может отсутствовать время.
+    return bool(until and until[:10] < now[:10])
+
+
 def add_mark(conn, kind: str, channel: str, server: str, transport: str, client: str, comment: str, now: str,
              until: str | None = None, *, generation=None) -> int:
     if kind not in MARK_KINDS:
@@ -794,7 +799,7 @@ def add_mark(conn, kind: str, channel: str, server: str, transport: str, client:
         except ValueError:
             raise ValueError("срок — дата в виде ГГГГ-ММ-ДД, например 2026-10-05") from None
         until = f"{day.isoformat()}T23:59:59"     # «до 5 октября» — включая весь этот день
-        if until <= now:
+        if mark_expired(until, now):
             raise ValueError("Срок заглушения уже истёк")
     with nullcontext() if conn.in_transaction else conn:
         if not conn.in_transaction:
@@ -835,7 +840,7 @@ def covers(m: Mark, cell: Cell) -> bool:
 
 
 def active_mark(marks: list[Mark], cell: Cell, kind: str, now: str) -> Mark | None:
-    return next((m for m in marks if m.kind == kind and covers(m, cell) and (not m.until or m.until > now)), None)
+    return next((m for m in marks if m.kind == kind and covers(m, cell) and not mark_expired(m.until, now)), None)
 
 
 # --- уведомления и чистка -----------------------------------------------------

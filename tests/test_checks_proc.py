@@ -3,6 +3,8 @@ from pathlib import Path
 import io
 import subprocess
 
+import pytest
+
 from subs.checks import proc
 
 
@@ -52,10 +54,14 @@ def test_curl_config_quotes_and_goes_to_stdin(monkeypatch):
     monkeypatch.setenv("NO_PROXY", "*")
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.org")
     monkeypatch.setattr(proc.subprocess, "Popen", Run)
+    monkeypatch.setattr(proc.shutil, "which", lambda name: "/opt/tools/" + name)
     monkeypatch.setattr(proc, "terminate", lambda *a, **k: None)
     ex = proc.SubprocessExec({})
     assert ex.curl(["-sS"], 5, conf)[1] == "�ok"
-    assert seen[0][0][1:] == ["-q", "-K", "-", "-sS"]
+    assert seen[0][0] == ["/opt/tools/curl", "-q", "-K", "-", "-sS"]
     assert not any("PROXY" in key.upper() for key in seen[0][1]["env"])
     assert ex.curl([], 1)[0] == 28
     assert ex.curl([], 5, max_bytes=1)[0] == 63
+    monkeypatch.setattr(proc.shutil, "which", lambda name: None)
+    with pytest.raises(FileNotFoundError, match="curl.*PATH"):
+        ex.curl([], 5)

@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import datetime
 from email.message import EmailMessage
 import os
+import shutil
 import subprocess
 
 import httpx
@@ -19,9 +20,41 @@ def notification_transport():
     return os.getenv("SUBS_NOTIFY_TRANSPORT", "sendmail")
 
 
+def sendmail_path():
+    return shutil.which("sendmail") or shutil.which("/usr/sbin/sendmail")
+
+
+def _remote_target(transport):
+    chat = ""
+    if transport == "telegram":
+        token = os.getenv("SUBS_TELEGRAM_TOKEN", "").strip()
+        chat = os.getenv("SUBS_TELEGRAM_CHAT", "").strip()
+        if not token or not chat:
+            raise ValueError("Настройте Telegram")
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+    elif transport in ("webhook", "ntfy"):
+        url = os.getenv("SUBS_NOTIFY_URL", "").strip()
+    else:
+        raise ValueError("Неизвестный SUBS_NOTIFY_TRANSPORT")
+    try:
+        target = httpx.URL(url)
+        if (target.scheme == "https" and public_host(target.host) and not target.userinfo
+                and (target.port is None or 1 <= target.port <= 65535)):
+            return target, chat
+    except (httpx.InvalidURL, ValueError):
+        pass
+    raise OSError("Проверьте HTTPS-адрес уведомлений")
+
+
 def destination(conn):
     transport = notification_transport()
-    return settings.get(conn, "check_mail_to").strip() if transport == "sendmail" else transport
+    if transport == "sendmail":
+        return settings.get(conn, "check_mail_to").strip()
+    try:
+        _remote_target(transport)
+    except (OSError, ValueError):
+        return ""
+    return transport
 
 
 def send_digest(title, body, to=None):
@@ -36,27 +69,20 @@ def send_digest(title, body, to=None):
         msg = EmailMessage()
         msg["Subject"], msg["From"], msg["To"] = title, os.getenv("SUBS_CHECK_MAIL_FROM", MAIL_FROM), to
         msg.set_content(body)
-        subprocess.run(["/usr/sbin/sendmail", "-t", "-oi"], input=msg.as_bytes(), check=True, timeout=60,
+        executable = sendmail_path()
+        if not executable:
+            raise FileNotFoundError("Не найден sendmail в PATH или /usr/sbin")
+        subprocess.run([executable, "-t", "-oi"], input=msg.as_bytes(), check=True, timeout=60,
                        env={"PATH": "/usr/bin:/bin"})
         return
+    target, chat = _remote_target(transport)
     body = redact(body)
     if transport == "telegram":
-        token = os.environ.get("SUBS_TELEGRAM_TOKEN", "")
-        chat = os.environ.get("SUBS_TELEGRAM_CHAT", "")
-        if not token or not chat:
-            raise ValueError("Настройте Telegram")
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
         options = dict(json={"chat_id": chat, "text": (title + "\n" + body)[:4000]})
-    elif transport in ("webhook", "ntfy"):
-        url = os.getenv("SUBS_NOTIFY_URL", "")
+    else:
         options = (dict(json={"event_type": "subshelf.digest", "title": title, "text": body})
                    if transport == "webhook" else dict(content=(title + "\n" + body).encode()[:4000]))
-    else:
-        raise ValueError("Неизвестный SUBS_NOTIFY_TRANSPORT")
     try:
-        target = httpx.URL(url)
-        if target.scheme != "https" or not public_host(target.host) or target.userinfo:
-            raise OSError("Проверьте HTTPS-адрес уведомлений")
         with httpx.Client(timeout=10, trust_env=False) as http, http.stream("POST", target, **options) as response:
             if not response.is_success:
                 raise OSError(f"HTTP {response.status_code}")

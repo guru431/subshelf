@@ -183,6 +183,43 @@ def never_panel(server):
     pytest.fail("Запрос панели для внешней группы")
 
 
+def test_default_import_filters_publication_and_keeps_only_an_eligible_previous_set(tmp_path, monkeypatch):
+    monkeypatch.delenv("SUBS_SOURCE_DROP_PERCENT", raising=False)
+    private = NODE.replace("node.example", "127.0.0.1")
+    links = external.extract_links(f"{private}\n{NODE}\nvless://invalid".encode())
+    monkeypatch.setattr(external, "fetch_links", lambda _: links)
+    with closing(db.connect(":memory:")) as c:
+        group = db.create_group(c, "other", "Other VPN", [], [], "", NOW, upstream=SOURCE)
+        report = run_sync(c, never_panel, tmp_path, lambda: NOW)
+        assert report.groups["other"] == "published 1/3"
+        assert "принято 1, отклонено 2" in report.problems[0]
+        [history] = db.external_import_history(c, "other")
+        assert history["formats"] == {"vless": 1} and history["rejections"]["Непубличный адрес"] == 1
+        assert db.external_import_nodes(c, "other") == [["node.example", 443, "vless"]]
+        links = external.extract_links(private.encode())
+        report = run_sync(c, never_panel, tmp_path, lambda: NOW)
+        assert report.groups["other"].startswith("kept-previous") and "Нет публичных узлов" in report.problems[0]
+        assert "Отклонено ссылок: 1" in report.problems[0]
+        assert external.source_health(c, "other")["previous_count"] == 1
+        assert len(db.external_import_history(c, "other")) == 1
+        for suffix in ("", NB_SUFFIX):
+            path = tmp_path / (group.token + suffix)
+            assert base64.b64decode(path.read_bytes()).decode() == NODE
+            path.write_bytes(base64.b64encode(private.encode()))
+        assert run_sync(c, never_panel, tmp_path, lambda: NOW).groups["other"].startswith("not-published")
+        assert not (tmp_path / group.token).exists()
+
+
+def test_drop_threshold_ignores_non_public_nodes_in_legacy_baseline(monkeypatch):
+    monkeypatch.setenv("SUBS_SOURCE_DROP_PERCENT", "50")
+    old = [NODE, NODE.replace("node.example", "127.0.0.1"), NODE.replace("node.example", "192.0.2.2")]
+    with closing(db.connect(":memory:")) as c:
+        group = db.create_group(c, "other", "Other VPN", [], [], "", NOW, upstream=SOURCE)
+        with c:
+            db.record_external_import(c, group.slug, external.node_fingerprints(old), NOW, rows=old)
+        assert external.check_import(c, group, [NODE]) == [NODE]
+
+
 def test_sync_relays_latest_external_traffic_header_when_enabled(tmp_path, monkeypatch):
     monkeypatch.setenv("SUBS_SOURCE_DROP_PERCENT", "50")
     header = "upload=1; download=2; total=0; expire=1798761600"

@@ -345,6 +345,7 @@ def test_mute_until_lasts_through_that_day(conn):
     marks = cdb.list_marks(conn)
     assert marks[0].until == "2026-10-01T23:59:59"
     assert cdb.active_mark(marks, ("mts", "happ", "ru01", "ws"), "mute", T0) is not None
+    assert cdb.active_mark(marks, ("mts", "happ", "ru01", "ws"), "mute", "2026-10-01T23:59:59+00:00")
     assert cdb.active_mark(marks, ("mts", "happ", "ru01", "ws"), "mute", "2026-10-02T00:00:00") is None
 
 

@@ -189,7 +189,7 @@ def matrix_rows(states, marks, chans, clients, servers, transports, now, P, prob
                               "failures": [item["cell"] for item in cells if item["cls"].split()[0] in ("bad", "deg")
                                            and "stale" not in item["cls"] and (s, t) not in missing]})
         if problems:
-            srows = [r for r in srows if any(x["cls"] in ("bad", "deg", "bad mut", "deg mut") for x in r["cells"])]
+            srows = [r for r in srows if any(x["cls"].split()[0] in ("bad", "deg", "blk") for x in r["cells"])]
         if collapsed and srows:
             worst = [min((r["cells"][i] for r in srows), key=lambda x: RANK[x["cls"].split()[0]])
                      for i in range(len(srows[0]["cells"]))]
@@ -570,7 +570,7 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
                                missing, set(versions)),
                 runs={name: _run_text(r) for name, r in last_runs.items()}, next_run=NEXT_RUN,
                 jobs=details, refresh=bool(active), marks=marks, active_jobs=active,
-                expired={mark.id for mark in marks if mark.until and mark.until <= t},
+                expired={mark.id for mark in marks if cdb.mark_expired(mark.until, t)},
                 last_schedule=cdb.last_schedule(c), attempts=cdb.last_attempts(c),
                 matrix_back="checks?" + urlencode(dict(channel=channel, client=client, server=server,
                                                         problems=problems, view=view)),
@@ -641,6 +641,7 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
                        observed=observed, subs=observed.get("subscription", ""),
                        transitions=cdb.transitions(c, cell),
                        marks=[m for m in marks if cdb.covers(m, cell)],
+                       expired={m.id for m in marks if cdb.mark_expired(m.until, stamp)},
                        status_ru=STATUS_RU, stage_ru=STAGE_RU,
                        back_to="checks/cell?" + urlencode(dict(channel=channel, client=client, server=server,
                                                                transport=transport, matrix=_safe(matrix))))
@@ -651,7 +652,7 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
     def run_checks(channel: str = Form(""), client: str = Form(""), server: str = Form(""),
                    transport: str = Form(""), back_to: str = Form("checks"),
                    visible: bool = Form(False), failed_only: bool = Form(False), problems: int = Form(0), view: str = Form(""),
-                   selection: str = Form(""), shown_pairs: str = Form("")):
+                   selection: str = Form("")):
         what = " ".join(x for x in (channel, client, server, transport) if x) or "вся матрица"
         with sconn() as s, cconn() as c, read_snapshot(s), c:
             try:
@@ -672,7 +673,7 @@ def register(app: FastAPI, cfg, page, back, now) -> None:
                     cells = [cell for cell in cells if cell in shown]
                 if not cells:
                     raise ValueError("В выбранном срезе нет ячеек для проверки")
-                if shown_pairs or selection != slice_id(routes, versions, cells, probe):
+                if selection != slice_id(routes, versions, cells, probe):
                     raise ValueError("Состав или объём проверки изменился. Подтвердите новый расчёт.")
                 job, n = cdb.create_job(c, "manual", f"вручную: {what}", cells, stamp,
                                         versions=versions, expected_routes=routes, payload=jobs.payload_bytes(probe))

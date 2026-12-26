@@ -256,10 +256,13 @@ def _open_registry(cfg):
 
 
 def main(argv=None) -> int:
-    if (isinstance(sys.stdout, io.TextIOWrapper)
-            and sys.stdout.errors in {"strict", "surrogateescape"}
-            and codecs.lookup(sys.stdout.encoding).name not in {"utf-8", "utf-8-sig"}):
-        sys.stdout.reconfigure(errors="backslashreplace")
+    if isinstance(sys.stdout, io.TextIOWrapper) and sys.stdout.errors in {"strict", "surrogateescape"}:
+        try:
+            encoding = codecs.lookup(sys.stdout.encoding).name if sys.stdout.encoding else None
+        except LookupError:
+            encoding = None
+        if encoding and encoding not in {"utf-8", "utf-8-sig"}:
+            sys.stdout.reconfigure(errors="backslashreplace")
     ap = argparse.ArgumentParser(description="Subshelf — подписки VPN по группам")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("serve-pub", help="раздавать только опубликованные подписки через Unix-сокет")

@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from factory import server_inbounds
-from subs import backup, cli, db, external, file_batch, panel, publish, webauth
+from subs import backup, cli, db, external, file_batch, locking, panel, publish, webauth
 from subs.checks import alerts, notify, proc
 from subs.checks import db as checks
 from subs.config import from_env, read_inventory
@@ -103,6 +103,28 @@ def test_publisher_matches_variants_and_rejects_non_tokens(tmp_path, monkeypatch
         assert reply.headers["subscription-userinfo"] == output.userinfo
     publish.publish(tmp_path, [], 1, "")
     assert extra.is_file() and not (tmp_path / TOKEN).exists()
+
+
+def test_publisher_serves_unicode_headers_and_support_link_for_get_and_head(tmp_path):
+    output = publish.GroupOutput(TOKEN, "Семья", "Обновление", ["test"], 1)
+    publish.publish(tmp_path, [output], 1, "https://support.example.org/я%20x")
+    path = tmp_path / ".htaccess"
+    rules = path.read_text(encoding="utf-8")
+    assert "%%D1%%8F%%20x" in rules
+    expected = {"profile-title": "base64:" + base64.b64encode(output.title.encode()).decode(),
+                "announce": "base64:" + base64.b64encode(output.announce.encode()).decode(),
+                "support-url": "https://support.example.org/%D1%8F%20x"}
+    # A pre-existing rules file may still have raw UTF-8 header values.
+    legacy = rules.replace(expected["profile-title"], output.title).replace(expected["announce"], output.announce)
+    legacy = legacy.replace("%%D1%%8F", "я")
+    with TestClient(create_publisher(tmp_path)) as client:
+        for contents in (rules, legacy):
+            path.write_text(contents, encoding="utf-8")
+            for method in ("GET", "HEAD"):
+                reply = client.request(method, "/" + TOKEN)
+                assert reply.status_code == 200
+                assert {name: reply.headers[name] for name in expected} == expected
+                assert bool(reply.content) == (method == "GET")
 
 
 @pytest.mark.parametrize("sessions", ["0", "1"])
@@ -214,9 +236,14 @@ def test_core_timeout_and_mta(monkeypatch, tmp_path):
     monkeypatch.delenv("SUBS_PANEL_VERIFY_TLS")
     assert panel._verify_tls()
     monkeypatch.delenv("SUBS_NOTIFY_TRANSPORT", raising=False)
+    monkeypatch.setattr(proc.shutil, "which", lambda name: "/opt/tools/" + name)
     alerts.send_mail("Test", "Message", "operator@example.org")
-    assert run.call_args.args[0][0] == "/usr/sbin/sendmail"
+    assert run.call_args.args[0][0] == "/opt/tools/sendmail"
     assert b"To: operator@example.org" in run.call_args.kwargs["input"]
+    monkeypatch.setattr(proc.shutil, "which", lambda name: None)
+    with pytest.raises(FileNotFoundError, match="sendmail"):
+        alerts.send_mail("Test", "Message", "operator@example.org")
+    assert run.call_count == 1
 
 
 def test_operation_digest_retries_without_sql_lock(tmp_path):
@@ -245,19 +272,25 @@ def test_system_checks_use_active_notification_transport_and_dig_path(tmp_path, 
     monkeypatch.setattr(doctor, "command_ok", probe)
     monkeypatch.setattr(doctor.shutil, "which", lambda name: "/opt/tools/" + name)
     monkeypatch.setenv("SUBS_NOTIFY_TRANSPORT", "webhook")
+    monkeypatch.delenv("SUBS_NOTIFY_URL", raising=False)
     with closing(db.connect(":memory:")) as registry:
         db.set_setting(registry, "check_mail_to", "operator@example.org")
         report = {name: ok for name, ok, _ in doctor.system_checks(cfg, registry)}
         assert report["DNS"] and "sendmail" not in report
+        assert not report["Уведомления"]
         assert probe.call_args.args[0][0] == "/opt/tools/dig"
+        monkeypatch.setenv("SUBS_NOTIFY_TRANSPORT", "sendmail")
+        report = {name: ok for name, ok, _ in doctor.system_checks(cfg, registry)}
+        assert report["sendmail"]
         monkeypatch.setattr(doctor.shutil, "which", lambda name: None)
-        assert any(name == "DNS" and not ok and "dig" in why for name, ok, why in doctor.system_checks(cfg, registry))
-        assert probe.call_count == 1
+        report = {name: ok for name, ok, _ in doctor.system_checks(cfg, registry)}
+        assert not report["sendmail"] and not report["DNS"] and probe.call_count == 2
 
 
 def test_default_digest_transport_uses_configured_recipient(monkeypatch):
     monkeypatch.delenv("SUBS_NOTIFY_TRANSPORT", raising=False)
     monkeypatch.setenv("SUBS_CHECK_MAIL_TO", "default@example.org")
+    monkeypatch.setattr(proc.shutil, "which", lambda name: "/opt/tools/" + name)
     send = Mock()
     monkeypatch.setattr(subprocess, "run", send)
     with closing(db.connect(":memory:")) as registry, closing(checks.connect(":memory:")) as queue:
@@ -271,6 +304,47 @@ def test_default_digest_transport_uses_configured_recipient(monkeypatch):
     assert b"private-path" not in send.call_args.kwargs["input"]
 
 
+def test_provider_expiry_alert_reads_unix_seconds(tmp_path, monkeypatch):
+    cfg = from_env({"SUBS_HOME": str(tmp_path)})
+    monkeypatch.setenv("SUBS_NOTIFY_TRANSPORT", "sendmail")
+    rows = external.extract_links(b"#subscription-userinfo: expire=1798761600\nvless://u@node.example:443")
+    with closing(db.connect(":memory:")) as registry:
+        db.set_setting(registry, "check_mail_to", "operator@example.org")
+        group = db.create_group(registry, "up", "Provider", [], [], "", AT, upstream=BASE)
+        with registry:
+            db.record_external_import(registry, group.slug, external.node_fingerprints(rows), AT, rows=rows)
+        notify.sync_events(cfg, registry, [], {}, "2026-12-25T00:00:00+00:00")
+        assert not cfg.checks_db.exists()
+        notify.sync_events(cfg, registry, [], {}, "2026-12-25T00:00:01+00:00")
+        with closing(checks.connect(cfg.checks_db)) as queue:
+            [note] = checks.pending_notes(queue)
+            assert note.channel == "@expiry-up"
+
+
+@pytest.mark.parametrize("transport", ["telegram", "ntfy", "webhook", "unknown"])
+def test_queue_requires_a_configured_remote_destination(tmp_path, monkeypatch, transport):
+    cfg = from_env({"SUBS_HOME": str(tmp_path)})
+    monkeypatch.setenv("SUBS_NOTIFY_TRANSPORT", transport)
+    monkeypatch.setenv("SUBS_TELEGRAM_TOKEN", "test-token")
+    monkeypatch.setenv("SUBS_TELEGRAM_CHAT", " ")
+    monkeypatch.delenv("SUBS_NOTIFY_URL", raising=False)
+    with closing(db.connect(":memory:")) as registry:
+        notify.sync_events(cfg, registry, ["failed"], {}, AT)
+        assert not cfg.checks_db.exists()
+        monkeypatch.setenv("SUBS_NOTIFY_URL", "https://events.example.org/digest")
+        monkeypatch.setenv("SUBS_TELEGRAM_CHAT", "test-chat")
+        if transport == "unknown":
+            assert not notify.destination(registry)
+            return
+        assert notify.destination(registry) == transport
+        notify.sync_events(cfg, registry, ["failed"], {}, AT)
+        with closing(checks.connect(cfg.checks_db)) as queue:
+            assert len(checks.pending_notes(queue)) == 1
+        if transport == "telegram":
+            monkeypatch.delenv("SUBS_TELEGRAM_TOKEN")
+            assert not notify.destination(registry)
+
+
 @pytest.mark.parametrize("url", ["", "http://events.example.org", "https://user:private@events.example.org"])
 def test_invalid_notification_url_is_delivery_error(monkeypatch, url):
     monkeypatch.setenv("SUBS_NOTIFY_TRANSPORT", "webhook")
@@ -279,8 +353,35 @@ def test_invalid_notification_url_is_delivery_error(monkeypatch, url):
     monkeypatch.setattr(notify.httpx, "Client", client)
     with pytest.raises(OSError, match="HTTPS") as error:
         notify.send_digest("Report", "Message")
+    assert not notify.destination(None)
     assert "private" not in str(error.value)
     client.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows msvcrt")
+def test_windows_wait_retries_only_lock_contention(tmp_path, monkeypatch):
+    import errno
+    import msvcrt
+    from contextlib import ExitStack
+
+    lock = tmp_path / "traffic.lock"
+    with ExitStack() as owner:
+        assert owner.enter_context(locking.exclusive(lock))
+        with locking.exclusive(lock) as acquired:
+            assert not acquired
+        sleeps = []
+
+        def release_after_retries(delay):
+            sleeps.append(delay)
+            if len(sleeps) == 12:
+                owner.close()
+
+        monkeypatch.setattr("time.sleep", release_after_retries)
+        with locking.exclusive(lock, wait=True) as acquired:
+            assert acquired and len(sleeps) == 12
+    monkeypatch.setattr(msvcrt, "locking", Mock(side_effect=OSError(errno.EBADF, "bad fd")))
+    with pytest.raises(OSError, match="bad fd"), locking.exclusive(lock, wait=True):
+        pytest.fail("unexpected lock acquisition")
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX flock")

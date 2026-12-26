@@ -81,6 +81,20 @@ def test_problems_filter_and_collapsed_view(web):
     assert 'data-row="pl01-*"' in r.text and 'data-row="pl01-tcp-tls"' not in r.text
 
 
+def test_problems_include_stale_and_blocked_without_offering_a_fresh_failure_retry(web):
+    client, _, c = web
+    state(c, ("mts", "happ", "pl01", "tcp-tls"), "fail", "reply")
+    cdb.add_mark(c, "block", "mts", "pl01", "", "", "отказ", T0)
+    state(c, ("home", "happ", "uk01", "ws"), "degraded")
+    with c:
+        c.execute("UPDATE cell_state SET last_at='2026-09-29T12:00:00' WHERE channel='home'")
+    cdb.add_mark(c, "mute", "home", "uk01", "", "", "ремонт", T0)
+    text = client.get("/checks?problems=1").text
+    assert 'data-row="pl01-tcp-tls"' in text and "c blk" in text
+    assert 'data-row="uk01-ws"' in text and "c deg stale mut" in text
+    assert 'name="failed_only"' not in text
+
+
 def test_run_button_enqueues_scope(web):
     client, s, c = web
     cells = jobs.cells_for(c, s, T0, channels=["mts"], servers=["pl01"])
@@ -96,7 +110,9 @@ def test_visible_slice_queues_only_shown_row_and_rejects_empty_filter(web):
     state(c, ("mts", "happ", "pl01", "tcp-tls"), "fail", "reply")
     html = client.get("/checks?problems=1&channel=mts&client=happ").text
     selection = html.split('name="selection" value="')[1].split('"')[0]
-    assert "ячеек 1" in post(client, "/checks/run", visible="1", selection=selection, channel="mts", client="happ", problems="1")
+    form = dict(visible="1", shown_pairs="1", channel="mts", client="happ", problems="1")
+    assert "изменился" in post(client, "/checks/run", **form)
+    assert "ячеек 1" in post(client, "/checks/run", selection=selection, **form)
     assert "нет ячеек" in post(client, "/checks/run", visible="1", channel="home", client="happ", problems="1")
     assert [row.cell for row in cdb.take_cells(c, "mts")] == [("mts", "happ", "pl01", "tcp-tls")]
     assert not cdb.take_cells(c, "home")
@@ -117,6 +133,15 @@ def test_marks_add_list_delete(web):
     assert "ставится на канал" in post(client, "/checks/marks", kind="block", server="uk01", comment="x")
     post(client, f"/checks/marks/{m.id}/delete")
     assert cdb.list_marks(c) == []
+
+
+def test_date_only_mark_is_active_through_the_selected_day_on_both_pages(web):
+    client, _, c = web
+    cdb.add_mark(c, "mute", "mts", "pl01", "", "", "работы", T0, until=T0[:10])
+    with c:
+        c.execute("UPDATE marks SET until=?", (T0[:10],))
+    for path in ("/checks", "/checks/cell?channel=mts&client=happ&server=pl01&transport=ws"):
+        assert "до 2026-10-01" in client.get(path).text
 
 
 def test_mark_until_wrong_format_is_a_message(web):

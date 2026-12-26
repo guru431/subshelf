@@ -262,6 +262,19 @@ def test_stale_group_does_not_unpublish_or_queue_deletes(conn):
     assert db.get_group(conn, g.slug).labels == "ab"
 
 
+def test_reused_slug_has_no_external_source_or_history(conn):
+    g = make(conn, servers=[], transports=[], upstream="https://first.example/test", labels="first")
+    with conn:
+        db.record_external_import(conn, g.slug, {"a"}, NOW, rows=["vless://u@node.example:443"])
+        conn.execute("INSERT INTO source_health(slug,previous_count) VALUES (?,1)", (g.slug,))
+    db.delete_group(conn, g.slug, revoked_at=NOW)
+    make(conn)
+    current = db.get_group(conn, g.slug)
+    assert not current.source_url and not current.labels and current.instance != g.instance
+    assert not db.external_import_history(conn, g.slug) and db.external_import_nodes(conn, g.slug) is None
+    assert not conn.execute("SELECT 1 FROM source_health WHERE slug=?", (g.slug,)).fetchone()
+
+
 def test_external_history_survives_switch(conn):
     g = make(conn, servers=[], transports=[], upstream="https://first.example/test")
     with conn:

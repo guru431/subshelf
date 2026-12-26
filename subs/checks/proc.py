@@ -146,7 +146,10 @@ class SubprocessExec:
 
     def curl(self, args, timeout, stdin="", *, max_bytes=8 << 20):
         start = time.monotonic()
-        command = ["/usr/bin/curl" if os.name == "posix" else "curl", "-q", *(["-K", "-"] if stdin else []), *args]
+        executable = shutil.which("curl")
+        if not executable:
+            raise FileNotFoundError("Не найден curl в PATH")
+        command = [executable, "-q", *(["-K", "-"] if stdin else []), *args]
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               start_new_session=True, env=child_env()) as process:
             self.processes.add(process)

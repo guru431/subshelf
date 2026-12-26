@@ -59,6 +59,12 @@ def test_xray_tcp_tls_direct_exact():
                                "tlsSettings": {"serverName": "vtt." + D}}}]}
 
 
+def test_reality_without_sni_does_not_substitute_the_endpoint():
+    s = parse_vless(f"vless://{U}@node.example.org:443?security=reality&pbk=P&sid=1")
+    assert xr(s)["outbounds"][0]["streamSettings"]["realitySettings"]["serverName"] == ""
+    assert sb(s)["outbounds"][0]["tls"]["server_name"] == ""
+
+
 def test_xray_reality_via_socks_channel_has_no_fingerprint():
     cfg = xr(spec("tcp-reality", sni="tcp.example.org", sid="19411945", pbk="PBK"), "socks", "192.0.2.20:43132")
     proxy, channel = cfg["outbounds"]

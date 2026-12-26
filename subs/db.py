@@ -13,7 +13,7 @@ from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .external import node_addresses, source_url, valid_traffic_field
+from .external import node_addresses, source_url, valid_provider_url, valid_traffic_field
 from .model import client_id
 from .storage import local_day, open_database
 from .transports import BY_KEY, GROUP_PREFIX, MANAGED, TRANSPORTS, client_email
@@ -734,6 +734,9 @@ def external_provider_info(conn, group: Group) -> dict:
     provider = formats.get("provider")
     if formats.get("series", 1) != group.series or not isinstance(provider, dict):
         return {}
+    for name in ("profile_url", "support_url"):
+        if name in provider and not valid_provider_url(name, provider[name]):
+            del provider[name]
     traffic = provider.pop("traffic", None)
     if isinstance(traffic, dict):
         values = {k: v for k, v in traffic.items() if valid_traffic_field(k, v)}

@@ -10,6 +10,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
+
+from .external import public_links
 from .file_batch import replace_files
 
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}\Z")
@@ -92,6 +95,20 @@ def _b64h(text: str) -> str:
     return "base64:" + base64.b64encode(text.encode()).decode()
 
 
+def ascii_header(name: str, value: str) -> str:
+    """Encode Unicode settings and headers from older publications for HTTP."""
+    if value.isascii():
+        return value
+    if name in ("profile-title", "announce"):
+        return _b64h(value)
+    if name == "support-url":
+        try:
+            return str(httpx.URL(value))
+        except httpx.InvalidURL:
+            raise ValueError("Некорректная ссылка поддержки") from None
+    raise ValueError("Ожидалось числовое значение заголовка подписки")
+
+
 def should_publish(built: int, expected: int) -> bool:
     # меньше половины ожидаемого — это авария сбора, а не правка группы
     return built > 0 and built * 2 >= expected
@@ -100,12 +117,12 @@ def should_publish(built: int, expected: int) -> bool:
 def render_htaccess(groups: list[GroupOutput], interval_hours: int, support_url: str) -> str:
     if not SAFE_HEADER_RE.match(support_url):
         raise ValueError("support-url не должен содержать кавычки и переводы строк")
+    support_url = ascii_header("support-url", support_url)
     lines = ["# сгенерировано subs, руками не править",
-             # Индексацию отключает .htaccess. FollowSymLinks для RewriteRule задаёт конфиг сервера.
-             "Options -Indexes",
              "",
              "# NekoBox: тот же адрес, файл <токен>.nb",
              "RewriteEngine On",
+             "RewriteRule ^$ - [R=404,L]",
              r"RewriteRule (^|/)\. - [R=404,L]",
              "RewriteCond %{HTTP_USER_AGENT} " + nb_pattern() + " [NC]",
              "RewriteCond %{REQUEST_FILENAME}" + NB_SUFFIX + " -f",
@@ -151,6 +168,8 @@ def _previous_complete(pub_dir: Path, group: GroupOutput, headers: str) -> bool:
                 return False
         except ValueError:
             return False
+    if group.preserve_fingerprint and public_links(links).rejected:
+        return False
     expected_nb = links if group.preserve_fingerprint else nb_variant(links)
     return bool(links) and nb_body == render_body(expected_nb).encode()
 
@@ -229,7 +248,7 @@ def served_problems(pub_dir: Path, public_base: str, token: str, user_agents: di
     if strict:
         rules = (pub_dir / ".htaccess").read_text(encoding="utf-8")
         block = rules.partition(f'<FilesMatch "^{token}(')[2].partition('</FilesMatch>')[0]
-        expected = {key.lower(): value.replace("%%", "%") for key, value in
+        expected = {key.lower(): ascii_header(key.lower(), value.replace("%%", "%")) for key, value in
                     re.findall(r'Header set ([\w-]+) "([^"]*)"', block)}
     for client, ua in user_agents.items():
         name = token + NB_SUFFIX if uses_nb_variant(ua) else token

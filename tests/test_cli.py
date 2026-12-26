@@ -34,6 +34,20 @@ def test_help_on_cp1252_stdout(monkeypatch, errors):
         assert b"\\u" in output.getvalue()
 
 
+@pytest.mark.parametrize("encoding", [None, "missing-codec"])
+def test_help_when_stdout_encoding_is_unavailable(monkeypatch, encoding):
+    class Redirected(io.TextIOWrapper):
+        @property
+        def encoding(self):
+            return encoding
+
+    with Redirected(io.BytesIO(), encoding="utf-8") as stream, monkeypatch.context() as patch:
+        patch.setattr("sys.stdout", stream)
+        with pytest.raises(SystemExit) as result:
+            main(["--help"])
+        assert result.value.code == 0
+
+
 def test_main_keeps_data_dir_private(tmp_path, monkeypatch):
     """Каталог базы (токены панелей) создаётся 0700; на debian это ссылка на /var/lib/subs."""
     for k in ("SUBS_DB", "SUBS_LOCK", "SUBS_LOG", "SUBS_PUB_DIR"):

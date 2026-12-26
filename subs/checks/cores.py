@@ -121,7 +121,8 @@ def singbox_config(spec: LinkSpec, kind: str, address: str, port: int, user: str
     if p.get("flow"):
         proxy["flow"] = p["flow"]
     if spec.security in ("tls", "reality"):
-        tls: dict = {"enabled": True, "server_name": p.get("sni") or spec.host}
+        server_name = p.get("sni", "") if spec.security == "reality" else p.get("sni") or spec.host
+        tls: dict = {"enabled": True, "server_name": server_name}
         fp = p.get("fp", "")
         if spec.security == "reality":
             tls["reality"] = {"enabled": True, "public_key": p.get("pbk", ""), "short_id": p.get("sid", "")}

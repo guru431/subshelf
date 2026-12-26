@@ -296,6 +296,17 @@ def test_invalid_provider_values_do_not_hide_valid_usage(web, invalid):
     assert client.get("/").status_code == 200
 
 
+def test_external_detail_checks_stored_provider_links(web):
+    client, conn, _ = web
+    group = db.create_group(conn, "source", "Внешняя", [], [], "", T0, upstream="https://provider.example/source")
+    with conn:
+        db.record_external_import(conn, group.slug, set(), T0)
+        provider = {"profile_url": "javascript:alert(1)", "support_url": "https://127.0.0.1/private"}
+        conn.execute("UPDATE external_import_history SET formats=?", (json.dumps({"provider": provider}),))
+    body = client.get("/external/source").text
+    assert all(value not in body for value in provider.values())
+
+
 def test_dashboard_at_domain_root_without_prefix(tmp_path, web_auth):
     """Прод с 2026-10-21: дашборд — корень dashboard.example.org (SUBS_ROOT_PATH не задан), ссылки без //."""
     cfg = replace(make_cfg(tmp_path, web_auth[0]), root_path="")
@@ -655,11 +666,12 @@ def test_preview_is_read_only_and_history_warns_about_shrink(web, tmp_path, monk
         db.record_external_import(conn, "other", {"a"}, T0)
     rows = external.LinkBatch()
     rows.append("vless://00000000-0000-4000-8000-000000000001@new.example:443")
-    rows.formats["vless"] = 1
+    rows.append("trojan://ignored@127.0.0.1:443")
     rows.reject("unknown")
     monkeypatch.setattr(external, "fetch_links", lambda url: rows)
     response = c.post("/preview-source", data=dict(source_url="https://new.example/secret", slug="other"))
-    assert response.status_code == 200 and "принято 1, отклонено 1" in response.text
+    assert response.status_code == 200 and "принято 1, отклонено 2" in response.text
+    assert "vless × 1" in response.text and "Добавится 1" in response.text
     assert "secret" not in response.text and "исчезнет 1" in response.text
     assert not triggered and not (tmp_path / "pub").exists()
     assert db.get_group(conn, "other").source_url == group.source_url

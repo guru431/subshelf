@@ -4,7 +4,7 @@ import re
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
 
-from .publish import NB_SUFFIX, TOKEN_RE, managed_tokens
+from .publish import NB_SUFFIX, TOKEN_RE, ascii_header, managed_tokens
 
 
 def create_publisher(directory):
@@ -29,14 +29,14 @@ def create_publisher(directory):
             if not file.is_file() or file.is_symlink():
                 return missing
             body = file.read_bytes()
-            headers = {k: v.replace("%%", "%") for k, v in re.findall(
+            headers = {k: ascii_header(k, v.replace("%%", "%")) for k, v in re.findall(
                 r'Header set (profile-title|profile-update-interval|support-url|subscription-userinfo|announce) "([^"\r\n]*)"', block)}
             if not headers.get("profile-title") or not body:
                 return missing
             headers.update({"Cache-Control": "no-store", "Vary": "User-Agent", "X-Robots-Tag": "noindex",
                             "X-Content-Type-Options": "nosniff", "Content-Length": str(len(body))})
-            return Response(body if request.method == "GET" else b"", headers=headers, media_type="text/plain")
         except (OSError, ValueError, re.error):
             return missing
+        return Response(body if request.method == "GET" else b"", headers=headers, media_type="text/plain")
 
     return app

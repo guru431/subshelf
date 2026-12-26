@@ -81,6 +81,20 @@ def valid_traffic_field(name, value):
     return 0 <= value <= (253402300799 if name == "expire" else 2**63 - 1)
 
 
+def valid_provider_url(name, value):
+    if (not isinstance(value, str) or not value or len(value) > 4096 or unsafe_text(value)
+            or "\\" in value or any(c.isspace() for c in value)):
+        return False
+    if name == "support_url" and re.fullmatch(r"tg://resolve[?]domain=[a-zA-Z0-9_]{5,32}", value):
+        return True
+    try:
+        url = urlsplit(value)
+        return (url.scheme == "https" and bool(url.hostname) and url.username is None
+                and url.port != 0 and public_host(url.hostname))
+    except ValueError:
+        return False
+
+
 def _provider_metadata(fields: dict[str, str | None]) -> dict:
     fields = {key: value.strip() for key, value in fields.items() if value and len(value) <= 4096}
     info = {}
@@ -107,19 +121,10 @@ def _provider_metadata(fields: dict[str, str | None]) -> dict:
                 traffic.setdefault(name, number)
     if traffic:
         info["traffic"] = traffic
-    for key, name, schemes in (("support-url", "support_url", {"https", "tg"}),
-                               ("profile-web-page-url", "profile_url", {"https"})):
+    for key, name in (("support-url", "support_url"), ("profile-web-page-url", "profile_url")):
         value = fields.get(key, "")
-        if unsafe_text(value) or any(c.isspace() or c == "\\" or ord(c) < 32 for c in value):
-            continue
-        try:
-            url = urlsplit(value)
-            if (url.scheme in schemes and url.hostname and url.username is None and url.port != 0
-                    and (url.scheme == "https" and public_host(url.hostname)
-                         or url.scheme == "tg" and re.fullmatch(r"tg://resolve[?]domain=[a-zA-Z0-9_]{5,32}", value))):
-                info[name] = value
-        except ValueError:
-            continue
+        if valid_provider_url(name, value):
+            info[name] = value
     return info
 
 
@@ -338,14 +343,14 @@ def source_health(conn, slug):
     return dict(row) if row else {}
 
 
-def _public_links(rows):
+def public_links(rows) -> LinkBatch:
     kept = LinkBatch()
     kept.provider = getattr(rows, "provider", {})
     kept.rejected = getattr(rows, "rejected", 0)
     kept.reasons = dict(getattr(rows, "reasons", {}))
     for link in rows:
         nodes = node_addresses([link])
-        if nodes and not public_host(nodes[0][0]):
+        if not nodes or not public_host(nodes[0][0]):
             kept.reject("Непубличный адрес")
         else:
             scheme = link.partition(":")[0].lower()
@@ -366,30 +371,29 @@ def check_import(conn, group, result):
             threshold = max(1, int(os.getenv("SUBS_SOURCE_FAILURES", "3")))
             return SourceError(f"{result} · подряд {count}/{threshold}", keep_previous=count < threshold)
         return result
-    if not result:
+    if result is None:
         return result
     conn.execute("UPDATE source_health SET consecutive_unavailable=0 WHERE slug=?", (slug,))
     drop = int(os.getenv("SUBS_SOURCE_DROP_PERCENT", "0"))
     if drop and not 1 <= drop <= 100:
         raise ValueError("SUBS_SOURCE_DROP_PERCENT: 0–100")
-    public = _public_links(result)
-    count = len(set(node_addresses(public)))
-    baseline = health["previous_count"]
-    if not baseline:
-        row = conn.execute("SELECT nodes FROM external_import_nodes WHERE slug=?", (slug,)).fetchone()
-        if row:
-            baseline = len(json.loads(row[0]))
+    public = public_links(result)
+    count = len(node_addresses(public))
+    if not count:
+        return SourceError(f"Нет публичных узлов. Отклонено ссылок: {public.rejected}")
     if drop:
-        if not count:
-            return SourceError("Нет публичных узлов. Сохранена предыдущая версия при её наличии")
+        baseline = health["previous_count"]
+        if not baseline:
+            row = conn.execute("SELECT nodes FROM external_import_nodes WHERE slug=?", (slug,)).fetchone()
+            if row:
+                baseline = sum(public_host(host) for host, _, _ in json.loads(row[0]))
         digest = sha256("\n".join(sorted(public)).encode()).hexdigest()
         if count * 100 < baseline * (100 - drop) and digest != health["accepted"]:
             conn.execute("UPDATE source_health SET candidate=?, candidate_count=? WHERE slug=?", (digest, count, slug))
             return SourceError(f"Карантин: публичных узлов {count} вместо {baseline}")
-        result = public
     conn.execute("UPDATE source_health SET previous_count=?,candidate=NULL,candidate_count=NULL,accepted=NULL WHERE slug=?",
                  (count, slug))
-    return result
+    return public
 
 
 def probe_nodes(rows):
